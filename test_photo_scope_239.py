@@ -10,6 +10,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 
 ROOT = Path(__file__).resolve().parent
@@ -19,6 +20,10 @@ PROBE_PATH = ROOT / "integration/tools/photo_scope_239_probe.py"
 SPEC = importlib.util.spec_from_file_location("photo_scope_239_probe", PROBE_PATH)
 PROBE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PROBE)
+QEMU_SPEC = importlib.util.spec_from_file_location(
+    "photo_scope_239_qemu", ROOT / "integration/tools/photo_scope_239_qemu.py")
+QEMU = importlib.util.module_from_spec(QEMU_SPEC)
+QEMU_SPEC.loader.exec_module(QEMU)
 
 
 class Alignment(ctypes.Structure):
@@ -32,6 +37,14 @@ class Rect(ctypes.Structure):
 class JpegPlan(ctypes.Structure):
     _fields_ = [("yc_descriptor", ctypes.c_uint8 * 12),
                 ("encode_parameters", ctypes.c_uint8 * 36), ("crop", Rect)]
+
+
+class YcPlan(ctypes.Structure):
+    _fields_ = [("geometry", ctypes.c_uint8 * 24), ("crop", Rect)]
+
+
+def yc_geometry_inputs(canvas=(6016, 4032), valid=(6000, 4000), offset=(8, 16)):
+    return struct.pack("<12H", *valid, *canvas, *offset, *valid, 0, 0, *valid)
 
 
 def jpeg_inputs(descriptor=(6016, 4000, 6000, 4000, 0, 0)):
@@ -87,6 +100,9 @@ class PhotoScopeGeometryTests(unittest.TestCase):
         cls.jpeg_api.argtypes = [ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
                                 ctypes.POINTER(Alignment), ctypes.POINTER(JpegPlan)]
         cls.jpeg_api.restype = ctypes.c_int
+        cls.yc_api = cls.library.photo_scope_239_prepare_yc_geometry
+        cls.yc_api.argtypes = [ctypes.c_void_p, ctypes.POINTER(Alignment), ctypes.POINTER(YcPlan)]
+        cls.yc_api.restype = ctypes.c_int
 
     def crop(self, width, height, alignment=(1, 1, 1, 1)):
         result = Rect(999, 999, 999, 999)
@@ -222,6 +238,57 @@ class PhotoScopeGeometryTests(unittest.TestCase):
             ctypes.byref(Alignment(1, 8, 1, 1)), ctypes.byref(plan)), 1)
         self.assertEqual(rect_values(plan.crop), (0, 744, 6000, 2512))
 
+    def test_yc_geometry_preserves_canvas_and_agrees_with_jpeg_plan(self):
+        for canvas, valid, offset in (((6016, 4032), (6000, 4000), (8, 16)),
+                                      ((6000, 4000), (6000, 4000), (0, 0)),
+                                      ((4288, 2832), (4240, 2832), (0, 0)),
+                                      ((1616, 1080), (1616, 1080), (0, 0))):
+            for height_step in (1, 2, 8):
+                alignment = Alignment(1, height_step, 1, 1)
+                raw = yc_geometry_inputs(canvas, valid, offset)
+                source = ctypes.create_string_buffer(raw, 24)
+                plan = YcPlan()
+                self.assertEqual(self.yc_api(source, ctypes.byref(alignment), ctypes.byref(plan)), 1)
+                geometry = struct.unpack("<12H", bytes(plan.geometry))
+                yc, parameters = jpeg_inputs((*canvas, *valid, *offset))
+                jpeg_plan = JpegPlan()
+                self.assertEqual(self.jpeg_api(yc, parameters, ctypes.byref(alignment),
+                                               ctypes.byref(jpeg_plan)), 1)
+                self.assertEqual(bytes(plan.crop), bytes(jpeg_plan.crop))
+                canvas_width, canvas_height, width, height, offset_x, offset_y = struct.unpack(
+                    "<6H", bytes(jpeg_plan.yc_descriptor))
+                self.assertEqual(geometry, (width, height, canvas_width, canvas_height,
+                    offset_x, offset_y, width, height, 0, 0, width, height))
+                self.assertEqual(source.raw, raw)
+
+    def test_yc_geometry_rejects_scaling_invalid_and_overlapping_inputs(self):
+        raw = yc_geometry_inputs()
+        alignment = Alignment(1, 8, 1, 1)
+        for index in (0, 1, 4, 5, 6, 7, 8, 9, 10, 11):
+            values = list(struct.unpack("<12H", raw))
+            values[index] = values[index] + 50000 if index in (4, 5) else values[index] ^ 1
+            source = ctypes.create_string_buffer(struct.pack("<12H", *values), 24)
+            plan = YcPlan.from_buffer_copy(b"\xA5" * 40)
+            self.assertEqual(self.yc_api(source, ctypes.byref(alignment), ctypes.byref(plan)), 0)
+            self.assertEqual(bytes(plan), b"\xA5" * 40)
+        source = ctypes.create_string_buffer(raw, 24)
+        for invalid in (Alignment(1, 3, 1, 1), Alignment(1, 8, 0, 1), None):
+            plan = YcPlan.from_buffer_copy(b"\xA5" * 40)
+            self.assertEqual(self.yc_api(source, ctypes.byref(invalid) if invalid else None,
+                                         ctypes.byref(plan)), 0)
+            self.assertEqual(bytes(plan), b"\xA5" * 40)
+        self.assertEqual(self.yc_api(None, ctypes.byref(alignment), ctypes.byref(YcPlan())), 0)
+        self.assertEqual(self.yc_api(source, ctypes.byref(alignment), None), 0)
+        for offset in (-39, -4, 0, 20, -40, 24):
+            storage = (ctypes.c_uint8 * 192)(*([0xA5] * 192))
+            ctypes.memmove(ctypes.byref(storage, 64), raw, 24)
+            before = bytes(storage)
+            self.assertEqual(self.yc_api(ctypes.byref(storage, 64), ctypes.byref(alignment),
+                ctypes.cast(ctypes.byref(storage, 64 + offset), ctypes.POINTER(YcPlan))),
+                int(offset in (-40, 24)))
+            if offset not in (-40, 24):
+                self.assertEqual(bytes(storage), before)
+
     def test_jpeg_plan_outputs_match_original_firmware_geometry(self):
         root = os.environ.get("A6400_SCOPE_FIRMWARE_ROOT")
         if not root:
@@ -241,6 +308,9 @@ class PhotoScopeGeometryTests(unittest.TestCase):
         report = PROBE.replay_firmware(Path(root), yc_descriptors=descriptors, jpeg_parameters=parameters)
         self.assertEqual(len(report["native_jpeg_parameter_cases"]), 4)
         self.assertEqual(len(report["native_yc_geometry_cases"]), 20)
+        self.assertEqual(len(report["native_compressed_input_cases"]), 5)
+        self.assertEqual([case["accepted"] for case in report["native_compressed_input_cases"]],
+                         [True, True, False, False, True])
         for case, crop in zip(report["native_jpeg_parameter_cases"], expected_crops):
             self.assertEqual(case["request_pairs"], [list(crop[2:]), list(crop[2:])])
         for index, descriptor in enumerate(descriptors):
@@ -295,6 +365,8 @@ class PhotoScopeGeometryTests(unittest.TestCase):
                             if symbol.name == "photo_scope_239_crop")
             jpeg_function = next(symbol["st_value"] for symbol in symbols
                                  if symbol.name == "photo_scope_239_prepare_jpeg")
+            yc_function = next(symbol["st_value"] for symbol in symbols
+                               if symbol.name == "photo_scope_239_prepare_yc_geometry")
             for section in elf.iter_sections():
                 if section["sh_type"] in ("SHT_REL", "SHT_RELA"):
                     self.assertEqual(section["sh_size"], 0)
@@ -372,6 +444,35 @@ class PhotoScopeGeometryTests(unittest.TestCase):
             self.assertEqual(bytes(machine.mem_read(data_address + 196, 4)), b"\xA5" * 4)
             self.assertEqual(bytes(machine.mem_read(data_address, 12)), bytes(yc))
             self.assertEqual(bytes(machine.mem_read(data_address + 32, 36)), bytes(parameters))
+        for canvas, valid, offset, alignment_values in (
+                ((6016, 4032), (6000, 4000), (8, 16), (1, 8, 1, 1)),
+                ((1616, 1080), (1616, 1080), (0, 0), (1, 2, 1, 1)),
+                ((6000, 4000), (6000, 4000), (1, 0), (1, 8, 1, 1)),
+                ((6000, 4000), (6000, 4000), (0, 0), (1, 3, 1, 1))):
+            raw = yc_geometry_inputs(canvas, valid, offset)
+            source = ctypes.create_string_buffer(raw, 24)
+            host_plan = YcPlan.from_buffer_copy(b"\xA5" * 40)
+            expected_status = self.yc_api(source, ctypes.byref(Alignment(*alignment_values)),
+                                          ctypes.byref(host_plan))
+            machine.mem_write(data_address + 1, raw)
+            machine.mem_write(data_address + 32, struct.pack("<4I", *alignment_values))
+            machine.mem_write(data_address + 60, b"\xA5" * 48)
+            for register, value in zip(registers, (data_address + 1, data_address + 32,
+                                                   data_address + 64, 0)):
+                machine.reg_write(register, value)
+            for register, value in zip(saved_registers, preserved):
+                machine.reg_write(register, value)
+            machine.reg_write(arm.UC_ARM_REG_SP, stack + 2048)
+            machine.reg_write(arm.UC_ARM_REG_LR, sentinel | 1)
+            machine.emu_start(yc_function | 1, sentinel, count=5000)
+            self.assertEqual(machine.reg_read(arm.UC_ARM_REG_PC), sentinel)
+            self.assertEqual(machine.reg_read(arm.UC_ARM_REG_SP), stack + 2048)
+            self.assertEqual([machine.reg_read(register) for register in saved_registers], preserved)
+            self.assertEqual(machine.reg_read(arm.UC_ARM_REG_R0), expected_status)
+            self.assertEqual(bytes(machine.mem_read(data_address + 64, 40)), bytes(host_plan))
+            self.assertEqual(bytes(machine.mem_read(data_address + 60, 4)), b"\xA5" * 4)
+            self.assertEqual(bytes(machine.mem_read(data_address + 104, 4)), b"\xA5" * 4)
+            self.assertEqual(bytes(machine.mem_read(data_address + 1, 24)), raw)
 
 
 class PhotoScopeProbeTests(unittest.TestCase):
@@ -382,7 +483,7 @@ class PhotoScopeProbeTests(unittest.TestCase):
                 PROBE.verify_fingerprint(b"\x70\xb5\x00\x24", 0x1000, address, expected)
 
     def test_firmware_file_identity_is_explicit(self):
-        self.assertEqual(len(PROBE.FIRMWARE_FILES), 4)
+        self.assertEqual(len(PROBE.FIRMWARE_FILES), 5)
         for relative, expected_size, digest in PROBE.FIRMWARE_FILES.values():
             self.assertFalse(Path(relative).is_absolute())
             self.assertNotIn("..", Path(relative).parts)
@@ -406,6 +507,291 @@ class PhotoScopeProbeTests(unittest.TestCase):
         self.assertEqual(report["stock_size_table"][8][0], [888, 500])
         self.assertEqual(report["geometry_labels"]["jpeg_payload"]["jpegImageSizeY"]["offset"], "0x2a")
         self.assertEqual(report["geometry_labels"]["yc_attribute"]["validOffsetY"]["offset"], "0x1e")
+
+
+class PhotoScopeQemuToolTests(unittest.TestCase):
+    def test_observer_reads_and_writes_large_buffers_in_bounded_packets(self):
+        observer, memory, _ = self.preview_fixture()
+        original_read = observer.remote.read_mem.side_effect
+        observer.remote.read_mem.side_effect = lambda address, length: (
+            original_read(address, length) if length <= 4096 else None)
+        data = bytes([0x39]) * 76353
+        observer.write(0x12000, observer.memory(0x12000, len(data)), data)
+        self.assertEqual(observer.memory(0x12000, len(data)), data)
+        self.assertTrue(all(call.args[1] <= 4096 for call in observer.remote.read_mem.call_args_list))
+        for call in observer.remote.command.call_args_list:
+            self.assertLessEqual(int(call.args[0].split(":")[0].split(",")[1], 16), 1024)
+        observer.remote.read_mem.return_value = None
+        observer.remote.read_mem.side_effect = None
+        with self.assertRaisesRegex(RuntimeError, "QEMU memory read failed"):
+            observer.memory(0x12000, 1)
+
+    def test_guest_shutter_releases_keys_on_success_and_interruption(self):
+        for interrupted in (False, True):
+            qmp = Mock()
+            wait = Mock(side_effect=[None, RuntimeError("guest stopped")] if interrupted else None)
+            if interrupted:
+                with self.assertRaisesRegex(RuntimeError, "guest stopped"):
+                    QEMU.hold_guest_shutter(qmp, wait)
+            else:
+                QEMU.hold_guest_shutter(qmp, wait)
+            self.assertEqual([call.args for call in wait.call_args_list], [(1.5,), (1.5,)])
+            events = [call.kwargs["events"][0]["data"] for call in qmp.command.call_args_list]
+            self.assertEqual([(event["key"]["data"], event["down"]) for event in events],
+                             [("s", True), ("spc", True), ("spc", False), ("s", False)])
+
+    def preview_fixture(self, with_raw=True):
+        memory = bytearray(0x30000)
+        still_info, jpeg_exif, raw_exif = 0x1000, 0x3000, 0x4000 if with_raw else 0
+        struct.pack_into("<I", memory, still_info + 8, jpeg_exif)
+        struct.pack_into("<I", memory, still_info + 0xC10, raw_exif)
+        struct.pack_into("<2I", memory, jpeg_exif + 0x64, 1616, 1080)
+        struct.pack_into("<2I", memory, still_info + 8 + 0xB0, 0x8000, 0x1000)
+        if with_raw:
+            struct.pack_into("<2I", memory, still_info + 0xD10, 0x10000, 0x1000)
+            memory[0x10000:0x11000] = bytes([0xA5]) * 0x1000
+
+        def command(packet):
+            location, payload = packet[1:].split(":")
+            address, length = (int(field, 16) for field in location.split(","))
+            data = bytes.fromhex(payload)
+            self.assertEqual(len(data), length)
+            memory[address:address + length] = data
+            return "OK"
+
+        remote = Mock()
+        remote.read_mem.side_effect = lambda address, length: bytes(memory[address:address + length])
+        remote.command.side_effect = command
+        observer = QEMU.GeometryObserver(remote, None, True, ROOT, {}, True)
+        observer.preview_bytes = bytes(0xA4) + b"\x42\x43\xff\xd9"
+        observer.preview_storage = (0x18000, 0x1000)
+        return observer, memory, still_info
+
+    def test_preview_ecs_is_not_mistaken_for_a_standalone_jpeg(self):
+        data = bytes(0xA4) + b"\x42\x43\xff\xd9"
+        self.assertEqual(QEMU.inspect_preview_ecs(data), {
+            "header_reserved_bytes": 0xA4, "ecs_bytes": 4, "standalone_jpeg": False})
+        for invalid in (b"", bytes(0xA6), data[:-1], b"\xff\xd8" + data[2:],
+                        bytes(0x40000 - 2) + b"\xff\xd9"):
+            with self.subTest(length=len(invalid)), self.assertRaises(ValueError):
+                QEMU.inspect_preview_ecs(invalid)
+
+    def test_preview_staging_preserves_native_layout_and_raw_buffer(self):
+        for with_raw in (False, True):
+            with self.subTest(with_raw=with_raw):
+                observer, memory, still_info = self.preview_fixture(with_raw)
+                original = bytes(memory)
+                result = observer.stage_jpeg_preview(still_info)
+                self.assertEqual(result["candidate_size"], list(QEMU.PREVIEW_SIZE))
+                self.assertFalse(result["standalone_jpeg"])
+                self.assertEqual(result["raw_buffer_unchanged"], True if with_raw else None)
+                self.assertEqual(struct.unpack_from("<2I", memory, still_info + 0xB8),
+                                 (0x18000, len(observer.preview_bytes)))
+                self.assertEqual(struct.unpack_from("<2I", memory, 0x3064), QEMU.PREVIEW_SIZE)
+                self.assertEqual(memory[0x18000:0x18000 + len(observer.preview_bytes)], observer.preview_bytes)
+                self.assertEqual(memory[0x8000:0x9000], original[0x8000:0x9000])
+                self.assertEqual(memory[0x10000:0x11000], original[0x10000:0x11000])
+                for address, length in ((0x3064, 8), (still_info + 0xB8, 8),
+                                        (0x18000, len(observer.preview_bytes))):
+                    memory[address:address + length] = original[address:address + length]
+                self.assertEqual(bytes(memory), original)
+
+    def test_preview_staging_rejects_shared_or_invalid_inputs_before_writing(self):
+        for invalid in ("shared_exif", "overlapping_buffers", "too_large", "wrong_source_size", "no_ecs",
+                        "no_storage", "wrong_main_size"):
+            observer, memory, still_info = self.preview_fixture()
+            if invalid == "shared_exif":
+                struct.pack_into("<I", memory, still_info + 0xC10, 0x3000)
+            elif invalid == "overlapping_buffers":
+                struct.pack_into("<2I", memory, still_info + 0xD10, 0x18800, 0x1000)
+            elif invalid == "too_large":
+                observer.preview_storage = (0x18000, 0xA4)
+            elif invalid == "wrong_source_size":
+                struct.pack_into("<I", memory, 0x3064, 640)
+            elif invalid == "no_storage":
+                observer.preview_storage = None
+            elif invalid == "wrong_main_size":
+                plan = bytearray(64)
+                struct.pack_into("<2H", plan, 4, 6000, 2512)
+                observer.ccnr_crop = {"plan": bytes(plan)}
+            else:
+                observer.preview_bytes = None
+            original = bytes(memory)
+            with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                observer.stage_jpeg_preview(still_info)
+            self.assertEqual(bytes(memory), original)
+
+    def test_preview_candidate_is_aligned_and_close_to_cropped_main_aspect(self):
+        self.assertTrue(all(dimension % 16 == 0 for dimension in QEMU.PREVIEW_SIZE))
+        self.assertLess(abs(Fraction(*QEMU.PREVIEW_SIZE) - Fraction(6000, 2512)), Fraction(1, 1000))
+
+    def test_repeated_header_build_preserves_native_header_and_restages_copied_info(self):
+        observer, memory, still_info = self.preview_fixture()
+        observer.stage_jpeg_preview(still_info)
+        native_header = bytes([0x39]) * 0xA4
+        memory[0x18000:0x180A4] = native_header
+        struct.pack_into("<2I", memory, still_info + 0xB8, 0x8000, 0x1000)
+        result = observer.stage_jpeg_preview(still_info)
+        self.assertTrue(result["raw_buffer_unchanged"])
+        self.assertEqual(memory[0x18000:0x180A4], native_header)
+        self.assertEqual(struct.unpack_from("<2I", memory, still_info + 0xB8),
+                         (0x18000, len(observer.preview_bytes)))
+        memory[0x180A4] ^= 1
+        original = bytes(memory)
+        with self.assertRaisesRegex(RuntimeError, "payload changed"):
+            observer.stage_jpeg_preview(still_info)
+        self.assertEqual(bytes(memory), original)
+
+    def test_preview_staging_rejects_physically_aliased_buffers_before_writing(self):
+        observer, memory, still_info = self.preview_fixture()
+        observer.physical_mapping = lambda address, length: [
+            {"virtual": address, "physical": 0x20000, "length": length}]
+        original = bytes(memory)
+        with self.assertRaisesRegex(RuntimeError, "physically overlap"):
+            observer.stage_jpeg_preview(still_info)
+        self.assertEqual(bytes(memory), original)
+        observer.remote.command.assert_not_called()
+
+    def test_private_preview_allocation_uses_verified_mmap_and_preserves_caller(self):
+        observer, memory, still_info = self.preview_fixture()
+        observer.allocator = {"address": 0x28000, "signature": bytes(16).hex()}
+        original_command = observer.remote.command.side_effect
+        observer.remote.command.side_effect = lambda packet: (
+            "01234567" if packet == "g" else "OK" if packet.startswith("P") else original_command(packet))
+        observer.remote.read_reg.return_value = 0x30
+        observer.allocate_preview(0x6000, 0x27000, still_info)
+        self.assertEqual(observer.pending_allocation["registers"], "01234567")
+        self.assertEqual(observer.pending_allocation["size"], 4096)
+        self.assertEqual(struct.unpack_from("<2I", memory, 0x26FF0), (0xFFFFFFFF, 0))
+        writes = {int(call.args[0][1:].split("=")[0], 16):
+                  int.from_bytes(bytes.fromhex(call.args[0].split("=")[1]), "little")
+                  for call in observer.remote.command.call_args_list if call.args[0].startswith("P")}
+        self.assertEqual(writes, {0: 0x8000, 1: 4096, 2: 3, 3: 0x8032, 13: 0x26FF0,
+                                  14: 0x6001, 15: 0x28000, 25: 0x10})
+        observer.remote.send_packet.assert_called_once_with("vCont;c")
+        observer, memory, _ = self.preview_fixture()
+        original = bytes(memory)
+        observer.allocator = {"address": 0x28000, "signature": "ff" * 16}
+        with self.assertRaisesRegex(RuntimeError, "instruction mismatch"):
+            observer.allocate_preview(0x6000, 0x27000, still_info)
+        self.assertEqual(bytes(memory), original)
+
+    def test_private_remapping_rejects_overlapping_raw_virtual_pages(self):
+        observer, memory, still_info = self.preview_fixture()
+        observer.allocator = {"address": 0x28000, "signature": bytes(16).hex()}
+        observer.remote.command.side_effect = lambda packet: "01234567" if packet == "g" else "OK"
+        observer.remote.read_reg.return_value = 0x30
+        struct.pack_into("<2I", memory, still_info + 0xD10, 0x8000, 0x1000)
+        original = bytes(memory)
+        with self.assertRaisesRegex(RuntimeError, "replace RAW virtual pages"):
+            observer.allocate_preview(0x6000, 0x27000, still_info)
+        self.assertEqual(bytes(memory), original)
+        observer.remote.send_packet.assert_not_called()
+
+    def test_preview_allocator_requires_verified_firmware_and_unambiguous_mapping(self):
+        root = os.environ.get("A6400_SCOPE_FIRMWARE_ROOT")
+        if not root:
+            self.skipTest("Set A6400_SCOPE_FIRMWARE_ROOT to existing unpacked FW 2.00")
+        maps = "04000000-04100000 r-xp 00000000 00:00 1 /lib/libc-2.11.2.so"
+        result = QEMU.preview_allocator(maps, Path(root))
+        self.assertEqual(result["address"], 0x409DE70)
+        self.assertEqual(len(bytes.fromhex(result["signature"])), 16)
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            QEMU.preview_allocator("", Path(root))
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / QEMU.LIBC_FILE[0]
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"wrong firmware")
+            with self.assertRaisesRegex(ValueError, "identity mismatch"):
+                QEMU.preview_allocator(maps, Path(temporary))
+
+    def test_uptime_ignores_shell_echo_and_rejects_incomplete_samples(self):
+        self.assertEqual(QEMU.guest_uptime("/ # cat /proc/uptime\n23.06 81.12\n/ # "), 23.06)
+        self.assertEqual(QEMU.guest_uptime("1.00 2.00\n3.25 4.50\n3.40"), 3.25)
+        for text in ("", "23.06", "echo 23.06 81.12", "23.06 81.", "23 81"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                QEMU.guest_uptime(text)
+
+    def test_library_locations_use_file_offset_and_reject_ambiguity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            lines = []
+            expected = {}
+            for index, (name, offsets) in enumerate(QEMU.LIBRARY_BREAKPOINTS.items()):
+                path = root / PROBE.FIRMWARE_FILES[name][0]
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("wb") as stream:
+                    for offset in offsets:
+                        stream.seek(offset)
+                        stream.write(bytes([index + 1]) * 8)
+                base = 0x1000000 * (index + 1)
+                lines.append(f"{base + 4096:08x}-{base + 8192:08x} r-xp 00001000 00:00 1 /usr/lib/{name}")
+                expected.update({base + offset: {"label": label, "signature": (bytes([index + 1]) * 8).hex()}
+                                 for offset, label in offsets.items()})
+            self.assertEqual(QEMU.library_locations("\n".join(lines), root), expected)
+            with self.assertRaises(ValueError):
+                QEMU.library_locations("\n".join(lines[:1]), root)
+            lines.append("03000000-03001000 r-xp 00000000 00:00 2 /other/libObj.so")
+            with self.assertRaises(ValueError):
+                QEMU.library_locations("\n".join(lines), root)
+
+    def test_capture_checks_do_not_promote_dimensions_to_pixel_validation(self):
+        images = {"test.JPG": {"width": 6000, "height": 2512, "exif_size": [6000, 2512],
+                                "frame_sizes": [[6000, 2512], [1616, 1080]]}}
+        raw = {"width": 6048, "height": 4024, "preview_size": [1616, 1080]}
+        observations = [{"candidate_ccnr_crop": [6000, 4000, 6000, 2512, 0, 744]}]
+        checks = QEMU.capture_checks(images, raw, observations, True)
+        self.assertTrue(checks["main_size_matches_plan"])
+        self.assertTrue(checks["exif_matches_main"])
+        self.assertTrue(checks["raw_dimensions_unchanged"])
+        self.assertEqual(checks["preview_frame_sizes"], [[1616, 1080]])
+        for key in ("pixel_crop_verified", "raw_samples_verified", "preview_pixels_verified"):
+            self.assertFalse(checks[key])
+        with self.assertRaisesRegex(ValueError, "not staged"):
+            QEMU.capture_checks(images, raw, observations, True, True)
+        for bad_images, bad_raw, bad_observations in (
+                ({}, raw, observations), (images, raw, []),
+                ({"test.JPG": dict(images["test.JPG"], height=4000)}, raw, observations),
+                ({"test.JPG": dict(images["test.JPG"], exif_size=[6000, 4000])}, raw, observations),
+                (images, dict(raw, height=2512), observations)):
+            with self.assertRaises(ValueError):
+                QEMU.capture_checks(bad_images, bad_raw, bad_observations, True)
+
+    def test_capture_checks_require_decoded_private_preview_and_full_raw_preview(self):
+        images = {"test.JPG": {"width": 6000, "height": 2512, "exif_size": [6000, 2512],
+                                "frame_sizes": [[6000, 2512], [640, 272]]}}
+        raw = {"width": 6048, "height": 4024, "preview_size": [1616, 1080]}
+        observations = [{"candidate_ccnr_crop": [6000, 4000, 6000, 2512, 0, 744]},
+                        {"jpeg_private_preview": {"candidate_size": [640, 272]}}]
+        result = QEMU.capture_checks(images, raw, observations, True)
+        self.assertTrue(result["preview_size_matches_plan"])
+        self.assertTrue(result["raw_preview_size_unchanged"])
+        for sizes, raw_size in (([[6000, 2512]], [1616, 1080]),
+                                ([[6000, 2512], [1616, 1080]], [1616, 1080]),
+                                ([[6000, 2512], [640, 272]], [640, 272])):
+            with self.subTest(sizes=sizes, raw_size=raw_size), self.assertRaises(ValueError):
+                QEMU.capture_checks({"test.JPG": dict(images["test.JPG"], frame_sizes=sizes)},
+                                    dict(raw, preview_size=raw_size), observations, True)
+
+    def test_jpeg_inspection_decodes_actual_main_and_exif_dimensions(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow unavailable; use the existing analysis image")
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "test.jpg"
+            exif = Image.Exif()
+            exif[0x8769] = {0xA002: 239, 0xA003: 100}
+            Image.new("RGB", (239, 100), (20, 100, 200)).save(path, exif=exif)
+            result = QEMU.inspect_jpeg(path)
+            self.assertEqual((result["width"], result["height"]), (239, 100))
+            self.assertEqual(result["exif_size"], [239, 100])
+            self.assertEqual(result["frame_sizes"], [[239, 100]])
+            self.assertIsNone(result["thumbnail_size"])
+            self.assertEqual(len(bytes.fromhex(result["sha256"])), 32)
+            path.write_bytes(b"not a JPEG")
+            with self.assertRaises(OSError):
+                QEMU.inspect_jpeg(path)
 
 
 if __name__ == "__main__":

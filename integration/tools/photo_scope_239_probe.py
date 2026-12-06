@@ -26,6 +26,10 @@ FIRMWARE_FILES = {
         "0700_part_image/dev/nflasha15_unpacked/lib/libmprctrl.so", 257980,
         "c2a2512a8c4f59addb2fbd4c8f658fc74b62a3a7eed0e281ce09d03c20e1bdd9",
     ),
+    "libmpr.so": (
+        "0700_part_image/dev/nflasha15_unpacked/lib/libmpr.so", 12740352,
+        "40a86215a4a03d30be0f12a492739898c509a5eb221586e774478c545b09bb12",
+    ),
 }
 ORIL_FUNCTIONS = {
     "size_initializer": (0x638DF484, "70b500240c4d7d4412e00c4b04eb4401"),
@@ -40,6 +44,7 @@ ORIL_FUNCTIONS = {
     "jpeg_dimension_logger": (0x636A3768, "364810b578440c46096871f1bff6"),
     "yc_descriptor_bridge": (0x638E66EC, "2de9f04f95b082468b461f9c1e46"),
     "yc_geometry_window": (0x638E649A, "01238df86431a09bbdf884225a955c93"),
+    "jpeg_compressed_input_check": (0x639F7854, "30b587b0002304460593c3684bb90569"),
 }
 NATIVE_CALLS = {
     "raw_crop": (0x638D4C4A, 0x638DF704),
@@ -402,6 +407,38 @@ def replay_firmware(root, *, yc_descriptors=YC_DESCRIPTOR_CASES, jpeg_parameters
     yc_cases = [_replay_yc_geometry(machine, descriptor, pixel_format, stack, source)
                 for descriptor in yc_descriptors for pixel_format in (0, 1, 2, 3, 5)]
 
+    compressed_input_cases = []
+    for width, height, canvas_height, offset_y, expected in (
+            (1616, 1080, 1080, 0, 0), (1616, 680, 680, 0, 0),
+            (1616, 680, 1080, 200, 2), (1616, 680, 1080, 0, 2),
+            (640, 272, 272, 0, 0)):
+        fixture = bytearray(44)
+        struct.pack_into("<11I", fixture, 0, 0x19136800, width, canvas_height,
+                         0, offset_y, width, height, 0, 0, width, height)
+        machine.mem_write(source, bytes(fixture))
+        machine.mem_write(stack, b"\xA5" * 4096)
+        machine.reg_write(arm.UC_ARM_REG_R0, source)
+        machine.reg_write(arm.UC_ARM_REG_R1, 4)
+        machine.reg_write(arm.UC_ARM_REG_SP, stack + 2048)
+        machine.reg_write(arm.UC_ARM_REG_LR, sentinel | 1)
+        for register, value in zip(saved_registers, preserved):
+            machine.reg_write(register, value)
+        machine.emu_start(ORIL_FUNCTIONS["jpeg_compressed_input_check"][0] | 1,
+                          0x639F7876 if expected else sentinel, count=100)
+        expected_pc = 0x639F7876 if expected else sentinel
+        if (machine.reg_read(arm.UC_ARM_REG_PC) != expected_pc or
+                bytes(machine.mem_read(source, len(fixture))) != bytes(fixture)):
+            raise ValueError("Compressed JPEG input check replay diverged")
+        if not expected and (
+                machine.reg_read(arm.UC_ARM_REG_R0) != 0 or
+                machine.reg_read(arm.UC_ARM_REG_SP) != stack + 2048 or
+                [machine.reg_read(register) for register in saved_registers] != preserved):
+            raise ValueError("Compressed JPEG input acceptance replay failed")
+        compressed_input_cases.append({
+            "size": [width, height], "canvas_height": canvas_height, "offset_y": offset_y,
+            "accepted": expected == 0, "stopped_at_error_branch": expected != 0,
+        })
+
     segments, imports = _elf_image(root / FIRMWARE_FILES["libmprctrl.so"][0])
     machine = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_THUMB)
     for address, size, data in segments:
@@ -446,6 +483,7 @@ def replay_firmware(root, *, yc_descriptors=YC_DESCRIPTOR_CASES, jpeg_parameters
         "native_crop_cases": crop_cases,
         "native_jpeg_parameter_cases": jpeg_parameter_cases,
         "native_yc_geometry_cases": yc_cases,
+        "native_compressed_input_cases": compressed_input_cases,
         "native_classifier_cases": classifier_cases,
         "substituted_dependencies": list(division_imports.values()),
         "jpeg_encoding_executed": False,

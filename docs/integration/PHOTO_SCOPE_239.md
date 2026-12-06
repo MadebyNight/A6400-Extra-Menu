@@ -8,16 +8,17 @@
 
 架构沿用 Mod Loader v2、SMOD v2、Sony 原有照片裁切与 JPEG 编码，不采用后台 JPEG 解码重存。工具沿用现有 Docker Linux 环境、Zig 0.13.0、Unicorn 2.1.4 与 pyelftools。研究不要求升级镜像或安装新依赖。
 
-**目前实现裁切几何、JPEG/YC 私有参数构建，以及只读固件探测/原厂函数回放。没有照片模块开关，没有可安装的 SMOD，也没有执行相机 JPEG 编码、预览或真机拍摄验证。**
+**目前已在固定 QEMU 中取得单 JPEG 与 RAW+JPEG 的完整文件通过记录：主图/EXIF 为 `6000×2512`，JPEG 私有预览为 `688×288`；RAW 保留 `6048×4024` 尺寸及 `1616×1080` 全幅预览。已修复预览物理页面别名、原厂写入地址契约和重复封装处理。该结果仅为离线仿真文件验收，没有照片模块开关、可安装的 SMOD、LCD/EVF 构图显示或真机拍摄验证。**
 
 ## 固定输入
 
-- 几何核心初次提交：`a0ff8f31ff4bc71cc56a960516a5e091fa62aa3e`，其源码基点为 `ffa3baef61a627cfab119dd00eb1576987ac59d5`。JPEG/YC 适配为后续工作区增量；此前 Docker 环境改动不属于本功能的新改动。
+- 几何核心提交：`a0ff8f31ff4bc71cc56a960516a5e091fa62aa3e`；首批 JPEG/YC 适配提交：`e180b28`；源码基点为 `ffa3baef61a627cfab119dd00eb1576987ac59d5`。后续 YC 属性适配与 QEMU 实验基于以上提交增量开发；Docker 环境改动单独维护。
 - Fork 的 main：`60d53a533dbe17587f439c193ce195c56676940b`。不能把 Fork 的 Commit 当作本地构建 Commit。
 - 研究文献：`ivica00/bionz-x-research@1c9711cc38467e21f31cf5de88f871f71d47e852`。仅作为阅读来源，不替换环境锁文件中的 bionz 基点。
-- 固件：已解包的 ILCE-6400 FW 2.00 / 8.2.5.7。工具校验四个文件的完整 SHA-256；具体身份列于 `integration/tools/photo_scope_239_probe.py`。
+- 固件：已解包的 ILCE-6400 FW 2.00 / 8.2.5.7。工具校验五个文件的完整 SHA-256，包括新增的 `libmpr.so`；具体身份列于 `integration/tools/photo_scope_239_probe.py`。
 - `av-cam.bin`：16,674,456 字节，SHA-256 `90d515cfec8b936f1ba9a69dcac462816b880297752a652474d67c4bba39125e`，ORIL VA 基址 `0x635c6000`。
 - 原厂文件保留在忽略的本地输入/既有 Docker 缓存，不提交、不上传 Issue。
+- 当前源码、报告均使用 `H:\workspace\A6400-Extra-Menu`，不使用 C 盘工程副本。分析镜像为既有 `a6400-analysis:ubuntu24.04`，ID `sha256:33ee0620705cdbf7a985bd97d117df832ca37e63ca992faf44a8d60adc1c4086`；仿真上游固定 `d0c8dd149ac19056814c11117a5ceca3329d9c11`，QEMU 11.1.3、Unicorn 2.1.4、Zig 0.13.0。
 
 ## 已核对的原厂链
 
@@ -119,6 +120,67 @@
 
 测试将实际适配输出送回同一固件的 JPEG 搬运和 YC 几何窗口，核对三组尺寸一致、源画布不变、偏移居中、默认目标无缩放。该结果只证明参数契约一致，**不证明真实拍摄中的 RAW 隔离、JPEG 像素裁切或 LUT 共存已完成**。
 
+### 24 字节 YC 属性适配
+
+`photo_scope_239_prepare_yc_geometry` 接收十二个小端 u16 字段：`recordW/H, canvasW/H, validX/Y/W/H, targetX/Y/W/H`，生成独立的 40 字节计划。只支持 record、valid、target 尺寸一致且 target 偏移为零的无缩放输入；源 canvas、既有边距不变，只修改副本的有效矩形及对应输出尺寸。越界、缩放、无效对齐或输入/输出重叠均返回失败，不部分写入。
+
+这用于 QEMU 已实际走到的 `ApiCcnrEncode` 私有对象，不能用 MainYC 的参数布局套用所有普通拍摄路径，也不能全局修改 RAW 共用尺寸表。
+
+## QEMU 整机实验增量
+
+工具：`integration/tools/photo_scope_239_qemu.py`。仅支持 Linux 离线仿真，没有相机传输入口。每次使用新报告目录，固件/源码/缓存只读，虚拟 SD 与临时编译放入 tmpfs，报告写到 H 盘。运行结果明确保留 `deployable=false`、`camera_accessed=false`、`sensor_pixels=false`。
+
+### 主图与 EXIF 接入
+
+- 普通拍摄命中 `ApiCcnrEncode`：`0x636b9f30` 的 request 经 `+0x10` 指向 primary 记录；记录的 `+0x10/+0x14` 是主图 u32 宽高。`0x636ba2d0` 的私有对象 `+0x90` 为 24 字节 YC 几何。
+- 只对当前 JPEG 请求生成私有裁切参数，不改 RAW 全局尺寸。L 候选保留源画布，裁切为 `(0,744,6000,2512)`。
+- `libmpr.so:+0x539e88` 为 `FeaCore::MakeWriteStillImage`。StillInfo 的 JPEG JpgInfo 从 `+8` 开始，RAW 信息从 `+0xc10` 开始；两者 EXIF source 不同。JPEG source 的 `+0x5c/+0x60` 为主图尺寸，`+0x64/+0x68` 为 screennail 尺寸。
+- 单 JPEG 模式中的 RAW source 可以为空，不能读取空指针，也不能把“没有 RAW”误判为 JPEG/RAW 共用元数据。
+
+### 预览为何必须单独处理
+
+- 原厂预览源是压缩格式。驱动 `0x639f7854` 要求该格式的 offset 为零、canvas=valid=target。仅设置 `validY=200, validH=680, canvasH=1080` 会被原厂拒绝；工具没有替换错误返回或跳过检查。
+- 新增五组有界回放验证这个分支：三组完整几何接受，两组带边距/偏移的压缩输入到达原厂拒绝分支。原有 43 个用例保留。
+- RAW+JPEG 共用上游预览生产者，不能直接修改该生产者，否则 RAW 的全幅预览也会改变。当前实验保留共享源，使用原厂 resize/encoder 生成另一份 JPEG 私有预览，再交给原厂 writer 封装。
+- 首批预览实验采用 `640×272`，只用于核对独立编码及文件契约。当前候选改为 `688×288`，宽高均为 16 的倍数，与 `6000×2512` 主图的比例相对误差约 `0.0148%`；报告 61、62 已验证其编码与封装。真实传感器视野一致性仍未验证。
+
+### 预览封装的新证据
+
+- 编码返回的长度不包含前面的 `0xa4`（164）字节原厂预留区。一次 H 盘实验返回 3997 字节，完整缓冲区为 4161 字节；原厂生成的 DQT/DHT/SOF/SOS 位于预留区之后。不能把返回值直接作为完整缓冲区长度，否则截掉末尾数据与 EOI。
+- `libmpr.so:+0x47d4a4` 从 JpgInfo `+0xb0/+0xb4` 读取 screennail buffer，并在 `+0x47d51e/+0x47d520` 分别减去/跳过 `0xa4`。`+0x44ad58` 后续填充原厂头部；必须保留这个原厂输入契约，不将压缩流误当作独立 JPEG。
+- H 盘报告 `photo-scope-239-crop-20261206-44` 完整导出编码缓冲区，EOI 在第 4161 字节。离线临时补 SOI 后可解码 `640×272`，这只是定位编码流边界的诊断，**不是最终封装成功，更没有用该补字节结果代替实际文件验收**。
+- 当前工具按 `返回长度 + 原厂预留长度` 取数据，保持预留区交由原厂 writer 填充。早期只检查 JPEG/RAW buffer 的虚拟地址不重叠；后续报告 52、53 证实该检查不足，已改为独立分配并检查物理页面，详见下一节。最终仍须完整解码输出 MPO/JPEG，并与 RAW 预览对照。
+- 仍有 QEMU 输入/菜单时序不稳定：部分运行未触发编码、菜单未返回取景或串口被内核日志交错。失败报告原样保留，不无限自动重试，不作为功能通过记录。工具增加虚拟时间等待、按键释放和步骤截图，继续定位。
+- 报告 `photo-scope-239-crop-20261206-50` 已再次进入 RAW+JPEG 编码链，独立预览长度/预留区检查通过；在核对 RAW 预览 buffer 时，GDB 对 `0x25338000` 的大块读取失败，未执行私有预览写入。工具随后改为最多 4096 字节读取、1024 字节写入并补单测，但不能据此断定真机内存或整条链路正常。
+- 报告 `photo-scope-239-crop-20261206-51` 的步骤截图显示 RAW+JPEG 选择正确，但拍摄后未命中编码观察点，也没有生成 JPEG/ARW，结果为 error。它未验证前述 GDB 适配后的完整封装。
+
+**实验中第二次编码的缓冲空间来自仿真夹具，尚未确认真机上的分配/所有权和并发行为，不可直接移植这些借用地址到 SMOD。QEMU 的合成条纹不证明真实传感器视野、ISP 画质、RAW 样本完整性或 LUT 共存。**
+
+### 共享物理页面与封装接入位置
+
+- 报告 52 已越过大块读取错误，但在替换 JPEG 预览后发现 RAW 预览字节变化，结果为 error。
+- 报告 53 在写入前定位到物理页面别名：JPEG VA `0x24b8c000` 与 RAW VA `0x24be7000` 同时映射到 PA `0x16e0f000`。虚拟地址分离不代表预览数据独立；工具在写入前拒绝这类输入，不跳过 RAW 字节检查。
+- 新增仿真专用分配：校验原厂 `/lib/libc-2.11.2.so` 的 984,276 字节与 SHA-256 `bceb5cfb7769b54bf9c9d178b8a5f4579531c0f60e673cbcae872a8c7a3508fb`，核对 ELF 的 ARM `mmap` 符号 `+0x9de70` 及运行时指令。通过原厂函数实际执行匿名私有映射，并恢复调用者寄存器、栈参数和 Thumb 状态；没有替代分配返回值。映射只存活到仿真进程退出，不代表真机 SMOD 的资源释放与并发所有权已完成。
+- 报告 54 通过独立分配与 RAW 预览字节不变检查，并生成可解码的 JPEG/MPO 和 ARW。主图及 EXIF 为 `6000×2512`，RAW 为 `6048×4024`、其预览为 `1616×1080`；但 JPEG 第二帧仍为 `1616×1080`，没有采用实验中的 `640×272` 私有预览，最终验收仍为 error。
+- 因此将预览替换移到原厂 `libmpr.so:+0x4863a6` 的 JPEG 头部构建调用前，核对 `r1 = StillInfo+8`、`r3 = StillInfo+0xb8`，直接检查封装器实际接收的参数。报告 55 再次在编码前停住、没有生成照片，不能据此评价新的封装接入位置。
+- 报告 56 已命中新的封装接入点并通过首次独立预览替换；原厂随后再次从另一份 `StillInfo` 构建 JPEG，第二份 EXIF source 已是 `6000×2512` 主图与 `640×272` 预览，而预览描述符仍引用旧缓冲区。工具补充重复封装处理：重定向每份描述符，但只写一次私有编码数据，保留原厂已填充的 `0xa4` 字节头部，后续核对 ECS 未改变。主图尺寸不属于已验证裁切计划时拒绝写入。
+- 报告 57、58 分别覆盖 RAW+JPEG 与单 JPEG。两次都生成文件、通过私有预览内存检查，但 MPO 的预览声明长度虽已缩短，实际第二帧在声明偏移处没有有效 SOI，完整解码失败；不能将内存注入成功当作文件通过。报告 57 留存的 ARW 经独立复核，尺寸仍为 `6048×4024`，预览 `1616×1080` 可完整解码。
+- 原厂写入链仍引用原 JPEG 缓冲区的虚拟地址，因此仅更换描述符中的地址不足以更新文件数据源。仿真工具改为使用原厂 `mmap` 对原 JPEG 地址执行匿名私有固定映射；映射前拒绝与 RAW 虚拟页重叠的范围，映射后核对 RAW 字节不变，并在封装前核对两者物理页不重叠。此操作只影响可丢弃的仿真进程，不能据此认为真机 SDS 所有权、释放或并发行为已解决。
+- 报告 59、60 首次分别通过单 JPEG 与 RAW+JPEG 的完整文件验收，JPEG 第二帧均为 `640×272`；RAW+JPEG 的 RAW 尺寸及全幅预览保持不变。
+- 工具要求显式请求的私有预览必须实际接入并出现在完整解码结果中；没有接入不能退回原厂预览而报告通过。导出的 JPEG/ARW 保存在各报告目录的 `capture/`，供文件级复核。
+
+### 当前完整文件验收
+
+| 报告 | 模式 | JPEG 主图 / EXIF | JPEG 私有预览 | RAW 尺寸 / 预览 | 结果 |
+| --- | --- | --- | --- | --- | --- |
+| `photo-scope-239-crop-20261206-61` | 单 JPEG | `6000×2512` | `688×288` | 不适用 | `captured`，两帧及 EXIF 小缩略图完整解码 |
+| `photo-scope-239-crop-20261206-62` | RAW+JPEG | `6000×2512` | `688×288` | `6048×4024` / `1616×1080` | `captured`，JPEG/MPO 与 RAW 预览完整解码 |
+| `photo-scope-239-stock-20261206-63` | 原厂 RAW+JPEG 对照 | `6000×4000` | `1616×1080` 原厂预览 | `6048×4024` / `1616×1080` | `captured`，未启用裁切或私有映射 |
+
+上述报告均保留 `deployable=false`、`camera_accessed=false`、`sensor_pixels=false`。EXIF 小缩略图仍为原厂 `160×120`，尚未进行与宽幅主图的像素视野对照；合成条纹也不能证明主图裁切像素、真实 RAW 样本或 LUT 共存已经验收。拍摄早期偶发停顿仍单独记录，连续文件通过不能证明该仿真时序问题已完全消除。
+
+原厂对照 63 与宽幅实验 62 的 RAW 压缩类型、尺寸和完整数据区长度相同；两者 `24,337,152` 字节 RAW strip 的 SHA-256 均为 `583ef2b76d36748661c58bfc4d40d17e546ff14b7b7558a20fbcaf71d06a01f4`。对照结果保存在 `artifacts/test-reports/photo-scope-239-raw-comparison-20261206.json`，其中 `synthetic_raw_strip_equal=true`，同时明确保留 `sensor_pixels=false`、`raw_samples_verified=false`，不能扩大为真实传感器 RAW 样本验收。
+
 ## 复现
 
 在已有 `a6400-analysis:ubuntu24.04` 镜像中，以只读方式挂载工作区和已有固件缓存。以下 PowerShell 从仓库根目录执行，不构建镜像、不注入相机，临时编译文件置于退出即回收的 `/tmp`：
@@ -132,6 +194,7 @@ docker run --rm --read-only --network none `
   -e ZIG_GLOBAL_CACHE_DIR=/tmp/zig-global `
   -e ZIG_LOCAL_CACHE_DIR=/tmp/zig-local `
   -e XDG_CACHE_HOME=/tmp `
+  -e PYTHONDONTWRITEBYTECODE=1 `
   -e A6400_SCOPE_FIRMWARE_ROOT=/cache/firmware/a6400-v200/firmware.tar_unpacked `
   -w /work a6400-analysis:ubuntu24.04 `
   -u ubuntu -- /opt/venv/bin/python3 -m unittest -v test_photo_scope_239
@@ -145,6 +208,23 @@ python3 integration/tools/photo_scope_239_probe.py \
 ```
 
 探测工具只向标准输出打印报告，不修改输入。没有固件输入时，几何测试仍可运行，原厂回放明确跳过；没有 C 编译器或 ARM 工具时也明确跳过相应测试，不报告为已验证。
+
+QEMU 实验在同一镜像运行，报告目录必须是此前不存在的新目录；`--crop-preview` 是未完成实验，不表示模块已可用：
+
+```powershell
+docker run --rm --read-only --network none `
+  --tmpfs /tmp:rw,exec,mode=1777,size=3g `
+  --mount type=bind,source=H:/workspace/A6400-Extra-Menu,target=/work,readonly `
+  --mount type=bind,source=H:/workspace/A6400-Extra-Menu/artifacts/test-reports,target=/reports `
+  --mount type=volume,source=a6400-dev_dev-cache,target=/cache,readonly `
+  -e PYTHONDONTWRITEBYTECODE=1 -e A6400_QEMU_DIR=/opt/qemu `
+  -w /opt/bionz --entrypoint /opt/venv/bin/python3 a6400-analysis:ubuntu24.04 `
+  /work/integration/tools/photo_scope_239_qemu.py `
+  --firmware-root /cache/firmware/a6400-v200/firmware.tar_unpacked `
+  --data-dir /cache/qemu-inputs/ilce6400-v200 `
+  --out-dir /reports/photo-scope-239-new-run `
+  --crop --crop-preview --raw-jpeg --timeout 240
+```
 
 ### 首轮验证记录
 
@@ -165,12 +245,27 @@ python3 integration/tools/photo_scope_239_probe.py \
 - 相关测试连同 Tab 7/设置门控共 19 项通过；非 root 全量 266 项，261 通过、5 项缺历史归档跳过。语法抽查与 `git diff --check` 通过。
 - 本轮继续复用既有 Docker 镜像；容器均使用 `--rm`，临时编译产物和测试缓存在 `/tmp` 的 tmpfs 中随容器退出回收，没有新增镜像或写入工作区构建产物。
 
+### H 盘恢复后的复验
+
+- Docker Engine 28.0.1、H 盘 Bind Mount、既有固件 Volume 与分析镜像可用；没有使用 C 盘项目副本，没有重装依赖或重建镜像。
+- 相关 24 项测试通过，覆盖 YC 属性计划、单 JPEG 的空 RAW 指针、预览数据/容量/共享区拒绝、RAW 预览不变、解码后主图/EXIF/预览尺寸、GDB 大缓冲区分块读写，以及异常时释放虚拟快门。
+- H 盘非 root 全量回归：277 项，272 通过、5 项缺少历史归档跳过，392.849 秒。报告：`artifacts/test-reports/photo-scope-239-regression-20261206-h.log`。测试内的 USB 驱动提示来自原有 mock，不是真机诊断或驱动操作。
+- 当前 probe 的 48 个有界用例与 QEMU 整机实验分开记录；前者仍为 `jpeg_encoding_executed=false`，不能与后者的实际仿真编码混淆。
+
+### 物理别名与重复封装修复验证
+
+- 独立分配、物理页面别名拒绝、请求私有预览但未接入的拒绝、固件 libc 身份与映射校验均已纳入测试。重复封装适配前，非 root 全量回归为 281 项，276 通过、5 项缺少历史归档跳过，405.482 秒；日志：`artifacts/test-reports/photo-scope-239-regression-20261206-shared-preview.log`。
+- 随后增加重复封装、固定映射的 RAW 虚拟页重叠拒绝以及预览比例/对齐检查。最新相关 30 项全部通过，包含 ARM ABI、原厂固件回放和私有参数适配；重复封装不清空原厂头部，ECS 被修改、主图尺寸不匹配时拒绝写入。
+- 最终代码的非 root 全量回归：284 项，279 通过、5 项缺少历史归档跳过，415.788 秒。日志：`artifacts/test-reports/photo-scope-239-regression-20261206-final.log`。原有 USB 驱动测试输出来自 mock，没有操作 Windows 驱动或相机。
+- 超时报告补充 guest uptime、线程等待点与 CPU 寄存器，不再用后续“缺少 ARW”错误掩盖拍摄超时。失败运行仍单独保留，不作为功能通过。
+- 全部验证复用原有分析镜像，源码和固件缓存只读挂载；临时编译、虚拟 SD、QMP/GDB socket 位于容器 `/tmp`，容器退出后自动回收。最终 `docker ps -a` 为空，未新增或重建镜像；H 盘报告及导出的合成照片作为验收证据保留。
+
 ## 下一段开发计划
 
 | 任务 | 输入与最小动作 | 完成条件 |
 | --- | --- | --- |
-| JPEG 请求隔离 | 已有私有参数构建与 MainYC 调用证据；继续核对注册所得 YC 句柄、异步所有权及原厂共享状态 | 明确独立句柄生命周期，不能只因输入副本未改就宣称真机 RAW 已隔离 |
-| 编码与元数据 | 已确认 JPEG/主图尺寸标签和 YC 有效区域；继续追踪真实像素格式/stride、EXIF、缩略图消费者 | 裁切/编码对齐有原始指令依据，文件与缩略图尺寸一致 |
+| JPEG 请求隔离 | 已有 CCNR 主图私有几何和 QEMU 编码证据；继续核对真机可用的句柄与缓冲区分配、释放和并发所有权 | 不将仿真夹具空间当作真机资源，不全局修改 RAW 几何 |
+| 编码与元数据 | 两种模式已取得宽幅主图/EXIF、私有 screennail 与 RAW 全幅预览的完整文件记录；继续核对小缩略图和真实像素视野 | 预览与小缩略图视野一致，RAW 原始样本及 LUT 共存实测通过 |
 | 照片取景 | 在实际照片图像矩形上实现 2.39:1 显示，追踪 LCD/EVF 和对焦坐标 | 取景范围与 JPEG 保留范围一致，不进入视频或菜单 |
 | SMOD 接入 | 证实上述链后，新增 `photo_scope_239.c` 以及对应打包项，复用现有配置与卸载机制 | 关闭恢复原厂状态，RAW 路径不受扩展裁切影响 |
 | 文件对照 | 获得单独真机测试授权后采集 JPEG/RAW+JPEG | 解码尺寸、画幅、缩略图、LUT 和 RAW 完整性实测通过 |
