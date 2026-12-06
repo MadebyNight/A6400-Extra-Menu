@@ -37,6 +37,9 @@ ORIL_FUNCTIONS = {
     "jpeg_parameter_window": (0x638C9716, "384b8df820506269099323888df85450"),
     "jpeg_main_stage": (0x638C981C, "2de9f041c0b05cf0ccf44ff495710446"),
     "jpeg_dispatch": (0x638C95B4, "2de9f04786b005460e460e9c9a460cb9"),
+    "jpeg_dimension_logger": (0x636A3768, "364810b578440c46096871f1bff6"),
+    "yc_descriptor_bridge": (0x638E66EC, "2de9f04f95b082468b461f9c1e46"),
+    "yc_geometry_window": (0x638E649A, "01238df86431a09bbdf884225a955c93"),
 }
 NATIVE_CALLS = {
     "raw_crop": (0x638D4C4A, 0x638DF704),
@@ -47,6 +50,9 @@ NATIVE_CALLS = {
     "size_consumer_3": (0x63D3E010, 0x638DF3E0),
     "jpeg_main_request": (0x638C9948, 0x638C9688),
     "jpeg_secondary_request": (0x638C9A82, 0x638C9688),
+    "jpeg_main_yc": (0x638C98EA, 0x638E67A4),
+    "yc_descriptor_bridge": (0x638E6816, 0x638E66EC),
+    "yc_registration": (0x638E6792, 0x638E645C),
 }
 SIZE_TABLE = 0x63E6188A
 ASPECT_CLASSIFIER = 0x23884
@@ -54,6 +60,23 @@ CLASSIFIER_CASES = (
     (6000, 4000, 2), (1920, 1080, 1), (6000, 3376, 0xFFFFFFFF),
     (4000, 4000, 0xFFFFFFFF), (6000, 2512, 0xFFFFFFFF),
     (4240, 1776, 0xFFFFFFFF), (3008, 1256, 0xFFFFFFFF),
+)
+JPEG_DIMENSION_LABELS = (
+    ("jpegImageSizeX", 0x28, 0x636A37D0, 0x636A37D4, 0x636A37D2),
+    ("jpegImageSizeY", 0x2A, 0x636A37DA, 0x636A37DE, 0x636A37DC),
+    ("primaryImageSizeX", 0x2C, 0x636A37E4, 0x636A37E8, 0x636A37E6),
+    ("primaryImageSizeY", 0x2E, 0x636A37EE, 0x636A37F2, 0x636A37F0),
+)
+YC_GEOMETRY_LABELS = (
+    "recordSizeX", "recordSizeY", "canvasSizeX", "canvasSizeY",
+    "validOffsetX", "validOffsetY", "validSizeX", "validSizeY",
+    "targetOffsetX", "targetOffsetY", "targetSizeX", "targetSizeY",
+)
+YC_DESCRIPTOR_CASES = (
+    (6000, 4000, 6000, 2512, 0, 744),
+    (4240, 2832, 4240, 1776, 0, 528),
+    (3008, 2000, 3008, 1256, 0, 372),
+    (6016, 4032, 6000, 2512, 8, 760),
 )
 
 
@@ -107,6 +130,58 @@ def _plt_import(segments, imports, address):
     return imports[slot]
 
 
+def _geometry_labels(image):
+    from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB
+    from capstone.arm import ARM_OP_MEM, ARM_OP_REG, ARM_REG_PC
+
+    disassembler = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
+    disassembler.detail = True
+
+    def check(label, offset, load_site, add_site, read_site, base_register, value_register):
+        def instruction(address):
+            decoded = list(disassembler.disasm(
+                image[address - ORIL_BASE:address - ORIL_BASE + 4], address, count=1))
+            if len(decoded) != 1:
+                raise ValueError(f"Missing label instruction at {address:#x}")
+            return decoded[0]
+
+        load, add, read = (instruction(address) for address in (load_site, add_site, read_site))
+        if (load.mnemonic != "ldr" or len(load.operands) != 2 or
+                load.operands[0].type != ARM_OP_REG or
+                load.operands[1].type != ARM_OP_MEM or
+                load.operands[1].mem.base != ARM_REG_PC or load.operands[1].mem.index != 0):
+            raise ValueError(f"Unexpected label literal at {load_site:#x}")
+        register = load.reg_name(load.operands[0].reg)
+        if add.mnemonic != "add" or add.op_str != f"{register}, pc":
+            raise ValueError(f"Unexpected PIC label add at {add_site:#x}")
+        if (read.mnemonic, read.op_str) != (
+                "ldrh", f"{value_register}, [{base_register}, #{offset:#x}]"):
+            raise ValueError(f"Geometry field read mismatch at {read_site:#x}")
+        literal = ((load_site + 4) & ~3) + load.operands[1].mem.disp
+        relative = struct.unpack_from("<i", image, literal - ORIL_BASE)[0]
+        address = add_site + 4 + relative
+        if not ORIL_BASE <= address < ORIL_BASE + len(image):
+            raise ValueError(f"Label address outside image at {load_site:#x}")
+        text = image[address - ORIL_BASE:image.index(0, address - ORIL_BASE)].decode("ascii")
+        name = text.removeprefix("[SDF] ").split("=", 1)[0].split(":", 1)[0].strip()
+        if name != label:
+            raise ValueError(f"Geometry label mismatch at {address:#x}: {text}")
+        return {"offset": f"{offset:#x}", "read_site": f"{read_site:#x}",
+                "label_address": f"{address:#x}", "text": text}
+
+    return {
+        "jpeg_payload": {
+            label: check(label, offset, load, add, read, "r4", "r1")
+            for label, offset, load, add, read in JPEG_DIMENSION_LABELS
+        },
+        "yc_attribute": {
+            label: check(label, 0x14 + 2 * index, 0x6364D3A8 + 0x22 * index,
+                         0x6364D3B0 + 0x22 * index, 0x6364D3B6 + 0x22 * index, "r7", "r3")
+            for index, label in enumerate(YC_GEOMETRY_LABELS)
+        },
+    }
+
+
 def inspect_firmware(root):
     from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB
 
@@ -155,7 +230,7 @@ def inspect_firmware(root):
          for column in range(6)] for row in range(11)
     ]
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "target": "ILCE-6400 FW 2.00 / 8.2.5.7",
         "research_commit": RESEARCH_COMMIT,
         "verification": "offline-static-only",
@@ -168,10 +243,11 @@ def inspect_firmware(root):
         "stock_size_table": table,
         "classifier_offset": f"{ASPECT_CLASSIFIER:#x}",
         "jpeg_request_window": {"start": "0x638c9716", "stop": "0x638c9786"},
+        "geometry_labels": _geometry_labels(image),
         "jpeg_transport": {"dispatcher": "0x638c95b4", "message": "0x560013",
                            "bytes": 84, "not_followed_to_encoder": True},
         "unresolved": [
-            "JPEG request dimension semantics, crop-vs-scale behavior and RAW isolation",
+            "JPEG-only YC descriptor ownership, asynchronous lifetime and crop-vs-scale behavior",
             "JPEG encoder dimension and buffer alignment contracts",
             "EXIF, thumbnail and playback size propagation",
             "LCD/EVF preview geometry and focus coordinates",
@@ -181,7 +257,50 @@ def inspect_firmware(root):
     }
 
 
-def replay_firmware(root):
+def _replay_yc_geometry(machine, descriptor, pixel_format, stack, source):
+    from unicorn import arm_const as arm
+
+    fixture = struct.pack("<6H", *descriptor)
+    machine.mem_write(source, fixture)
+    machine.mem_write(stack, bytes([0xA5]) * 4096)
+    entry_sp = stack + 2048
+    arguments = [0x11223344, source, 0, pixel_format] + [0] * 12
+    machine.mem_write(entry_sp, struct.pack("<16I", *arguments))
+    for register, value in ((arm.UC_ARM_REG_R0, 0x100), (arm.UC_ARM_REG_R1, 0x200),
+                            (arm.UC_ARM_REG_R2, 7), (arm.UC_ARM_REG_R3, 0x1234),
+                            (arm.UC_ARM_REG_SP, entry_sp)):
+        machine.reg_write(register, value)
+    machine.emu_start(ORIL_FUNCTIONS["yc_descriptor_bridge"][0] | 1, 0x638E6792, count=1000)
+    bridge_sp = entry_sp - 0x78
+    canvas_width, canvas_height, width, height, offset_x, offset_y = descriptor
+    expected_arguments = (width, height, canvas_width, canvas_height,
+                          width, height, offset_x, offset_y, width, height, 0, 0)
+    if (machine.reg_read(arm.UC_ARM_REG_PC) != 0x638E6792 or
+            machine.reg_read(arm.UC_ARM_REG_SP) != bridge_sp or
+            struct.unpack("<12H", bytes(machine.mem_read(bridge_sp + 4, 24))) != expected_arguments):
+        raise ValueError("Native YC descriptor-bridge replay failed")
+
+    geometry_sp = bridge_sp - 0x280
+    machine.reg_write(arm.UC_ARM_REG_SP, geometry_sp)
+    machine.reg_write(arm.UC_ARM_REG_R4, 0x1234)
+    machine.reg_write(arm.UC_ARM_REG_R5, 7)
+    machine.reg_write(arm.UC_ARM_REG_R8, 0)
+    machine.emu_start(ORIL_FUNCTIONS["yc_geometry_window"][0] | 1, 0x638E6568, count=150)
+    actual = struct.unpack("<12H", bytes(machine.mem_read(geometry_sp + 0x178, 24)))
+    expected = (width, height, canvas_width, canvas_height, offset_x, offset_y,
+                width, height, 0, 0, width, height)
+    actual_format = machine.mem_read(geometry_sp + 0x192, 1)[0]
+    if (machine.reg_read(arm.UC_ARM_REG_PC) != 0x638E6568 or
+            machine.reg_read(arm.UC_ARM_REG_SP) != geometry_sp or actual != expected or
+            actual_format != {0: 2, 1: 0, 2: 1, 3: 3, 5: 6}[pixel_format] or
+            bytes(machine.mem_read(source, len(fixture))) != fixture):
+        raise ValueError("Native YC attribute-geometry replay failed")
+    return {"descriptor": list(descriptor), "input_format": pixel_format,
+            "attribute_format": actual_format, "geometry": dict(zip(YC_GEOMETRY_LABELS, actual)),
+            "windows": [["0x638e66ec", "0x638e6792"], ["0x638e649a", "0x638e6568"]]}
+
+
+def replay_firmware(root, *, yc_descriptors=YC_DESCRIPTOR_CASES, jpeg_parameters=None):
     import unicorn
     from unicorn import arm_const as arm
 
@@ -231,8 +350,8 @@ def replay_firmware(root):
             crop_cases.append({"source": [source_width, source_height], "mode": mode,
                                "descriptor": list(actual)})
 
-    jpeg_parameter_cases = []
-    for source_size, target_size in (
+    fixtures = []
+    for jpeg_size, primary_size in (
             ((6000, 4000), (6000, 2512)), ((4240, 2832), (4240, 1776)),
             ((3008, 2000), (3008, 1256)), ((6000, 4000), (6000, 4000))):
         fixture = bytearray(0x24)
@@ -240,8 +359,18 @@ def replay_firmware(root):
         struct.pack_into("<I", fixture, 4, 0x11223344)
         struct.pack_into("<H", fixture, 8, 0x2345)
         struct.pack_into("<III", fixture, 0xC, 0x22334455, 0x33445566, 0x44556677)
-        struct.pack_into("<4H", fixture, 0x18, *source_size, *target_size)
+        struct.pack_into("<4H", fixture, 0x18, *jpeg_size, *primary_size)
         fixture[0x20:0x23] = bytes((2, 3, 4))
+        fixtures.append(bytes(fixture))
+    if jpeg_parameters is not None:
+        fixtures = [bytes(parameters) for parameters in jpeg_parameters]
+    jpeg_parameter_cases = []
+    for fixture in fixtures:
+        if len(fixture) != 0x24:
+            raise ValueError("JPEG parameter fixture must be 36 bytes")
+        jpeg_size = struct.unpack_from("<HH", fixture, 0x18)
+        primary_size = struct.unpack_from("<HH", fixture, 0x1C)
+        stream_valid_length, stream_offset = struct.unpack_from("<II", fixture, 0x10)
         machine.mem_write(source, bytes(fixture))
         machine.mem_write(stack, bytes([0xA5]) * 4096)
         for register, value in (
@@ -254,19 +383,24 @@ def replay_firmware(root):
         packet = bytes(machine.mem_read(stack + 2048, 0x70))
         if (machine.reg_read(arm.UC_ARM_REG_PC) != 0x638C9786 or
                 machine.reg_read(arm.UC_ARM_REG_SP) != stack + 2048 or
-                struct.unpack_from("<4H", packet, 0x4C) != (*source_size, *target_size) or
-                struct.unpack_from("<I", packet, 0x30)[0] != 0x11223344 or
-                struct.unpack_from("<I", packet, 0x38)[0] != 0x22334455 or
-                struct.unpack_from("<I", packet, 0x40)[0] != 0x7799CBDD or
-                packet[0x55:0x58] != bytes((2, 3, 4)) or
+                struct.unpack_from("<4H", packet, 0x4C) != (*jpeg_size, *primary_size) or
+                packet[0x28:0x2A] != fixture[:2] or packet[0x30:0x34] != fixture[4:8] or
+                packet[0x34:0x36] != fixture[8:10] or packet[0x38:0x3C] != fixture[12:16] or
+                struct.unpack_from("<I", packet, 0x40)[0] != (
+                    (stream_valid_length + stream_offset + 0x1000) & 0xFFFFFFFF) or
+                packet[0x44:0x48] != fixture[20:24] or packet[0x48:0x4C] != fixture[16:20] or
+                packet[0x55:0x58] != fixture[0x20:0x23] or
                 bytes(machine.mem_read(source, len(fixture))) != bytes(fixture)):
             raise ValueError("Native JPEG parameter-window replay failed")
         jpeg_parameter_cases.append({
-            "input_pairs": [list(source_size), list(target_size)],
+            "jpeg_image_size": list(jpeg_size), "primary_image_size": list(primary_size),
             "request_offsets": ["0x4c", "0x50"],
             "request_pairs": [list(struct.unpack_from("<HH", packet, offset))
                               for offset in (0x4C, 0x50)],
         })
+
+    yc_cases = [_replay_yc_geometry(machine, descriptor, pixel_format, stack, source)
+                for descriptor in yc_descriptors for pixel_format in (0, 1, 2, 3, 5)]
 
     segments, imports = _elf_image(root / FIRMWARE_FILES["libmprctrl.so"][0])
     machine = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_THUMB)
@@ -311,6 +445,7 @@ def replay_firmware(root):
         "verification": "offline-static-and-bounded-unicorn",
         "native_crop_cases": crop_cases,
         "native_jpeg_parameter_cases": jpeg_parameter_cases,
+        "native_yc_geometry_cases": yc_cases,
         "native_classifier_cases": classifier_cases,
         "substituted_dependencies": list(division_imports.values()),
         "jpeg_encoding_executed": False,
