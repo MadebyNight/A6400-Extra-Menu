@@ -10,11 +10,11 @@
 
 **目前已在固定 QEMU 中取得单 JPEG 与 RAW+JPEG 的完整文件通过记录：主图/EXIF 为 `6000×2512`，JPEG 私有预览为 `688×288`；RAW 保留 `6048×4024` 尺寸及 `1616×1080` 全幅预览。已修复预览物理页面别名、原厂写入地址契约和重复封装处理。该结果仅为离线仿真文件验收，没有照片模块开关、可安装的 SMOD、LCD/EVF 构图显示或真机拍摄验证。**
 
-2026-12-08 已恢复开发，查清用户态映射容量、32 KiB 写入补齐和预览 YC 格式三个契约。保留原厂 `(3,3)` 格式后，私有预览约 `15 KB`，合成图像与主图一致；新增自动图像对照，不能以“可解码”代替画面校验。最终代码使用原厂 `0x2fa` 独立资源，单 JPEG 与 RAW+JPEG 文件链、合成图像对照、句柄关闭释放均通过；相关 42 项测试全部通过，全量 296 项中 291 通过、5 项因历史归档缺失跳过。仍未完成用户态模块接入、真机像素视野与 LUT 验证。
+2026-12-08 已恢复开发，查清用户态映射容量、32 KiB 写入补齐和预览 YC 格式三个契约。保留原厂 `(3,3)` 格式后，私有预览约 `15 KB`，合成图像与主图一致；新增自动图像对照，不能以“可解码”代替画面校验。原厂 `0x2fa` 独立资源的单 JPEG 与 RAW+JPEG 文件链、合成图像对照、句柄关闭释放均通过，已提交为 `dd7442a`。随后实际执行用户态 DMM 三个入口，两种拍摄模式均完成申请、关闭与释放返回信息；当前相关 46 项测试全部通过，全量 300 项中 295 通过、5 项因历史归档缺失跳过。用户态验证目前是编码后的独立探针，尚未承接编码工作区；仍未完成 SMOD 接入、真机像素视野与 LUT 验证。
 
 ## 固定输入
 
-- 几何核心提交：`a0ff8f31ff4bc71cc56a960516a5e091fa62aa3e`；首批 JPEG/YC 适配提交：`e180b28`；完整文件封装与 RAW 隔离提交：`4b441a4`；源码基点为 `ffa3baef61a627cfab119dd00eb1576987ac59d5`。后续实验基于以上提交增量开发；Docker 环境改动单独维护。
+- 几何核心提交：`a0ff8f31ff4bc71cc56a960516a5e091fa62aa3e`；首批 JPEG/YC 适配提交：`e180b28`；完整文件封装与 RAW 隔离提交：`4b441a4`；预览格式与独立内存验证提交：`dd7442a`；源码基点为 `ffa3baef61a627cfab119dd00eb1576987ac59d5`。后续实验基于以上提交增量开发；Docker 环境改动单独维护。
 - Fork 的 main：`60d53a533dbe17587f439c193ce195c56676940b`。不能把 Fork 的 Commit 当作本地构建 Commit。
 - 研究文献：`ivica00/bionz-x-research@1c9711cc38467e21f31cf5de88f871f71d47e852`。仅作为阅读来源，不替换环境锁文件中的 bionz 基点。
 - 固件：已解包的 ILCE-6400 FW 2.00 / 8.2.5.7。工具校验五个文件的完整 SHA-256，包括新增的 `libmpr.so`；具体身份列于 `integration/tools/photo_scope_239_probe.py`。
@@ -196,7 +196,7 @@
 | --- | --- |
 | ORIL `0x63940284`，`AllocNew` | `r0` 为 DMM 资源类型，不是字节数；`r1` 为标志、`r2` 为等待参数、`r3` 为 112 字节返回区，第五参数为客户端号 |
 | ORIL `0x63940720`，`Free` | 句柄在 `r0`，释放模式在 `r1`，客户端号在 `r2`；分配并打开的资源使用模式 `2`，先关闭本次引用再释放 |
-| `libmprctrl.so:+0x20240` | 导出的 `DmmAccess::DmmAllocateAndOpen(unsigned int)`，用户态入口；已核对 ELF 符号及其调用的原厂传输函数，尚未完成实际用户态分配验证 |
+| `libmprctrl.so:+0x20240` | 导出的 `DmmAccess::DmmAllocateAndOpen(unsigned int)`，用户态入口；已核对 ELF 符号、原厂传输函数并完成 QEMU 用户态实际调用，返回有效 `0x2fa` 资源 |
 | `libmprctrl.so:+0x1fcf4` / `+0x1f718` | 导出的 `DmmCloseAndFree(unsigned short)` / `BufFree(unsigned char*)`，分别管理资源句柄与返回信息缓冲区，不能混为一次 free |
 | `libmprctrl.so:+0x213f8` / `+0x21408` / `+0x21420` / `+0x21438` | 原厂读取区段数、物理地址、容量及句柄；新增 6 个有界回放用例验证其真实布局和索引步幅，不替代实际分配 |
 
@@ -236,6 +236,18 @@
 2026-12-08 首次全量为 `295` 项、`290` 通过、`5` 项缺历史归档跳过，`390.209` 秒，日志为 `photo-scope-239-regression-20261208-native-resources.log`；它早于 YC 格式与资源区的最终修正。最终代码的非 root 全量为 `296` 项、`291` 通过、`5` 项缺历史归档跳过，`385.235` 秒，日志为 `photo-scope-239-regression-20261208-final.log`，不覆盖此前证据。
 
 原厂 RAW+JPEG 对照、旧 `0x1b9` 的运行 05、最终 `0x2fa` 的运行 09，其 `24,337,152` 字节 RAW strip 的 SHA-256 均为 `583ef2b76d36748661c58bfc4d40d17e546ff14b7b7558a20fbcaf71d06a01f4`，RAW 内嵌全幅 JPEG 的 SHA-256 均为 `94ed74d79fbadafe5eb709db50744216516c85d5357646f7e5f65a4f2b2a4db8`。`photo-scope-239-raw-comparison-20261208.json` 保存完整对照，仍明确为合成 RAW 数据。`photo-scope-239-preview-comparison-20261208.json` 则以新检查器重读旧错误格式文件，确认它会被图像对照拒绝；未改写旧运行报告。
+
+## 用户态 DMM 接口实测（2026-12-08）
+
+`--probe-user-resources` 在 `MakeWriteStillImage` 用户态现场，实际执行 `libmprctrl.so` 的申请、关闭及返回信息释放函数，不替代 IPC 或伪造响应。运行前校验整个库身份，调用前再次核对函数指纹及 CPSR；仅接受用户态 Thumb，实测 `CPSR=0x60000030`。GDB 设置的 PC 为偶数指令地址；C 函数指针须保留 ELF 符号的 Thumb 位，报告中分别保存 `address` 和 `callable_address`。
+
+- `DmmAllocateAndOpen(0x2fa)` 返回 24 字节头及首个完整区段：操作码 `0x8001`、状态 `0`、区段数 `1`，地址 `0x3e980a00`、容量 `1,024,000`。用户态返回标识随调用方变化，不能套用内核服务号 `0x55` 的布局。
+- `DmmCloseAndFree(handle)` 以布尔 `1` 表示成功，与内核 `Free` 的成功返回 `0` 不同。随后 `BufFree(reply)` 释放返回信息，它是 `void` 函数，不以 r0 判断成功。
+- 三阶段复用最初保存的调用现场，全部结束后恢复。返回点命中但调用栈不符时拒绝把原现场恢复到另一线程；存在尚未返回的注入调用时，清理流程保持可丢弃的 guest 暂停，避免在错误寄存器上下文继续运行。该保护不等于真机并发生命周期验收。
+- 运行 `photo-scope-239-user-dmm-20261208-10`（单 JPEG）和 `-11`（RAW+JPEG）均为 `captured`，`allocated`、`released`、`reply_freed` 均为 `true`，完整文件及合成图像对照通过。运行 11 的 RAW strip 与全幅预览和原厂对照哈希相同，证据为 `photo-scope-239-user-dmm-comparison-20261208.json`；仍为合成 RAW 数据。
+- 相关 46 项通过；非 root 全量 `300` 项、`295` 通过、`5` 项因缺少历史归档跳过，`382.091` 秒，日志 `photo-scope-239-regression-20261208-user-dmm.log`。没有新增镜像，临时产物随容器退出回收。
+
+当前用户态探针发生在预览编码后、文件写入前，申请的区段随即关闭，**没有把编码工作区换成用户态申请的资源，也没有形成 SMOD**。独立的静态/有界工具 `photo_scope_239_probe.py` 不执行 IPC，其 `user_dmm_interface.runtime_allocation_verified=false` 继续保留；整机实测证据位于 QEMU 报告。`backing_memory_ownership_verified=false`、`deployable=false` 和真实像素验证标志均不变。
 
 ## 复现
 
@@ -284,6 +296,8 @@ docker run --rm --read-only --network none `
 
 上述命令显式启用原厂独立工作区 `--native-preview-memory`；完整只读 DMM 观察追加 `--trace-resources`。独立工作区实验会只在申请至释放期间打开 DMM 断点，报告的 `dmm_summary.scope` 标明窗口范围。`--native-preview-memory` 要求同时启用 `--crop-preview`，不提供分配失败后的借用缓冲区回退。省略此开关的借用空间路径仅为旧 QEMU 夹具对照，不是真机模块实现。
 
+追加 `--probe-user-resources` 可复现独立用户态 DMM 三阶段探针；该参数要求 `--native-preview-memory`，不改变实际编码工作区的申请方式。
+
 ### 首轮验证记录
 
 - 新增 7 项测试通过，其中有 1,595 组与独立有理数模型的几何对照。
@@ -322,7 +336,7 @@ docker run --rm --read-only --network none `
 
 | 任务 | 输入与最小动作 | 完成条件 |
 | --- | --- | --- |
-| JPEG 请求隔离 | 已修正原厂 YC 格式、真实映射容量及写入补齐；继续验证 `0x2fa` 资源、用户态入口、失败释放、并发及缓存一致性 | 不将仿真夹具空间当作真机资源，不覆盖其他映射，不全局修改 RAW 几何 |
+| JPEG 请求隔离 | 已修正原厂 YC 格式、真实映射容量及写入补齐，已实测用户态资源接口；下一步以其承接编码工作区，再验证失败释放、并发及缓存一致性 | 不将仿真夹具空间当作真机资源，不覆盖其他映射，不全局修改 RAW 几何 |
 | 编码与元数据 | 两种模式已取得宽幅主图/EXIF、私有 screennail 与 RAW 全幅预览的完整文件记录；继续核对小缩略图和真实像素视野 | 预览与小缩略图视野一致，RAW 原始样本及 LUT 共存实测通过 |
 | 照片取景 | 在实际照片图像矩形上实现 2.39:1 显示，追踪 LCD/EVF 和对焦坐标 | 取景范围与 JPEG 保留范围一致，不进入视频或菜单 |
 | SMOD 接入 | 证实上述链后，新增 `photo_scope_239.c` 以及对应打包项，复用现有配置与卸载机制 | 关闭恢复原厂状态，RAW 路径不受扩展裁切影响 |
