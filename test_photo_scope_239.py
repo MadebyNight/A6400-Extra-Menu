@@ -514,6 +514,115 @@ class PhotoScopeProbeTests(unittest.TestCase):
 
 
 class PhotoScopeQemuToolTests(unittest.TestCase):
+    def test_codec_summary_tracks_retries_devices_and_the_width_before_preview_encoding(self):
+        first = "cxd90014-sa: jpeg_encode op=0x1900 pa=0x15ef8000 w=4 h=2512 pitch=64 src_yc=0xff040000\n"
+        middle = first.replace("w=4", "w=3").replace("pitch=64", "pitch=48")
+        ready = "cxd90014-sa: tanz_ready pa=0x15ef8000\n"
+        sort = "cxd90014-sa: tanz_sort pa=0x15ef8980\n"
+        log = ("cxd90014-sa1: wr +0x110 = 0x01001800\n" + ready + first + middle * 123 +
+               "cxd90014-sa0: wr +0x110 = 0x01001800\n" + ready + first +
+               "cxd90014-sa1: wr +0x110 = 0x01001800\n" + ready + first + middle * 122 +
+               first.replace("op=0x1900", "op=0x1600") + sort +
+               "cxd90014-sa: tanz_sort ok ecs_len=364633\n")
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "codec.log"
+            path.write_text(log, encoding="utf-8")
+            summary = QEMU.summarize_codec_log(path)
+        self.assertTrue(summary["diagnostic_only"])
+        self.assertEqual(summary["unattributed_events"], 0)
+        attempts = summary["tanz_passes"]
+        self.assertEqual([entry["device"] for entry in attempts], [1, 0, 1])
+        self.assertEqual([entry["strip_width_sum_pixels"] for entry in attempts], [5968, 64, 5920])
+        self.assertEqual(attempts[0]["sorts"], [])
+        self.assertEqual(attempts[2]["sorts"], [{"strip_width_sum_pixels": 5920, "strip_count": 123}])
+
+    def test_codec_summary_does_not_infer_width_for_unobserved_or_unattributed_layouts(self):
+        encode = "cxd90014-sa: jpeg_encode op=0x1900 pa=0x15ef8000 w=3 h=2512 pitch=64 src_yc=0xff040000\n"
+        log = (encode + "cxd90014-sa1: wr +0x110 = 0x01001800\n" +
+               "cxd90014-sa: tanz_ready pa=0x15ef8000\n" + encode +
+               "cxd90014-sa: tanz_sort pa=0x15ef8980\n")
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "codec.log"
+            path.write_text(log, encoding="utf-8")
+            summary = QEMU.summarize_codec_log(path)
+        self.assertEqual(summary["unattributed_events"], 1)
+        attempt = summary["tanz_passes"][0]
+        self.assertEqual(attempt["unclassified_strips"], 1)
+        self.assertEqual(attempt["sorts"], [{"strip_width_sum_pixels": None, "strip_count": 1}])
+
+    def test_private_preview_restores_the_completed_object_and_rejects_a_foreign_return_stack(self):
+        observer, memory, _ = self.preview_fixture(False)
+        observer.rows.append({})
+        memory[0x20000:0x200B8] = b"B" * 0xB8
+        original_command = observer.remote.command.side_effect
+        observer.remote.command.side_effect = lambda packet: "OK" if packet.startswith("G") else original_command(packet)
+        call = {"stack": 0x27000, "object_pointer": 0x20000, "object_before": b"A" * 0xB8,
+                "registers": "01234567"}
+        observer.preview_call = call
+        before = bytes(memory)
+        with self.assertRaisesRegex(RuntimeError, "Concurrent caller"):
+            observer.restore_preview_caller(0x27800)
+        self.assertEqual(bytes(memory), before)
+        observer.remote.command.assert_not_called()
+        observer.restore_preview_caller(0x27000)
+        self.assertEqual(memory[0x20000:0x200B8], b"A" * 0xB8)
+        self.assertEqual(bytes(memory[:0x20000]), before[:0x20000])
+        self.assertEqual(bytes(memory[0x200B8:]), before[0x200B8:])
+        self.assertIsNone(observer.preview_call)
+        self.assertTrue(observer.rows[-1]["private_preview_caller_restored"])
+        self.assertIn(unittest.mock.call("G01234567"), observer.remote.command.call_args_list)
+
+    def test_repeated_ccnr_preparation_keeps_the_original_crop_and_rejects_changed_dimensions(self):
+        for reset_yc, changed in ((False, False), (True, False), (False, True)):
+            with self.subTest(reset_yc=reset_yc, changed=changed), tempfile.TemporaryDirectory() as temporary:
+                observer, memory, _ = self.preview_fixture(False)
+                observer.out_dir = Path(temporary)
+                observer.crop = True
+                request, link, primary, obj = 0x21000, 0x20000, 0x22000, 0x24000
+                struct.pack_into("<I", memory, request + 0x10, link)
+                struct.pack_into("<3I", memory, link, primary, primary, primary)
+                struct.pack_into("<2I", memory, primary + 0x10, 6000, 4000)
+                source_yc = struct.pack("<12H", 6000, 4000, 6000, 4000, 0, 0, 6000, 4000,
+                                        0, 0, 6000, 4000)
+                cropped_yc = struct.pack("<12H", 6000, 2512, 6000, 4000, 0, 744, 6000, 2512,
+                                         0, 0, 6000, 2512)
+                memory[obj + 0x90:obj + 0xA8] = source_yc
+                crop = struct.pack("<4I", 0, 744, 6000, 2512)
+                plan = bytearray(64)
+                struct.pack_into("<6H", plan, 0, 6000, 4000, 6000, 2512, 0, 744)
+                plan[48:] = crop
+                events = [0x636B9F30, 0x636BA2D0] * 2
+                position = 0
+                observer.remote.read_reg.side_effect = lambda register: {
+                    0: obj, 1: request, 5: obj, 13: 0x27800, 15: events[position]}.get(register, 0)
+                observer.remote.read_packet.return_value = "T05thread:01;"
+                def step(thread):
+                    nonlocal position
+                    if position == 1:
+                        if reset_yc:
+                            memory[obj + 0x90:obj + 0xA8] = source_yc
+                        if changed:
+                            struct.pack_into("<2I", memory, primary + 0x10, 4240, 2832)
+                    if position == len(events) - 1:
+                        observer.stop_requested.set()
+                    else:
+                        position += 1
+                    return "T05thread:01;"
+                observer.remote.step_over.side_effect = step
+                with patch.object(QEMU, "prepare_plan", return_value=bytes(plan)) as prepare, \
+                        patch.object(QEMU, "prepare_yc_plan", return_value=cropped_yc + crop) as prepare_yc, \
+                        patch.dict("sys.modules", {"tools.research.gdb_rsp": Mock(parse_tid=lambda packet: "01")}):
+                    observer.observe()
+                prepare.assert_called_once()
+                if changed:
+                    self.assertIn("Repeated CCNR request changed", observer.errors[0])
+                    self.assertEqual(struct.unpack_from("<2I", memory, primary + 0x10), (4240, 2832))
+                else:
+                    self.assertFalse(observer.errors)
+                    self.assertEqual(struct.unpack_from("<2I", memory, primary + 0x10), (6000, 2512))
+                    self.assertEqual(memory[obj + 0x90:obj + 0xA8], cropped_yc)
+                    self.assertEqual(prepare_yc.call_count, 2 if reset_yc else 1)
+
     def test_user_dmm_reply_uses_dynamic_reply_id_and_verified_extent_layout(self):
         data = struct.pack("<HhHHHHIII", 0x8001, 0, 42, 0x1234, 1, 0,
                            QEMU.PREVIEW_RESOURCE_UNIT, 0x3E980A00, 1024000)
@@ -572,10 +681,20 @@ class PhotoScopeQemuToolTests(unittest.TestCase):
         observer.remote.send_packet.assert_called_once_with("vCont;c")
 
     def test_user_dmm_probe_closes_lease_frees_reply_and_restores_original_caller(self):
+        self.check_user_resource_cycle(False)
+
+    def test_user_dmm_lease_survives_caller_restore_and_is_closed_from_a_later_user_context(self):
+        self.check_user_resource_cycle(True)
+
+    def test_user_dmm_lease_is_closed_before_a_deferred_preview_error_is_reported(self):
+        self.check_user_resource_cycle(True, "synthetic encoder failure")
+
+    def check_user_resource_cycle(self, retained, preview_error=None):
         with tempfile.TemporaryDirectory() as temporary:
             observer, memory, still_info = self.preview_fixture(False)
             observer.out_dir = Path(temporary)
             observer.crop = observer.crop_preview = False
+            observer.user_preview_memory = retained
             observer.rows.append({"pc": "0x6000"})
             observer.library_breakpoints = {0x6000: {"label": "make_write_still", "signature": bytes(8).hex()}}
             observer.user_allocator = {name: {"address": 0x28000 + index * 0x100, "signature": bytes(16).hex()}
@@ -606,23 +725,81 @@ class PhotoScopeQemuToolTests(unittest.TestCase):
             arguments = []
             def resume(packet):
                 pending = observer.pending_user_resource
-                if pending:
+                if pending and registers[15] != pending["return_pc"]:
                     arguments.append((pending["phase"], registers[0]))
                     registers[0] = {"allocate": 0x20000, "close_free": 1, "free_reply": 0}[pending["phase"]]
                     registers[13], registers[15] = pending["stack"], pending["return_pc"]
             observer.remote.send_packet.side_effect = resume
             observer.call_user_resource(0x6000, 0x27800, "allocate")
-            # observe() resumes an already prepared call once at startup.
+            # The first resume has already executed the allocation in this synchronous fixture.
             arguments.clear()
             with patch.dict("sys.modules", {"tools.research.gdb_rsp": Mock(parse_tid=lambda packet: "01")}):
                 observer.observe()
             self.assertFalse(observer.errors)
+            if retained:
+                self.assertTrue(observer.user_resource["allocated"])
+                self.assertFalse(observer.user_resource["released"])
+                self.assertFalse(observer.user_resource["reply_freed"])
+                self.assertEqual(observer.user_resource["owner"], "user_dmm")
+                self.assertIs(observer.user_resource, observer.preview_resource)
+                self.assertEqual(observer.user_resource["address"], 0x3E980A00)
+                self.assertEqual(registers, original)
+                self.assertEqual([event["phase"] for event in observer.user_resource["events"]], ["allocate"])
+                # Cleanup starts from a later caller, not the allocation caller's saved registers.
+                original.update({0: 9, 13: 0x26000, 15: 0x6100})
+                registers.clear()
+                registers.update(original)
+                previous = observer
+                observer = QEMU.GeometryObserver(previous.remote, previous.library, False, previous.out_dir,
+                    {0x6100: previous.library_breakpoints[0x6000]}, user_allocator=previous.user_allocator,
+                    user_preview_memory=True, user_resource=previous.user_resource)
+                self.assertTrue(observer.user_resource_transferred)
+                observer.preview_error = preview_error
+                # The next stock writer closes the transferred lease even without crop edits.
+                with patch.dict("sys.modules", {"tools.research.gdb_rsp": Mock(parse_tid=lambda packet: "01")}):
+                    observer.observe()
+                if preview_error:
+                    self.assertEqual(observer.errors, ["RuntimeError: " + preview_error])
+                else:
+                    self.assertFalse(observer.errors)
+                self.assertTrue(observer.preview_resource["released"])
             self.assertTrue(all(observer.user_resource[key] for key in ("allocated", "released", "reply_freed")))
             self.assertEqual([event["phase"] for event in observer.user_resource["events"]],
                              ["allocate", "close_free", "free_reply"])
-            self.assertEqual(arguments[1:], [("close_free", 42), ("free_reply", 0x20000)])
+            phases = [("close_free", 42), ("free_reply", 0x20000)]
+            self.assertEqual(arguments, phases)
             self.assertIsNone(observer.pending_user_resource)
             self.assertEqual(registers, original)
+
+    def test_user_dmm_lease_cannot_be_freed_through_the_kernel_client_api(self):
+        observer, memory, _ = self.preview_fixture(False)
+        observer.user_preview_memory = True
+        before = bytes(memory)
+        with self.assertRaisesRegex(RuntimeError, "user-mode close/free"):
+            observer.call_preview_resource(0x636A90D4, 0x6780, False)
+        observer.remote.command.assert_not_called()
+        self.assertEqual(bytes(memory), before)
+
+    def test_failed_user_preview_skips_mapping_until_the_safe_user_cleanup_boundary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            observer, _, _ = self.preview_fixture(False)
+            observer.out_dir = Path(temporary)
+            observer.native_preview_memory = observer.user_preview_memory = True
+            observer.preview_error = "synthetic encoder failure"
+            observer.library_breakpoints = {0x6000: {"label": "jpg_info_return", "signature": bytes(8).hex()}}
+            observer.jpg_inputs[0x27838] = 0x20000
+            observer.remote.read_reg.side_effect = lambda register: {
+                4: 0x20000, 13: 0x27800, 15: 0x6000}.get(register, 0)
+            observer.remote.read_packet.return_value = "T05thread:01;"
+            def finish_step(thread):
+                observer.stop_requested.set()
+                return "T05thread:01;"
+            observer.remote.step_over.side_effect = finish_step
+            with patch.dict("sys.modules", {"tools.research.gdb_rsp": Mock(parse_tid=lambda packet: "01")}):
+                observer.observe()
+            self.assertFalse(observer.errors)
+            self.assertFalse(observer.preview_regions)
+            self.assertFalse(observer.jpg_inputs)
 
     def test_rejected_native_allocation_is_closed_before_the_original_error_is_reported(self):
         for address, expected in ((0x97800000, "unsupported physical extent"),
@@ -666,8 +843,25 @@ class PhotoScopeQemuToolTests(unittest.TestCase):
                 QEMU.capture_checks({"test.JPG": {**image, "preview_rgb_mae": metric}}, None,
                                     observations, True, True, True)
 
-    def test_private_resize_preserves_native_yc_format_and_rejects_unknown_format_before_writing(self):
-        for native_format in (None, struct.pack("<2I", 3, 3)):
+    def test_crop_only_and_stock_controls_reject_corrupt_main_with_the_original_preview(self):
+        for crop in (False, True):
+            image = {"width": 6000, "height": 2512 if crop else 4000,
+                     "exif_size": [6000, 2512 if crop else 4000],
+                     "frame_sizes": [[6000, 2512 if crop else 4000], [1616, 1080]],
+                     "preview_rgb_mae": [[0.21, 0.11, 0.42]]}
+            observations = [{"candidate_ccnr_crop": [6000, 4000, 6000, 2512, 0, 744]}] if crop else []
+            with self.subTest(crop=crop):
+                checks = QEMU.capture_checks({"test.JPG": image}, None, observations, crop,
+                                             synthetic_preview=True)
+                self.assertTrue(checks["synthetic_preview_matches_main"])
+                self.assertIsNone(checks["preview_size_matches_plan"])
+                image["preview_rgb_mae"] = [[110.42, 108.52, 112.87]]
+                with self.assertRaisesRegex(ValueError, "main image pattern"):
+                    QEMU.capture_checks({"test.JPG": image}, None, observations, crop,
+                                        synthetic_preview=True)
+
+    def test_private_resize_and_encoder_share_output_format_and_reject_unknown_source_before_writing(self):
+        for native_format in (None, struct.pack("<2I", 0, 1), *QEMU.PREVIEW_FORMATS):
             with self.subTest(native_format=native_format), tempfile.TemporaryDirectory() as temporary:
                 observer, memory, _ = self.preview_fixture(False)
                 observer.out_dir = Path(temporary)
@@ -675,24 +869,34 @@ class PhotoScopeQemuToolTests(unittest.TestCase):
                 observer.preview_resize = {"source_address": 0x1A000}
                 observer.preview_source_format = native_format
                 observer.ccnr_crop = {"preview_plan": bytes(40)}
-                observer.remote.read_reg.side_effect = lambda register: {
-                    1: 0x18000, 6: 0x25000, 13: 0x27800, 15: 0x636BD0BC}.get(register, 0)
+                memory[0x18060:0x18068] = struct.pack("<2I", 3, 4)
+                program_counters = iter((0x636BD0BC, 0x63C6B3F4))
+                def read_register(register):
+                    if register == 15:
+                        return next(program_counters)
+                    return {1: 0x18000, 2: 0x22000, 6: 0x25000, 13: 0x27800}.get(register, 0)
+                observer.remote.read_reg.side_effect = read_register
                 observer.remote.read_packet.return_value = "T05thread:01;"
                 observer.remote.interrupt.return_value = "T02thread:01;"
                 before = bytes(memory)
                 def finish_step(thread):
-                    observer.stop_requested.set()
+                    if len(observer.rows) == 2:
+                        observer.stop_requested.set()
                     return "T05thread:01;"
                 observer.remote.step_over.side_effect = finish_step
                 with patch.dict("sys.modules", {"tools.research.gdb_rsp": Mock(parse_tid=lambda packet: "01")}):
                     observer.observe()
-                if native_format is None:
+                if native_format not in QEMU.PREVIEW_FORMATS:
                     self.assertIn("native packed YC", observer.errors[0])
                     self.assertEqual(bytes(memory), before)
                 else:
                     self.assertFalse(observer.errors)
-                    self.assertEqual(bytes(memory[0x180D8:0x180E0]), native_format)
-                    self.assertEqual(observer.preview_resize["format"], native_format)
+                    expected_format = native_format
+                    self.assertEqual(bytes(memory[0x180D8:0x180E0]), expected_format)
+                    self.assertEqual(bytes(memory[0x2205C:0x22064]), expected_format)
+                    self.assertEqual(bytes(memory[0x18060:0x18068]), before[0x18060:0x18068])
+                    self.assertEqual(observer.preview_source_format, native_format)
+                    self.assertEqual(observer.preview_resize["format"], expected_format)
 
     def test_preview_mapping_uses_owned_capacity_and_rejects_other_file_segments(self):
         info = bytearray(0xC0)
@@ -740,7 +944,9 @@ class PhotoScopeQemuToolTests(unittest.TestCase):
                 observer.native_preview_memory = True
                 observer.preview_resource = {"handle": 42, "released": False}
                 observer.preview_call = {"result": 0x20000, "output_address": 0x18000000,
-                                         "header_reserved_bytes": 0xA4, "registers": "01234567"}
+                                         "header_reserved_bytes": 0xA4, "registers": "01234567",
+                                         "stack": 0x27800, "object_pointer": 0x21000,
+                                         "object_before": bytes(0xB8)}
                 struct.pack_into("<2I", memory, 0x20000, 100, 0)
                 observer.physical_read = Mock(return_value=b"invalid encoded preview")
                 observer.remote.read_reg.side_effect = lambda register: {
@@ -751,7 +957,7 @@ class PhotoScopeQemuToolTests(unittest.TestCase):
                 with patch.dict("sys.modules", {"tools.research.gdb_rsp": Mock(parse_tid=lambda packet: "01")}):
                     observer.observe()
                 observer.call_preview_resource.assert_called_once_with(0x636A90D4, 0x27800, False)
-                observer.remote.command.assert_called_once_with("G01234567")
+                observer.remote.command.assert_any_call("G01234567")
                 self.assertIsNone(observer.preview_call)
                 self.assertIsNotNone(observer.preview_error)
                 self.assertFalse(observer.errors)
