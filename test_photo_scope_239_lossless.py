@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -61,6 +62,28 @@ class LosslessCropTests(unittest.TestCase):
                           len(output) if capacity is None else capacity, alignment, ctypes.byref(result))
         self.assertEqual(source.raw[:len(data)], data)
         return status, output.raw[:result.bytes], result
+
+    def test_guide_receipt_checks_alpha_blending_on_bright_and_dark_backgrounds(self):
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from photo_scope_239_module_qemu import inspect_guides
+        finally:
+            sys.path.pop(0)
+        image = self.Image.new('RGB', (640, 480))
+        for x in range(640):
+            value = x * 235 // 639
+            image.paste((value, value, value), (x, 0, x + 1, 480))
+        path = Path(self.temporary.name) / 'guides.png'
+        image.save(path)
+        self.assertFalse(inspect_guides(path)['visible'])
+        for y in (106, 373):
+            for x in range(640):
+                background = image.getpixel((x, y))[0]
+                mixed = (255 * 136 + background * 119) // 255
+                image.putpixel((x, y), (mixed, mixed, mixed))
+        image.save(path)
+        self.assertTrue(inspect_guides(path, (106, 373), (10, 630))['visible'])
+        self.assertFalse(inspect_guides(path)['visible'])
 
     def assert_pixels(self, source, output, result):
         from PIL import ImageChops

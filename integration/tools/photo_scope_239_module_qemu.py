@@ -44,9 +44,14 @@ def inspect_guides(path, rows=(89, 390), span=(60, 580)):
             pixel = image.getpixel((x, y))
             above = image.getpixel((x, y - 1))
             below = image.getpixel((x, y + 1))
-            if (max(pixel) - min(pixel) <= 3 and
-                    (max(abs(a - b) for a, b in zip(pixel, above)) >= 25 or
-                     max(abs(a - b) for a, b in zip(pixel, below)) >= 25)):
+            # RGBA4444 0xfff8 uses alpha 8/15. A white test bar at 235
+            # therefore changes by only ten levels, while a black bar changes by 136.
+            references = (above, below)
+            if (max(pixel) - min(pixel) <= 3 and any(
+                    max(abs(value - (255 * 136 + background * 119) // 255)
+                        for value, background in zip(pixel, reference)) <= 3 and
+                    max(abs(value - background) for value, background in zip(pixel, reference)) >= 6
+                    for reference in references)):
                 changed += 1
         coverage.append(changed / (span[1] - span[0]))
     return {'rows': list(rows), 'coverage': coverage, 'visible': all(value >= 0.8 for value in coverage)}
@@ -233,7 +238,16 @@ def run(args):
                     result = verify_arw(before, exported, expected_size=(6048, 4024))
                     if result['preview_size'] != [1616, 1080]:
                         raise ValueError('RAW full-frame preview changed')
+                    data = raw.read_bytes()
+                    offset = result['strip_offset']
+                    result['raw_strip_sha256'] = hashlib.sha256(
+                        data[offset:offset + result['strip_bytes']]).hexdigest()
                     report['raw'].append(result)
+                if args.off_check:
+                    raw_hashes = [entry['raw_strip_sha256'] for entry in report['raw']]
+                    report['raw_synthetic_samples_match_off'] = len(set(raw_hashes)) == 1
+                    if not report['raw_synthetic_samples_match_off']:
+                        raise ValueError('Synthetic RAW samples changed between module ON and OFF')
             report['result'] = 'captured'
     except Exception as error:
         report['error'] = f'{type(error).__name__}: {error}'
