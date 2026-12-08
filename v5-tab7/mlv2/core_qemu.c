@@ -1239,6 +1239,13 @@ static int load_code(Mod *m) {
     return 0;
 }
 
+static int keep_hooks_when_off(const Mod *m) {
+    /* PhotoScope239 must finish descriptors for a file already being written.
+     * Its OFF entry stops cropping new images and removes the LCD guides.
+     */
+    return !ml_strcmp(m->name, "螢幕 60fps") || !ml_strcmp(m->name, "照片 2.39:1");
+}
+
 static void sync_sub_config(const Mod *m) {
     if (m->kind != KIND_V2 || !m->sub_count || !m->addr) return;
     uint8_t *dst = (uint8_t *)(m->addr + m->code_size + m->sub_bss_off);
@@ -1290,7 +1297,7 @@ static void enable_loaded(Mod *m, int on_arg) {
             /* RearLcd60fps shares its libbackup.so Backup_read(+0x1204) hook with Wifi5GHz.
              * Keep its hook permanently installed in transparent passthrough mode even when
              * saved OFF or toggled OFF, so Wifi5GHz never loses 5GHz regulatory overrides (Postmortem #30). */
-            if (!ml_strcmp(m->name, "螢幕 60fps")) {
+            if (keep_hooks_when_off(m)) {
                 m->enabled = 0;
                 m->off_called = 1;
                 ml_log("mod_saved_off", m->addr);
@@ -1308,7 +1315,7 @@ static void enable_loaded(Mod *m, int on_arg) {
 }
 
 static void toggle_ex(Mod *m, int on_arg) {
-    int keep_hook = !ml_strcmp(m->name, "螢幕 60fps");
+    int keep_hook = keep_hooks_when_off(m);
     if (!m->enabled) {
         if (m->invalid) return;
         if (m->stale) { m->invalid = 1; return; }
