@@ -239,6 +239,7 @@ static const char *tr_text(const char *s, int lang) {
     if (!ml_strcmp(s, "螢幕校色"))       return lang == LANG_ZH_CN ? "屏幕校色" : "LCD Color Cal";
     if (!ml_strcmp(s, "電影 10b 4:2:2")) return lang == LANG_ZH_CN ? "电影 10b 4:2:2" : "Cinema 10b 4:2:2";
     if (!ml_strcmp(s, "安全復位還原"))   return lang == LANG_ZH_CN ? "安全复位还原" : "Safe Reset";
+    if (!ml_strcmp(s, "照片 2.39:1"))    return lang == LANG_ZH_CN ? "照片 2.39:1" : "Photo 2.39:1";
     /* Cine422 submenu labels & options */
     if (!ml_strcmp(s, "錄影模式"))       return lang == LANG_ZH_CN ? "录影模式" : "Video Mode";
     if (!ml_strcmp(s, "6K超採1080 10b")) return lang == LANG_ZH_CN ? "6K超采1080 10b" : "6K->1080 10b";
