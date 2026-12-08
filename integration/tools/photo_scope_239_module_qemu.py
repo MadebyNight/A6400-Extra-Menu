@@ -31,16 +31,16 @@ def verify_outputs(images, cropped_names):
             raise ValueError(f'JPEG, EXIF, preview or thumbnail verification failed for {name}')
 
 
-def inspect_guides(path):
+def inspect_guides(path, rows=(89, 390), span=(60, 580)):
     from PIL import Image
 
     image = Image.open(path).convert('RGB')
     if image.size != (640, 480):
         raise ValueError('Guide receipt requires the native 640x480 LCD surface')
-    rows = []
-    for y in (89, 390):
+    coverage = []
+    for y in rows:
         changed = 0
-        for x in range(60, 580):
+        for x in range(*span):
             pixel = image.getpixel((x, y))
             above = image.getpixel((x, y - 1))
             below = image.getpixel((x, y + 1))
@@ -48,8 +48,8 @@ def inspect_guides(path):
                     (max(abs(a - b) for a, b in zip(pixel, above)) >= 25 or
                      max(abs(a - b) for a, b in zip(pixel, below)) >= 25)):
                 changed += 1
-        rows.append(changed / 520)
-    return {'rows': [89, 390], 'coverage': rows, 'visible': all(value >= 0.8 for value in rows)}
+        coverage.append(changed / (span[1] - span[0]))
+    return {'rows': list(rows), 'coverage': coverage, 'visible': all(value >= 0.8 for value in coverage)}
 
 
 def run(args):
@@ -143,6 +143,19 @@ def run(args):
                     report['lcd_guides'] = inspect_guides(args.out_dir / 'before_shutter.png')
                     if not report['lcd_guides']['visible']:
                         raise RuntimeError('LCD scope guides were absent from the photo view')
+                    if args.evf_check:
+                        session.press('eye-sensor', settle=0)
+                        wait_guest(6)
+                        screenshot('evf-guides')
+                        report['evf_guides'] = inspect_guides(args.out_dir / 'evf-guides.png',
+                                                             (106, 373), (10, 630))
+                        if not report['evf_guides']['visible']:
+                            raise RuntimeError('EVF scope guides were absent')
+                        session.press('eye-sensor', settle=0)
+                        wait_guest(6)
+                        screenshot('lcd-after-evf')
+                        if not inspect_guides(args.out_dir / 'lcd-after-evf.png')['visible']:
+                            raise RuntimeError('LCD scope guides did not return after EVF')
                     expected = {}
                     for shot in range(args.shots):
                         before = session.sh('cat /tmp_bt/mods/photo_scope_239.log 2>/dev/null')
@@ -242,6 +255,7 @@ def main():
     mode.add_argument('--raw-jpeg', action='store_true')
     mode.add_argument('--raw-only', action='store_true')
     parser.add_argument('--off-check', action='store_true')
+    parser.add_argument('--evf-check', action='store_true')
     parser.add_argument('--timeout', type=float, default=300)
     return run(parser.parse_args())
 

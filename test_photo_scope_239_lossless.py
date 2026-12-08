@@ -354,6 +354,19 @@ class LosslessCropTests(unittest.TestCase):
         machine.emu_start(ticks[-1] | 1, 0x800000, count=1000000)
         self.assertEqual(len(ticks), 2)
         self.assertEqual(bytes(machine.mem_read(0xA00000, len(original))), original)
+        machine.mem_write(0xB02000, struct.pack('<I', 0x15EC4D90))
+        grid[1], grid[2], grid[8], grid[10] = 43, 682, 0, 1024
+        machine.mem_write(0x910000 + 0xDC8 + 0x48, struct.pack('<18I', *grid))
+        machine.emu_start(ticks[-1] | 1, 0x800000, count=1000000)
+        self.assertEqual(len(ticks), 3)
+        expected = bytearray(original)
+        for y in (106, 373):
+            expected[y * 640 * 2:(y + 1) * 640 * 2] = b'\xf8\xff' * 640
+        self.assertEqual(bytes(machine.mem_read(0xA00000, len(original))), bytes(expected))
+        machine.mem_write(bss + 1024, struct.pack('<I', 0))
+        machine.emu_start(ticks[-1] | 1, 0x800000, count=1000000)
+        self.assertEqual(len(ticks), 4)
+        self.assertEqual(bytes(machine.mem_read(0xA00000, len(original))), original)
 
 
 if __name__ == '__main__':
