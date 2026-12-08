@@ -44,6 +44,7 @@ LIBRARY_BREAKPOINTS = {
 LIBC_FILE = ("0700_part_image/dev/nflasha7_unpacked/lib/libc-2.11.2.so", 984276,
              "bceb5cfb7769b54bf9c9d178b8a5f4579531c0f60e673cbcae872a8c7a3508fb")
 PREVIEW_SIZE = (688, 288)
+PREVIEW_FORMATS = (struct.pack("<2I", 3, 3), struct.pack("<2I", 3, 5))
 PREVIEW_RESOURCE_UNIT = 0x2FA
 RESOURCE_BREAKPOINTS = (0x635DD770, 0x635DD782)
 
@@ -115,6 +116,45 @@ def inspect_user_resource(data):
         raise ValueError("User DMM allocation has an unsupported physical extent")
     return {"handle": handle, "reply_id": reply_id, "flags": flags, "unit": unit,
             "address": address, "capacity": capacity}
+
+
+def summarize_codec_log(path):
+    summary = {"diagnostic_only": True, "tanz_passes": [], "unattributed_events": 0}
+    active = {}
+    device = None
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            match = re.match(r"cxd90014-sa(\d+):", line)
+            if match:
+                device = int(match[1])
+            if "cxd90014-sa: tanz_ready pa=" in line:
+                entry = {"device": device, "strip_count": 0, "strip_width_sum_pixels": 0,
+                         "unclassified_strips": 0, "sorts": []}
+                summary["tanz_passes"].append(entry)
+                active[device] = entry
+            elif "cxd90014-sa: jpeg_encode op=0x1900 " in line:
+                match = re.search(r" w=(\d+) h=(\d+) pitch=(\d+) src_yc=(0x[0-9a-fA-F]+)", line)
+                if device is None or device not in active or not match:
+                    summary["unattributed_events"] += 1
+                    continue
+                entry = active[device]
+                width, height, pitch = map(int, match.groups()[:3])
+                entry["strip_count"] += 1
+                # Only sum the observed SRAM MCU-column layout of the fixed QEMU model.
+                if int(match[4], 16) >= 0xF0000000 and width * 16 == pitch:
+                    entry["strip_width_sum_pixels"] += pitch
+                else:
+                    entry["unclassified_strips"] += 1
+                entry["height"] = height
+            elif "cxd90014-sa: tanz_sort pa=" in line:
+                if device is None or device not in active:
+                    summary["unattributed_events"] += 1
+                    continue
+                entry = active[device]
+                entry["sorts"].append({"strip_width_sum_pixels": (
+                    None if entry["unclassified_strips"] else entry["strip_width_sum_pixels"]),
+                    "strip_count": entry["strip_count"]})
+    return summary
 
 
 def guest_uptime(text):
@@ -323,7 +363,8 @@ def capture_checks(jpegs, raw, observations, crop, crop_preview=False, synthetic
 class GeometryObserver:
     def __init__(self, remote, library, crop, out_dir, library_breakpoints, crop_preview=False,
                  physical_read=None, physical_mapping=None, allocator=None, trace_resources=False,
-                 native_preview_memory=False, user_allocator=None):
+                 native_preview_memory=False, user_allocator=None, user_preview_memory=False,
+                 user_resource=None):
         self.remote = remote
         self.library = library
         self.crop = crop
@@ -336,9 +377,11 @@ class GeometryObserver:
         self.pending_dmm = {}
         self.unmatched_dmm_returns = 0
         self.native_preview_memory = native_preview_memory
-        self.preview_resource = None
+        self.preview_resource = user_resource
         self.user_allocator = user_allocator
-        self.user_resource = None
+        self.user_preview_memory = user_preview_memory
+        self.user_resource = user_resource
+        self.user_resource_transferred = user_resource is not None
         self.pending_user_resource = None
         self.pending_resource = None
         self.rows = []
@@ -445,12 +488,24 @@ class GeometryObserver:
                              "output_address": output_address, "source_address": source_address,
                              "header_reserved_bytes": struct.unpack_from("<I", request, 0xD0)[0]}
         object_pointer = self.remote.read_reg(5)
-        self.write(object_pointer, self.memory(object_pointer, 0xB8), self.preview_initial_object)
+        object_before = self.memory(object_pointer, 0xB8)
+        self.preview_call.update({"object_pointer": object_pointer, "object_before": object_before})
+        self.write(object_pointer, object_before, self.preview_initial_object)
         for index, value in ((0, self.remote.read_reg(5)), (1, request_pointer), (2, result_pointer),
                              (13, new_stack), (14, pc | 1), (15, 0x636BD7D0)):
             if self.remote.command(f"P{index:x}={struct.pack('<I', value).hex()}") != "OK":
                 raise RuntimeError("Could not enter QEMU private preview encoding call")
         self.resume()
+
+    def restore_preview_caller(self, stack):
+        call = self.preview_call
+        if not call or stack != call["stack"]:
+            raise RuntimeError("Concurrent caller reached the private preview return point")
+        self.write(call["object_pointer"], self.memory(call["object_pointer"], 0xB8), call["object_before"])
+        if self.remote.command("G" + call["registers"]) != "OK":
+            raise RuntimeError("Could not restore QEMU context after preview encoding")
+        self.preview_call = None
+        self.rows[-1]["private_preview_caller_restored"] = True
 
     def initialize_native_preview_header(self):
         resource = self.preview_resource
@@ -468,6 +523,8 @@ class GeometryObserver:
                                                                "bytes": 0xA4, "alias": alias}
 
     def call_preview_resource(self, pc, stack, allocate):
+        if self.user_preview_memory:
+            raise RuntimeError("User-owned preview resources require their user-mode close/free API")
         if stack & 0x1FFF < 0x1400:
             raise RuntimeError("QEMU preview worker has insufficient stack for native DMM call")
         function = "dmm_alloc_new" if allocate else "dmm_free"
@@ -610,8 +667,13 @@ class GeometryObserver:
                 raise RuntimeError("User DMM probe requires a saved user-mode Thumb caller")
             self.pending_user_resource = {"registers": saved, "cpsr": cpsr,
                                           "stack": (stack - 16) & ~7, "return_pc": pc}
-            self.user_resource = {"allocated": False, "released": False, "reply_freed": False,
-                                  "caller_cpsr": cpsr, "events": [], "error": None}
+            if phase == "allocate":
+                if self.user_resource is not None:
+                    raise RuntimeError("User DMM resource already exists")
+                self.user_resource = {"allocated": False, "released": False, "reply_freed": False,
+                                      "caller_cpsr": cpsr, "events": [], "error": None}
+            elif not self.user_resource or not self.user_resource["allocated"]:
+                raise RuntimeError("User DMM cleanup has no allocated lease")
         pending = self.pending_user_resource
         pending["phase"] = phase
         argument = (PREVIEW_RESOURCE_UNIT if phase == "allocate" else self.user_resource["handle"]
@@ -663,7 +725,11 @@ class GeometryObserver:
                                 self.user_resource.update(inspect_user_resource(data))
                             except ValueError as error:
                                 self.user_resource["error"] = str(error)
-                            next_phase = "close_free" if handle != 0xFFFF else "free_reply"
+                            if self.user_preview_memory and not self.user_resource["error"]:
+                                self.user_resource["owner"] = "user_dmm"
+                                self.preview_resource = self.user_resource
+                            else:
+                                next_phase = "close_free" if handle != 0xFFFF else "free_reply"
                     elif phase == "close_free":
                         self.user_resource["released"] = value == 1
                         if value != 1:
@@ -679,6 +745,8 @@ class GeometryObserver:
                     self.pending_user_resource = None
                     if self.user_resource["error"]:
                         raise RuntimeError(self.user_resource["error"])
+                    if self.user_preview_memory and self.preview_error:
+                        raise RuntimeError(self.preview_error)
                     registers = [self.remote.read_reg(index) for index in range(4)]
                     stack = self.remote.read_reg(13)
                 resource_result = None
@@ -777,6 +845,12 @@ class GeometryObserver:
                         if self.user_allocator and self.user_resource is None:
                             self.call_user_resource(pc, stack, "allocate")
                             continue
+                        if self.user_preview_memory and self.user_resource_transferred:
+                            if not self.user_resource:
+                                raise RuntimeError("Private preview has no primed user DMM lease")
+                            if not self.user_resource["released"]:
+                                self.call_user_resource(pc, stack, "close_free")
+                                continue
                         if self.crop_preview and self.preview_bytes and not self.preview_storage:
                             self.allocate_preview(pc, stack, registers[2])
                             continue
@@ -816,9 +890,10 @@ class GeometryObserver:
                             if input_pointer is None:
                                 raise RuntimeError("JPEG mapped-region return has no matched caller")
                             record = input_pointer + 0x28
-                            self.preview_regions[record] = inspect_preview_mapping(
-                                info, self.memory(record, 8), len(self.preview_bytes))
-                            self.rows[-1]["preview_owning_mapping"] = self.preview_regions[record]
+                            if not self.preview_error:
+                                self.preview_regions[record] = inspect_preview_mapping(
+                                    info, self.memory(record, 8), len(self.preview_bytes))
+                                self.rows[-1]["preview_owning_mapping"] = self.preview_regions[record]
                         self.rows[-1]["jpg_info"] = info.hex()
                         for offset in range(0, 0xC0, 0x10):
                             address, length = struct.unpack_from("<2I", info, offset)
@@ -856,11 +931,17 @@ class GeometryObserver:
                         primary = struct.unpack_from("<I", link_data)[0]
                         dimensions = self.memory(primary + 0x10, 8)
                         width, height = struct.unpack("<II", dimensions)
-                        descriptor = struct.pack("<6H", width, height, width, height, 0, 0)
-                        parameters = bytearray(36)
-                        struct.pack_into("<4H", parameters, 24, width, height, width, height)
-                        plan = prepare_plan(self.library, descriptor, bytes(parameters))
-                        self.ccnr_crop = {"plan": plan, "object": registers[0]}
+                        if self.ccnr_crop and self.ccnr_crop["object"] == registers[0]:
+                            plan = self.ccnr_crop["plan"]
+                            if (primary != self.ccnr_crop["primary"] or (width, height) not in (
+                                    struct.unpack_from("<2H", plan), struct.unpack_from("<2H", plan, 4))):
+                                raise RuntimeError("Repeated CCNR request changed its primary record or dimensions")
+                        else:
+                            descriptor = struct.pack("<6H", width, height, width, height, 0, 0)
+                            parameters = bytearray(36)
+                            struct.pack_into("<4H", parameters, 24, width, height, width, height)
+                            plan = prepare_plan(self.library, descriptor, bytes(parameters))
+                            self.ccnr_crop = {"plan": plan, "object": registers[0], "primary": primary}
                         self.write(primary + 0x10, dimensions, struct.pack("<II", *struct.unpack_from(
                             "<HH", plan, 4)))
                         self.rows[-1]["candidate_ccnr_crop"] = list(struct.unpack("<6H", plan[:12]))
@@ -868,12 +949,14 @@ class GeometryObserver:
                     current = self.remote.read_reg(5)
                     geometry = self.memory(current + 0x90, 24)
                     self.rows[-1]["ccnr_yc_geometry"] = list(struct.unpack("<12H", geometry))
-                    if self.crop and self.ccnr_crop and current == self.ccnr_crop["object"]:
+                    if (self.crop and self.ccnr_crop and current == self.ccnr_crop["object"] and
+                            geometry != self.ccnr_crop.get("yc_geometry")):
                         plan = prepare_yc_plan(self.library, geometry)
                         if struct.unpack_from("<4I", plan, 24) != struct.unpack_from(
                                 "<4I", self.ccnr_crop["plan"], 48):
                             raise RuntimeError("CCNR private YC crop differs from the JPEG size plan")
                         self.write(current + 0x90, geometry, plan[:24])
+                        self.ccnr_crop["yc_geometry"] = plan[:24]
                 if pc == 0x63C58E2A:
                     self.rows[-1]["api_object"] = self.memory(self.remote.read_reg(4), 0x380).hex()
                 if pc in (0x63C5DAC2, 0x63C5DB80):
@@ -903,7 +986,7 @@ class GeometryObserver:
                 if pc == 0x636BD0BC:
                     self.rows[-1]["preview_before_resize"] = self.memory(registers[1], 0x110).hex()
                     if self.preview_call:
-                        if self.preview_source_format != struct.pack("<2I", 3, 3):
+                        if self.preview_source_format not in PREVIEW_FORMATS:
                             raise RuntimeError("Private preview has no verified native packed YC format")
                         width, height = PREVIEW_SIZE
                         pointer = registers[1]
@@ -951,12 +1034,14 @@ class GeometryObserver:
                         raise RuntimeError(f"QEMU preview preparation/encoding returned {status:#x}")
                     if pc == 0x636A90D4 and self.crop_preview:
                         if self.preview_call:
+                            call = self.preview_call
+                            self.restore_preview_caller(stack)
                             try:
                                 if status != 0:
                                     raise RuntimeError(f"Private QEMU preview encoder failed: {status:#x}")
-                                length, quality = struct.unpack("<2I", self.memory(self.preview_call["result"], 8))
-                                address = self.preview_call["output_address"]
-                                reserved = self.preview_call["header_reserved_bytes"]
+                                length, quality = struct.unpack("<2I", self.memory(call["result"], 8))
+                                address = call["output_address"]
+                                reserved = call["header_reserved_bytes"]
                                 total_length = length + reserved
                                 self.preview_encoded = {"address": address, "length": total_length,
                                                         "encoder_bytes": length, "header_reserved_bytes": reserved}
@@ -970,24 +1055,30 @@ class GeometryObserver:
                                 self.rows[-1]["private_preview_contract"] = inspect_preview_ecs(self.preview_bytes)
                             except Exception as error:
                                 self.preview_error = f"{type(error).__name__}: {error}"
-                            saved = self.preview_call["registers"]
-                            self.preview_call = None
-                            if self.remote.command("G" + saved) != "OK":
-                                raise RuntimeError("Could not restore QEMU context after preview encoding")
                             self.rows[-1]["private_preview_encoded"] = self.preview_encoded
-                            if self.native_preview_memory:
+                            if self.native_preview_memory and not self.user_preview_memory:
                                 self.call_preview_resource(pc, self.remote.read_reg(13), False)
                                 continue
-                            if self.preview_error:
+                            if self.preview_error and not self.user_preview_memory:
                                 raise RuntimeError(self.preview_error)
                         elif not self.preview_encoded:
-                            if self.native_preview_memory and not self.preview_resource:
-                                if self.preview_source_format != struct.pack("<2I", 3, 3):
+                            if self.user_preview_memory:
+                                if not self.preview_resource or self.preview_resource["released"]:
+                                    raise RuntimeError("Private preview has no live user DMM lease")
+                                try:
+                                    if self.preview_source_format not in PREVIEW_FORMATS:
+                                        raise RuntimeError("Private preview has no verified native packed YC format")
+                                    self.initialize_native_preview_header()
+                                except (RuntimeError, OSError) as error:
+                                    self.preview_error = f"{type(error).__name__}: {error}"
+                            elif self.native_preview_memory and not self.preview_resource:
+                                if self.preview_source_format not in PREVIEW_FORMATS:
                                     raise RuntimeError("Private preview has no verified native packed YC format")
                                 self.call_preview_resource(pc, stack, True)
                                 continue
-                            self.repeat_preview(pc, stack)
-                            continue
+                            if not self.preview_error:
+                                self.repeat_preview(pc, stack)
+                                continue
                 if pc in (0x636BD0C0, 0x63C6B2EC, 0x63C6B406):
                     status = self.remote.read_reg(4) if pc == 0x63C6B406 else registers[0]
                     self.rows[-1]["preview_stage_return"] = status
@@ -1101,6 +1192,9 @@ def run(args):
               "camera_accessed": False, "deployable": False, "sensor_pixels": False,
               "native_preview_memory": args.native_preview_memory,
               "user_resource_probe_requested": args.probe_user_resources,
+              "user_preview_memory": args.user_preview_memory,
+              "priming_capture_requested": args.prime_capture or args.user_preview_memory,
+              "codec_trace_requested": args.trace_codec,
               "bionz_commit": commit, "breakpoints": [hex(address) for address in breakpoints]}
     packaged.DEFAULT_ULOGIO = args.data_dir / "ulogio.bin"
     try:
@@ -1122,6 +1216,7 @@ def run(args):
             before.mkdir()
             remote = None
             observer = None
+            codec_log = scratch / "codec.log"
             try:
                 with packaged.PackagedSession(scratch / "run", args.data_dir, sd_image=sd,
                                                timeout_s=120) as session:
@@ -1172,6 +1267,12 @@ def run(args):
                         finally:
                             report["menu_steps"] = menu_steps
 
+                    # Upstream records an approximately 19-22 s initial capture window.
+                    # Avoid the observed 15 s early triggers; this is not a readiness proof.
+                    uptime = sample_uptime()
+                    if uptime < 19:
+                        wait_guest(19 - uptime)
+                    report["minimum_initial_shutter_uptime"] = 19
                     report["before_shutter"] = snapshot("before_shutter")
                     report["sequencer_before"] = session.read_sequencer()
                     report["uptime_before"] = session.sh("cat /proc/uptime")
@@ -1196,7 +1297,8 @@ def run(args):
                                                      in library_breakpoints.items()}
                     allocator = preview_allocator(maps_text, args.firmware_root) if args.crop_preview else None
                     report["preview_allocator"] = allocator
-                    user_allocator = user_resource_functions(maps_text, args.firmware_root) if args.probe_user_resources else None
+                    user_allocator = user_resource_functions(maps_text, args.firmware_root) if (
+                        args.probe_user_resources or args.user_preview_memory) else None
                     report["user_dmm_functions"] = user_allocator
                     for address in (*breakpoints, *library_breakpoints):
                         if not remote.insert_breakpoint(address, kind=2):
@@ -1224,48 +1326,105 @@ def run(args):
                             address += size
                         return pages
 
+                    def capture_once(prefix=""):
+                        observer.thread.start()
+                        if not observer.ready.wait(10):
+                            raise RuntimeError("QEMU observation worker did not resume the guest")
+                        hold_guest_shutter(session.qmp, wait_guest)
+                        print(f"QEMU {prefix}shutter sent", flush=True)
+                        deadline = time.monotonic() + args.timeout
+                        while time.monotonic() < deadline:
+                            if observer.errors:
+                                raise RuntimeError(observer.errors[0])
+                            if any("released_yc_handle" in row or "ccnr_complete" in row for row in observer.rows):
+                                wait_guest(8)
+                                break
+                            if b"Entering exception monitor" in (scratch / "run/serial.log").read_bytes():
+                                raise RuntimeError("QEMU guest entered exception monitor")
+                            time.sleep(2)
+                        else:
+                            report["after_shutter"] = snapshot(prefix + "after_timeout")
+                            report["sequencer_after"] = session.read_sequencer()
+                            report["main_yc_timeout"] = True
+                            report["timeout_diagnostics"] = {}
+                            try:
+                                report["timeout_diagnostics"]["uptime"] = session.sh("cat /proc/uptime")
+                                report["timeout_diagnostics"]["tasks"] = session.sh(
+                                    f"for task in /proc/{maps['pid']}/task/*; do echo $task; "
+                                    "cat $task/comm $task/wchan 2>/dev/null; echo; done", 30)
+                                report["timeout_diagnostics"]["cpu_registers"] = [
+                                    session.qmp.command("human-monitor-command", **{
+                                        "command-line": "info registers", "cpu-index": cpu})
+                                    for cpu in range(len(report["gdb_threads"]))]
+                            except Exception as error:
+                                report["timeout_diagnostics"]["error"] = f"{type(error).__name__}: {error}"
+                        report["after_shutter"] = snapshot(prefix + "after_shutter")
+                        observer.stop_requested.set()
+                        observer.thread.join(timeout=35)
+                        if observer.thread.is_alive():
+                            raise RuntimeError("QEMU observation worker did not stop before virtual SD eject")
+                        if observer.errors:
+                            raise RuntimeError(observer.errors[0])
+
+                    user_resource = None
+                    if args.prime_capture or args.user_preview_memory:
+                        # Obtain a proven user-mode caller with a stock priming capture. Keep its
+                        # lease across the next shot; this is a fixture, not a module startup hook.
+                        priming_dir = args.out_dir / "priming"
+                        priming_dir.mkdir()
+                        observer = GeometryObserver(remote, library, False, priming_dir,
+                                                    library_breakpoints, trace_resources=args.trace_resources,
+                                                    user_allocator=user_allocator if args.user_preview_memory else None,
+                                                    user_preview_memory=args.user_preview_memory)
+                        capture_once("priming-")
+                        user_resource = observer.user_resource
+                        report["priming_capture"] = {"observations": observer.rows,
+                                                     "resource_at_end": {key: value for key, value in
+                                                                         (user_resource or {}).items()
+                                                                         if key != "events"}}
+                        if report.get("main_yc_timeout"):
+                            raise RuntimeError("Stock priming capture did not complete")
+                        if args.user_preview_memory and (not user_resource or
+                                not user_resource["allocated"] or user_resource["released"]):
+                            raise RuntimeError("Stock priming capture did not retain its user DMM lease")
+                        session.eject_sd()
+                        report["priming_capture"]["files"] = packaged.export_sd_tree(sd, before)
+                        report["priming_capture"]["jpegs"] = {
+                            str(path.relative_to(before)): inspect_jpeg(path) for path in before.rglob("*.JPG")}
+                        if not report["priming_capture"]["jpegs"] or any(
+                                image["frame_sizes"] != [[6000, 4000], [1616, 1080]]
+                                for image in report["priming_capture"]["jpegs"].values()):
+                            raise RuntimeError("Priming JPEG did not preserve the stock image and preview")
+                        report["priming_capture"]["checks"] = capture_checks(
+                            report["priming_capture"]["jpegs"], None, observer.rows, False,
+                            synthetic_preview=True)
+                        for path in before.rglob("*"):
+                            if path.is_file() and path.suffix.upper() in (".JPG", ".ARW"):
+                                destination = args.out_dir / "priming" / path.relative_to(before)
+                                destination.parent.mkdir(parents=True, exist_ok=True)
+                                shutil.copyfile(path, destination)
+                        if not session.insert_sd():
+                            raise RuntimeError("QEMU virtual SD did not remount after priming")
+                        wait_guest(12)
+                        report["before_shutter"] = snapshot("before_test_shutter")
+                        report["sequencer_before"] = session.read_sequencer()
+                        report["uptime_before"] = session.sh("cat /proc/uptime")
+                        stop = remote.interrupt()
+                        if not stop or not stop.startswith(("S", "T")):
+                            raise RuntimeError("Could not pause the primed guest before observing the test shot")
+                        for address in (*breakpoints, *library_breakpoints):
+                            if not remote.insert_breakpoint(address, kind=2):
+                                raise RuntimeError("Could not observe the primed test shot")
+                    if args.trace_codec:
+                        session.qmp.command("human-monitor-command", **{
+                            "command-line": f"logfile {codec_log}"})
+                        session.qmp.command("human-monitor-command", **{"command-line": "log unimp"})
                     observer = GeometryObserver(remote, library, args.crop, args.out_dir,
                                                 library_breakpoints, args.crop_preview, physical_read,
                                                 physical_mapping, allocator, args.trace_resources,
-                                                args.native_preview_memory, user_allocator)
-                    observer.thread.start()
-                    if not observer.ready.wait(10):
-                        raise RuntimeError("QEMU observation worker did not resume the guest")
-                    hold_guest_shutter(session.qmp, wait_guest)
-                    print("QEMU shutter sent", flush=True)
-                    deadline = time.monotonic() + args.timeout
-                    while time.monotonic() < deadline:
-                        if observer.errors:
-                            raise RuntimeError(observer.errors[0])
-                        if any("released_yc_handle" in row or "ccnr_complete" in row for row in observer.rows):
-                            wait_guest(8)
-                            break
-                        if b"Entering exception monitor" in (scratch / "run/serial.log").read_bytes():
-                            raise RuntimeError("QEMU guest entered exception monitor")
-                        time.sleep(2)
-                    else:
-                        report["after_shutter"] = snapshot("after_timeout")
-                        report["sequencer_after"] = session.read_sequencer()
-                        report["main_yc_timeout"] = True
-                        report["timeout_diagnostics"] = {}
-                        try:
-                            report["timeout_diagnostics"]["uptime"] = session.sh("cat /proc/uptime")
-                            report["timeout_diagnostics"]["tasks"] = session.sh(
-                                f"for task in /proc/{maps['pid']}/task/*; do echo $task; "
-                                "cat $task/comm $task/wchan 2>/dev/null; echo; done", 30)
-                            report["timeout_diagnostics"]["cpu_registers"] = [
-                                session.qmp.command("human-monitor-command", **{
-                                    "command-line": "info registers", "cpu-index": cpu})
-                                for cpu in range(len(report["gdb_threads"]))]
-                        except Exception as error:
-                            report["timeout_diagnostics"]["error"] = f"{type(error).__name__}: {error}"
-                    report["after_shutter"] = snapshot("after_shutter")
-                    observer.stop_requested.set()
-                    observer.thread.join(timeout=35)
-                    if observer.thread.is_alive():
-                        raise RuntimeError("QEMU observation worker did not stop before virtual SD eject")
-                    if observer.errors:
-                        raise RuntimeError(observer.errors[0])
+                                                args.native_preview_memory, user_allocator,
+                                                args.user_preview_memory, user_resource)
+                    capture_once()
                     session.eject_sd()
             finally:
                 if observer:
@@ -1275,10 +1434,12 @@ def run(args):
                     report["observer_errors"] = observer.errors
                     report["native_preview_resource"] = observer.preview_resource
                     report["user_dmm_resource"] = observer.user_resource
+                    report["private_preview_error"] = observer.preview_error
                     if args.trace_resources or args.native_preview_memory:
                         report["dmm_calls"] = observer.dmm_calls
                         report["dmm_summary"] = {
-                            "scope": "capture-window" if args.trace_resources else "private-preview-call-window",
+                            "scope": "capture-window" if args.trace_resources else (
+                                "user-api-events-only" if args.user_preview_memory else "private-preview-call-window"),
                             "completed": len(observer.dmm_calls), "pending": len(observer.pending_dmm),
                             "unmatched_returns": observer.unmatched_dmm_returns,
                             "operations": dict(Counter(call["request"]["operation"]
@@ -1290,25 +1451,30 @@ def run(args):
                     path = scratch / "run" / name
                     if path.is_file():
                         (args.out_dir / name).write_bytes(path.read_bytes())
+                if codec_log.is_file():
+                    shutil.copyfile(codec_log, args.out_dir / "codec.log")
+                    report["codec_summary"] = summarize_codec_log(codec_log)
             report["files"] = packaged.export_sd_tree(sd, exported)
             for path in exported.rglob("*"):
-                if path.is_file() and path.suffix.upper() in (".JPG", ".ARW"):
+                if (path.is_file() and path.suffix.upper() in (".JPG", ".ARW") and
+                        not (before / path.relative_to(exported)).is_file()):
                     destination = args.out_dir / "capture" / path.relative_to(exported)
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(path, destination)
             report["jpegs"] = {str(path.relative_to(exported)): inspect_jpeg(path)
-                                for path in exported.rglob("*.JPG")}
+                                for path in exported.rglob("*.JPG")
+                                if not (before / path.relative_to(exported)).is_file()}
             if report.get("main_yc_timeout"):
                 raise TimeoutError(f"QEMU capture did not complete within {args.timeout}s; "
                                    f"{len(observer.rows)} encoding observations")
             if args.raw_jpeg:
                 report["raw"] = verify_arw(before, exported)
             report["checks"] = capture_checks(report["jpegs"], report.get("raw"), observer.rows,
-                                              args.crop, args.crop_preview, args.native_preview_memory)
+                                              args.crop, args.crop_preview, synthetic_preview=True)
             if args.native_preview_memory and not (observer.preview_resource and
                                                     observer.preview_resource["released"]):
                 raise RuntimeError("Private preview did not finish its native DMM resource lifecycle")
-            if args.probe_user_resources and not (observer.user_resource and all(
+            if (args.probe_user_resources or args.user_preview_memory) and not (observer.user_resource and all(
                     observer.user_resource.get(key) for key in ("allocated", "released", "reply_freed"))):
                 raise RuntimeError("User DMM probe did not complete allocation, close/free and reply release")
             report["result"] = "captured"
@@ -1334,8 +1500,12 @@ def main():
     parser.add_argument("--crop-preview", action="store_true")
     parser.add_argument("--raw-jpeg", action="store_true")
     parser.add_argument("--trace-resources", action="store_true")
+    parser.add_argument("--trace-codec", action="store_true",
+                        help="Keep QEMU codec diagnostics for the test shot; temporary logs use /tmp")
     parser.add_argument("--native-preview-memory", action="store_true")
     parser.add_argument("--probe-user-resources", action="store_true")
+    parser.add_argument("--user-preview-memory", action="store_true")
+    parser.add_argument("--prime-capture", action="store_true")
     parser.add_argument("--timeout", type=float, default=600)
     args = parser.parse_args()
     if sys.platform != "linux":
@@ -1346,6 +1516,8 @@ def main():
         parser.error("--native-preview-memory requires --crop-preview")
     if args.probe_user_resources and not args.native_preview_memory:
         parser.error("--probe-user-resources requires --native-preview-memory")
+    if args.user_preview_memory and (not args.native_preview_memory or args.probe_user_resources):
+        parser.error("--user-preview-memory requires --native-preview-memory and excludes --probe-user-resources")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
     raise SystemExit(run(args))
