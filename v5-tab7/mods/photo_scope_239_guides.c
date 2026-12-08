@@ -87,6 +87,9 @@ static void *guide_worker(void *unused) {
     const volatile uint32_t *grid = grid_page + (0xDC8u + 0x48u) / 4u;
     for (;;) {
         uint32_t x = grid[8], y = grid[1], width = grid[10], height = grid[2];
+        int evf = width > GUIDE_WIDTH && width <= 1024u && x + width <= 1024u && y + height <= 768u;
+        uint32_t coordinate_width = evf ? 1024u : GUIDE_WIDTH;
+        uint32_t coordinate_height = evf ? 768u : GUIDE_HEIGHT;
         uint32_t physical = vph[0x1320u / 4u];
         int active = state->enabled && photo_view_active() && (vph[0x1300u / 4u] & 2u) &&
                      vph[0x1324u / 4u] == GUIDE_WIDTH * 2u &&
@@ -94,8 +97,8 @@ static void *guide_worker(void *unused) {
                      ((vph[0x1348u / 4u] & 65535u) == 0u ||
                       (vph[0x1348u / 4u] & 65535u) == GUIDE_WIDTH * 2u) &&
                      !(vph[0x404u / 4u] & 1u) &&
-                     width >= 160u && x + width <= GUIDE_WIDTH &&
-                     height >= 120u && y + height <= GUIDE_HEIGHT &&
+                     width >= 160u && x + width <= coordinate_width &&
+                     height >= 120u && y + height <= coordinate_height &&
                      physical >= 0x20000000u && physical + GUIDE_FRAME_BYTES < 0x40000000u &&
                      !(physical & 4095u);
         /* VDF's panel canvas uses the LCD's 4:3 pixel aspect ratio. Scale the
@@ -103,9 +106,16 @@ static void *guide_worker(void *unused) {
          */
         PhotoScope239Rect crop;
         PhotoScope239Alignment alignment = {1, 1, 1, 1};
-        if (active) active = photo_scope_239_crop(width * 4u, height * 3u, &alignment, &crop);
-        uint32_t top = active ? y + crop.y / 3u : 0;
-        uint32_t bottom = active ? y + (crop.y + crop.height) / 3u : 0;
+        if (active) active = photo_scope_239_crop(width * (evf ? 1u : 4u),
+                                                   height * (evf ? 1u : 3u), &alignment, &crop);
+        uint32_t top = active ? y + (evf ? crop.y : crop.y / 3u) : 0;
+        uint32_t bottom = active ? y + (evf ? crop.y + crop.height : (crop.y + crop.height) / 3u) : 0;
+        if (evf) {
+            x = x * 5u >> 3u;
+            width = width * 5u >> 3u;
+            top = top * 5u >> 3u;
+            bottom = bottom * 5u >> 3u;
+        }
         for (uint32_t index = 0; index < 2u; ++index) {
             GuideSurface *surface = &state->surfaces[index];
             if (!active || surface->x != x || surface->top != top || surface->bottom != bottom ||

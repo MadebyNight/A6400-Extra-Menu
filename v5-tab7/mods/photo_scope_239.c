@@ -122,6 +122,11 @@ static int prepare_segment(uint32_t *info, uint32_t offset, uint32_t prefix,
     copy_bytes(scratch, (const uint8_t *)address, size);
     int ok = photo_scope_239_lossless(scratch, size, prefix, scratch + map_bytes,
                                       map_bytes, offset == 0x90u ? 8u : 1u, &result);
+    if (ok && offset != 0xA0u) {
+        const uint32_t *exif = (const uint32_t *)info[0];
+        uint32_t dimension = offset == 0x90u ? 0x5Cu / 4u : 0x64u / 4u;
+        ok = result.source_width == exif[dimension] && result.source_height == exif[dimension + 1u];
+    }
     if (ok && result.bytes <= size) {
         prepared->scratch = scratch;
         prepared->map_bytes = map_bytes;
