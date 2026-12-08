@@ -1,0 +1,250 @@
+"""Offline PhotoScope239 SMOD capture through the real Mod Loader v2 entry point."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+from photo_scope_239_qemu import BIONZ_COMMIT, PROBE, guest_uptime, hold_guest_shutter, inspect_jpeg
+
+
+def verify_outputs(images, cropped_names):
+    if not images or len(images) != len(cropped_names):
+        raise ValueError('The virtual card does not contain every requested shot')
+    for name, cropped in cropped_names.items():
+        image = images[name]
+        height = 2512 if cropped else 4000
+        preview = [1616, 676] if cropped else [1616, 1080]
+        thumbnail = [160, 67] if cropped else [160, 120]
+        if ([image['width'], image['height']] != [6000, height] or
+                image['exif_size'] != [6000, height] or image['frame_sizes'] != [[6000, height], preview] or
+                image['thumbnail_size'] != thumbnail or
+                not image['preview_rgb_mae'] or
+                any(channel > 8 for metric in image['preview_rgb_mae'] for channel in metric)):
+            raise ValueError(f'JPEG, EXIF, preview or thumbnail verification failed for {name}')
+
+
+def inspect_guides(path):
+    from PIL import Image
+
+    image = Image.open(path).convert('RGB')
+    if image.size != (640, 480):
+        raise ValueError('Guide receipt requires the native 640x480 LCD surface')
+    rows = []
+    for y in (89, 390):
+        changed = 0
+        for x in range(60, 580):
+            pixel = image.getpixel((x, y))
+            above = image.getpixel((x, y - 1))
+            below = image.getpixel((x, y + 1))
+            if (max(pixel) - min(pixel) <= 3 and
+                    (max(abs(a - b) for a, b in zip(pixel, above)) >= 25 or
+                     max(abs(a - b) for a, b in zip(pixel, below)) >= 25)):
+                changed += 1
+        rows.append(changed / 520)
+    return {'rows': [89, 390], 'coverage': rows, 'visible': all(value >= 0.8 for value in rows)}
+
+
+def run(args):
+    if args.out_dir.exists():
+        raise ValueError('Choose a new report directory')
+    args.out_dir.mkdir(parents=True)
+    PROBE.inspect_firmware(args.firmware_root)
+    commit = subprocess.check_output(['git', '-C', str(args.bionz_root), 'rev-parse', 'HEAD'], text=True).strip()
+    if commit != BIONZ_COMMIT:
+        raise ValueError('Unexpected QEMU runner source')
+    sys.path.insert(0, str(args.bionz_root))
+    from tools.research import qemu_packaged_runner as packaged
+    from tools.research.qemu_media import verify_arw
+    from PIL import Image
+
+    report = {'camera_accessed': False, 'sensor_pixels': False, 'hardware_verified': False,
+              'bionz_commit': commit, 'shots': args.shots, 'raw_jpeg': args.raw_jpeg,
+              'raw_only': args.raw_only,
+              'code_injected_by_gdb': False, 'loader': None, 'result': 'error'}
+    packaged.DEFAULT_ULOGIO = args.data_dir / 'ulogio.bin'
+    # Use the existing model's documented capture handshake recovery for repeat shots.
+    os.environ['CAIF_CAPTURE_SYNC'] = '1'
+    try:
+        with tempfile.TemporaryDirectory(prefix='photo-scope-module-') as temporary:
+            scratch = Path(temporary)
+            module = scratch / 'PhotoScope239.mod'
+            original = (args.build_dir / 'PhotoScope239.mod').read_bytes()
+            fixture = bytearray(original)
+            if struct.unpack_from('<2I', fixture) != (0x444F4D53, 2):
+                raise ValueError('Expected SMOD v2')
+            flags = struct.unpack_from('<I', fixture, 8)[0]
+            struct.pack_into('<I', fixture, 8, flags | 8)
+            module.write_bytes(fixture)
+            report['module_sha256'] = hashlib.sha256(original).hexdigest()
+            report['fixture_sha256'] = hashlib.sha256(fixture).hexdigest()
+            report['fixture_auto_on'] = True
+            report['release_auto_on'] = bool(flags & 8)
+            sd = scratch / 'sd.img'
+            packaged.create_sdhc_fat32_image(sd, size_gib=4)
+            exported = args.out_dir / 'capture'
+            serial = None
+            try:
+                with packaged.PackagedSession(scratch / 'run', args.data_dir, sd_image=sd,
+                                               loader=args.build_dir / 'loader', mod=module,
+                                               timeout_s=120) as session:
+                    serial = scratch / 'run' / 'serial.log'
+
+                    def uptime():
+                        for attempt in range(3):
+                            try:
+                                return guest_uptime(session.sh('cat /proc/uptime'))
+                            except ValueError:
+                                if attempt == 2:
+                                    raise
+
+                    def wait_guest(seconds):
+                        start = uptime()
+                        deadline = time.monotonic() + 120
+                        while uptime() < start + seconds:
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError('Guest clock did not advance')
+                            time.sleep(0.5)
+
+                    def screenshot(tag):
+                        path, _ = session.screendump(tag)
+                        Image.open(path).save(args.out_dir / f'{tag}.png')
+
+                    report['boot'] = session.wait_liveview(120)
+                    print('QEMU liveview ready', flush=True)
+                    if not session.insert_sd():
+                        raise RuntimeError('Virtual SD did not mount')
+                    session.sh('dmesg -n 1')
+                    wait_guest(12)
+                    if args.raw_jpeg or args.raw_only:
+                        rear, _ = packaged.load_frontends()
+                        steps = [('menu', 3), ('center', 2.5), ('disp', 1.7)]
+                        if args.raw_only:
+                            steps.append(('disp', 1.7))
+                        steps.extend([('center', 2.5), ('menu', 5.5)])
+                        for index, (name, seconds) in enumerate(steps):
+                            session.qmp.command('send-key', keys=[{'type': 'qcode', 'data': rear.KEYS[name]}],
+                                                **{'hold-time': 120})
+                            wait_guest(seconds)
+                            screenshot(f'raw-menu-{index}')
+                    report['loader'] = session.load_mod(args.out_dir)
+                    if not report['loader']['mod_on']:
+                        raise RuntimeError('Mod Loader did not enable PhotoScope239')
+                    print('Mod Loader enabled PhotoScope239', flush=True)
+                    wait_guest(5)
+                    screenshot('before_shutter')
+                    report['lcd_guides'] = inspect_guides(args.out_dir / 'before_shutter.png')
+                    if not report['lcd_guides']['visible']:
+                        raise RuntimeError('LCD scope guides were absent from the photo view')
+                    expected = {}
+                    for shot in range(args.shots):
+                        before = session.sh('cat /tmp_bt/mods/photo_scope_239.log 2>/dev/null')
+                        completed = before.count('jpeg-cropped')
+                        hold_guest_shutter(session.qmp, wait_guest)
+                        print(f'Shutter {shot + 1} sent', flush=True)
+                        if args.raw_only:
+                            wait_guest(20)
+                            screenshot(f'raw-shot-{shot + 1}')
+                            continue
+                        deadline = time.monotonic() + args.timeout
+                        while time.monotonic() < deadline:
+                            log = session.sh('cat /tmp_bt/mods/photo_scope_239.log 2>/dev/null')
+                            if log.count('jpeg-cropped') > completed:
+                                break
+                            if 'crop-failed' in log:
+                                raise RuntimeError('Module rejected the capture parameters')
+                            if serial.exists() and b'Entering exception monitor' in serial.read_bytes():
+                                raise RuntimeError('Guest entered exception monitor')
+                            time.sleep(2)
+                        else:
+                            raise TimeoutError('Module did not finish the requested crop')
+                        wait_guest(10)
+                        screenshot(f'shot-{shot + 1}')
+                        expected[f'DCIM/100MSDCF/DSC{shot + 1:05}.JPG'] = True
+                    if args.off_check:
+                        rear, _ = packaged.load_frontends()
+                        for index, name in enumerate(('menu', 'disp', 'drive', 'exposure', 'center')):
+                            session.qmp.command('send-key', keys=[{'type': 'qcode', 'data': rear.KEYS[name]}],
+                                                **{'hold-time': 120})
+                            wait_guest(2)
+                            screenshot(f'off-menu-{index}-{name}')
+                        log = session.sh('cat /tmp_bt/mods/photo_scope_239.log')
+                        if 'disabled' not in log:
+                            raise RuntimeError('MENU navigation did not switch the module OFF')
+                        session.press('menu', settle=0)
+                        wait_guest(3)
+                        screenshot('module-off')
+                        report['lcd_guides_off'] = inspect_guides(args.out_dir / 'module-off.png')
+                        if report['lcd_guides_off']['visible']:
+                            raise RuntimeError('LCD guides remained after switching OFF')
+                        hold_guest_shutter(session.qmp, wait_guest)
+                        print('Stock shutter after OFF sent', flush=True)
+                        wait_guest(20)
+                        screenshot('stock-after-off')
+                        if not args.raw_only:
+                            expected[f'DCIM/100MSDCF/DSC{args.shots + 1:05}.JPG'] = False
+                    report['module_log'] = session.sh('cat /tmp_bt/mods/photo_scope_239.log')
+                    session.eject_sd()
+                    wait_guest(3)
+            finally:
+                if serial and serial.exists():
+                    shutil.copyfile(serial, args.out_dir / 'serial.log')
+                report['files'] = packaged.export_sd_tree(sd, exported)
+            report['jpegs'] = {str(path.relative_to(exported)): inspect_jpeg(path)
+                               for path in exported.rglob('*.JPG')}
+            if args.raw_only:
+                if report['jpegs'] or 'jpeg-cropped' in report['module_log']:
+                    raise ValueError('RAW-only mode unexpectedly produced a cropped JPEG')
+            else:
+                verify_outputs(report['jpegs'], expected)
+            if args.raw_jpeg or args.raw_only:
+                raw_files = sorted(exported.rglob('*.ARW'))
+                if len(raw_files) != args.shots + int(args.off_check):
+                    raise ValueError('RAW+JPEG did not produce every RAW file')
+                report['raw'] = []
+                for raw in raw_files:
+                    before = scratch / raw.stem
+                    before.mkdir()
+                    for other in raw_files:
+                        if other != raw:
+                            marker = before / other.relative_to(exported)
+                            marker.parent.mkdir(parents=True, exist_ok=True)
+                            marker.touch()
+                    result = verify_arw(before, exported, expected_size=(6048, 4024))
+                    if result['preview_size'] != [1616, 1080]:
+                        raise ValueError('RAW full-frame preview changed')
+                    report['raw'].append(result)
+            report['result'] = 'captured'
+    except Exception as error:
+        report['error'] = f'{type(error).__name__}: {error}'
+    finally:
+        (args.out_dir / 'report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+    print(json.dumps(report, indent=2))
+    return 0 if report['result'] == 'captured' else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--firmware-root', type=Path, required=True)
+    parser.add_argument('--data-dir', type=Path, required=True)
+    parser.add_argument('--build-dir', type=Path, required=True)
+    parser.add_argument('--out-dir', type=Path, required=True)
+    parser.add_argument('--bionz-root', type=Path, default=Path('/opt/bionz'))
+    parser.add_argument('--shots', type=int, choices=range(1, 9), default=2)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--raw-jpeg', action='store_true')
+    mode.add_argument('--raw-only', action='store_true')
+    parser.add_argument('--off-check', action='store_true')
+    parser.add_argument('--timeout', type=float, default=300)
+    return run(parser.parse_args())
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

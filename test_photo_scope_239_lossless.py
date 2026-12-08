@@ -1,0 +1,360 @@
+"""Lossless MCU-row cropping against libjpeg pixel decoding, including real Sony payloads."""
+
+import ctypes
+import io
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parent
+
+
+class Rect(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint32) for name in ('x', 'y', 'width', 'height')]
+
+
+class Result(ctypes.Structure):
+    _fields_ = [('bytes', ctypes.c_uint32), ('source_width', ctypes.c_uint32),
+                ('source_height', ctypes.c_uint32), ('crop', Rect)]
+
+
+class LosslessCropTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from PIL import Image
+
+        cls.Image = Image
+        compiler = shutil.which('cc')
+        if not compiler:
+            raise unittest.SkipTest('Host C compiler unavailable')
+        cls.temporary = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.temporary.cleanup)
+        library = Path(cls.temporary.name) / 'lossless.so'
+        subprocess.run([compiler, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
+                        '-shared', '-fPIC', str(ROOT / 'v5-tab7/mods/photo_scope_239_geometry.c'),
+                        str(ROOT / 'v5-tab7/mods/photo_scope_239_lossless.c'), '-o', str(library)], check=True)
+        cls.library = ctypes.CDLL(str(library))
+        cls.api = cls.library.photo_scope_239_lossless
+        cls.api.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                            ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(Result)]
+        cls.api.restype = ctypes.c_int
+
+    def encode(self, mode='RGB', subsampling=1, restart=0):
+        image = self.Image.new(mode, (320, 240))
+        image.putdata([((x * 31 + y * 7) % 256, (x * 5 + y * 13) % 256,
+                        (x * 17 + y * 23) % 256) if mode == 'RGB' else (x * 31 + y * 7) % 256
+                       for y in range(240) for x in range(320)])
+        encoded = io.BytesIO()
+        image.save(encoded, format='JPEG', quality=91, subsampling=subsampling,
+                   restart_marker_blocks=restart)
+        return encoded.getvalue()
+
+    def crop(self, data, prefix=0, alignment=8, capacity=None):
+        source = ctypes.create_string_buffer(data)
+        output = ctypes.create_string_buffer(len(data) + 4096)
+        result = Result()
+        status = self.api(source, len(data), prefix, output,
+                          len(output) if capacity is None else capacity, alignment, ctypes.byref(result))
+        self.assertEqual(source.raw[:len(data)], data)
+        return status, output.raw[:result.bytes], result
+
+    def assert_pixels(self, source, output, result):
+        from PIL import ImageChops
+
+        original = self.Image.open(io.BytesIO(source))
+        original.load()
+        actual = self.Image.open(io.BytesIO(output))
+        actual.load()
+        self.assertEqual(actual.size, (result.crop.width, result.crop.height))
+        expected = original.crop((0, result.crop.y, original.width, result.crop.y + actual.height))
+        # Chroma upsampling uses adjacent MCU rows at a new boundary. Interior pixels must match exactly.
+        region = (0, 2, actual.width, actual.height - 2)
+        self.assertIsNone(ImageChops.difference(expected.crop(region), actual.crop(region)).getbbox())
+
+    def test_coefficients_preserve_decoded_pixels_for_sampling_and_restart_boundaries(self):
+        for mode, sampling in [('L', 0), ('RGB', 0), ('RGB', 1), ('RGB', 2)]:
+            for restart in (0, 7, 40):
+                with self.subTest(mode=mode, sampling=sampling, restart=restart):
+                    data = self.encode(mode, sampling, restart)
+                    status, output, result = self.crop(data)
+                    self.assertEqual(status, 1)
+                    self.assert_pixels(data, output, result)
+
+    def test_sony_main_without_soi_and_reserved_screennail_prefix(self):
+        data = self.encode()
+        for prefix in (0, 0xA4):
+            with self.subTest(prefix=prefix):
+                source = bytes(prefix) + data[2:]
+                status, output, result = self.crop(source, prefix, 1)
+                self.assertEqual(status, 1)
+                self.assertEqual(output[:prefix], bytes(prefix))
+                self.assert_pixels(data, b'\xff\xd8' + output[prefix:], result)
+
+    def test_truncated_stream_bad_header_small_output_and_aliases_are_rejected(self):
+        data = self.encode()
+        for malformed in (data[:200], data[:-10], data[:-2], data.replace(b'\xff\xc0', b'\xff\xc2', 1)):
+            self.assertEqual(self.crop(malformed)[0], 0)
+        self.assertEqual(self.crop(data, capacity=64)[0], 0)
+        self.assertEqual(self.crop(data, prefix=1)[0], 0)
+        source = ctypes.create_string_buffer(data)
+        result = Result(123, 456, 789, Rect(1, 2, 3, 4))
+        before = bytes(result)
+        self.assertEqual(self.api(source, len(data), 0, source, len(source), 8, ctypes.byref(result)), 0)
+        self.assertEqual(bytes(result), before)
+
+    def test_arm_abi_matches_host_without_neon_or_runtime_helpers(self):
+        if not shutil.which('zig'):
+            self.skipTest('ARM compiler unavailable')
+        import unicorn
+        from unicorn import arm_const as arm
+        from elftools.elf.elffile import ELFFile
+        from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB
+
+        root = Path(self.temporary.name)
+        linker = root / 'crop.ld'
+        linker.write_text('ENTRY(photo_scope_239_lossless)\nSECTIONS { . = 0x10000; '
+                          '.text : { *(.text*) *(.rodata*) } '
+                          '/DISCARD/ : { *(.ARM.exidx*) *(.ARM.extab*) *(.comment*) *(.note*) } }\n')
+        objects = []
+        for name in ('photo_scope_239_geometry', 'photo_scope_239_lossless'):
+            output = root / f'{name}.o'
+            subprocess.run(['zig', 'cc', '-target', 'thumb-linux-gnueabi', '-mcpu=cortex_a5-neon',
+                            '-mfloat-abi=softfp', '-mfpu=vfpv3-d16', '-Os', '-ffreestanding', '-fno-builtin',
+                            '-nostdlib', '-fno-stack-protector', '-fno-unwind-tables',
+                            '-fno-asynchronous-unwind-tables', '-c',
+                            str(ROOT / f'v5-tab7/mods/{name}.c'), '-o', str(output)], check=True)
+            objects.append(str(output))
+        output = root / 'crop.elf'
+        subprocess.run(['zig', 'ld.lld', '--build-id=none', '-T', str(linker), *objects,
+                        '-o', str(output)], check=True)
+        machine = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_THUMB)
+        machine.mem_map(0x10000, 0x10000)
+        with output.open('rb') as stream:
+            elf = ELFFile(stream)
+            symbols = list(elf.get_section_by_name('.symtab').iter_symbols())
+            self.assertEqual([s.name for s in symbols if s.name and s['st_shndx'] == 'SHN_UNDEF'], [])
+            function = next(s['st_value'] for s in symbols if s.name == 'photo_scope_239_lossless')
+            text = elf.get_section_by_name('.text')
+            machine.mem_write(text['sh_addr'], text.data())
+            instructions = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
+            instructions.skipdata = True
+            self.assertFalse(any(i.mnemonic.startswith(('vld1', 'vst1', 'vld2', 'vst2'))
+                                 or 'q0' in i.op_str for i in instructions.disasm(text.data(), text['sh_addr'])))
+        machine.mem_map(0x200000, 0x100000)
+        machine.mem_map(0x300000, 0x10000)
+        machine.reg_write(arm.UC_ARM_REG_C1_C0_2, 0xF00000)
+        machine.reg_write(arm.UC_ARM_REG_FPEXC, 0x40000000)
+        image = self.Image.new('RGB', (64, 48))
+        image.putdata([((x * 31 + y * 7) % 256, x * 3 % 256, y * 5 % 256)
+                       for y in range(48) for x in range(64)])
+        encoded = io.BytesIO()
+        image.save(encoded, format='JPEG', quality=90, subsampling=1)
+        source = encoded.getvalue()
+        status, expected, result = self.crop(source)
+        self.assertEqual(status, 1)
+        stack, sentinel = 0x2FF000, 0x300000
+        for data, expected_status in ((source, 1), (source[:-20], 0)):
+            machine.mem_write(0x200000, data)
+            machine.mem_write(stack, struct.pack('<3I', 0x10000, 8, 0x240000))
+            for index, value in enumerate((0x200000, len(data), 0, 0x220000)):
+                machine.reg_write(getattr(arm, f'UC_ARM_REG_R{index}'), value)
+            for index in range(4, 12):
+                machine.reg_write(getattr(arm, f'UC_ARM_REG_R{index}'), 0x70000000 + index)
+            machine.reg_write(arm.UC_ARM_REG_SP, stack)
+            machine.reg_write(arm.UC_ARM_REG_LR, sentinel | 1)
+            machine.emu_start(function | 1, sentinel, count=4000000)
+            self.assertEqual(machine.reg_read(arm.UC_ARM_REG_PC), sentinel)
+            self.assertEqual(machine.reg_read(arm.UC_ARM_REG_R0), expected_status)
+            self.assertEqual(machine.reg_read(arm.UC_ARM_REG_SP), stack)
+            self.assertEqual([machine.reg_read(getattr(arm, f'UC_ARM_REG_R{i}')) for i in range(4, 12)],
+                             [0x70000000 + i for i in range(4, 12)])
+            if expected_status:
+                self.assertEqual(bytes(machine.mem_read(0x240000, ctypes.sizeof(result))), bytes(result))
+                self.assertEqual(bytes(machine.mem_read(0x220000, len(expected))), expected)
+
+    def test_compiled_module_keeps_raw_intact_and_rolls_back_failed_remaps(self):
+        if not shutil.which('zig'):
+            self.skipTest('ARM compiler unavailable')
+        import unicorn
+        from unicorn import arm_const as arm
+        from elftools.elf.elffile import ELFFile
+
+        root = Path(self.temporary.name)
+        objects = []
+        for name in ('photo_scope_239', 'photo_scope_239_geometry', 'photo_scope_239_lossless',
+                     'photo_scope_239_guides'):
+            output = root / f'module-{name}.o'
+            subprocess.run(['zig', 'cc', '-target', 'thumb-linux-gnueabi', '-mcpu=cortex_a5-neon',
+                            '-mfloat-abi=softfp', '-mfpu=vfpv3-d16', '-Os', '-ffreestanding',
+                            '-fno-builtin', '-nostdlib', '-fno-stack-protector', '-fno-unwind-tables',
+                            '-fno-asynchronous-unwind-tables', '-fpie', '-fvisibility=hidden',
+                            '-c', str(ROOT / f'v5-tab7/mods/{name}.c'), '-o', str(output)], check=True)
+            objects.append(str(output))
+        output = root / 'module.elf'
+        subprocess.run(['zig', 'ld.lld', '--build-id=none', '-T', str(ROOT / 'v5-tab7/mlv2/mod_v2.ld'),
+                        *objects, '-o', str(output)], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        with output.open('rb') as stream:
+            elf = ELFFile(stream)
+            symbols = {s.name: s['st_value'] for s in elf.get_section_by_name('.symtab').iter_symbols()}
+            code = elf.get_section_by_name('.text').data()
+        small = io.BytesIO()
+        self.Image.open(io.BytesIO(self.encode())).resize((160, 120)).save(small, format='JPEG', quality=90)
+        image = small.getvalue()
+        main = image[2:]
+        thumbnail = small.getvalue()
+        preview = bytes(164) + image[2:]
+        source_addresses = (0x400000, 0x500000, 0x600000)
+        expected_crop = self.crop(main)[2].crop
+        for fail_fixed in (None, 0, 1, 2):
+            with self.subTest(fail_fixed=fail_fixed):
+                machine = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_THUMB)
+                machine.mem_map(0x10000, 0x10000)
+                machine.mem_write(0x10000, code)
+                machine.mem_map(0x200000, 0x20000)
+                machine.mem_map(0x700000, 0x10000)
+                machine.mem_map(0x800000, 0x10000)
+                machine.reg_write(arm.UC_ARM_REG_C1_C0_2, 0xF00000)
+                machine.reg_write(arm.UC_ARM_REG_FPEXC, 0x40000000)
+                bss = 0x10000 + symbols['__smod_bss']
+                machine.mem_write(bss, struct.pack('<I', 1))
+                info_address, exif_address = 0x200000, 0x202000
+                info = bytearray(0xD48)
+                struct.pack_into('<I', info, 0, exif_address)
+                for index, data in enumerate((main, thumbnail, preview)):
+                    machine.mem_map(source_addresses[index], 0x20000)
+                    machine.mem_write(source_addresses[index], data)
+                    struct.pack_into('<2I', info, 0x90 + index * 16, source_addresses[index], len(data))
+                raw = bytes((index * 31) % 256 for index in range(2000))
+                machine.mem_write(0x700000, raw)
+                struct.pack_into('<I', info, 0xC08, 0x203000)
+                struct.pack_into('<2I', info, 0xC08 + 0xB0, 0x700000, len(raw))
+                machine.mem_write(info_address, bytes(info))
+                machine.mem_write(exif_address + 0x5C, struct.pack('<4I', 160, 120, 160, 120))
+                allocations = []
+                fixed = []
+
+                def syscall(vm, _number, _data):
+                    number = vm.reg_read(arm.UC_ARM_REG_R7)
+                    registers = [vm.reg_read(getattr(arm, f'UC_ARM_REG_R{i}')) for i in range(6)]
+                    if number == 192:
+                        address, size = registers[:2]
+                        if address:
+                            index = len(fixed)
+                            fixed.append(address)
+                            if index == fail_fixed:
+                                vm.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFF4)
+                                return
+                            vm.mem_write(address, bytes(size))
+                        else:
+                            address = 0x1000000 + len(allocations) * 0x200000
+                            vm.mem_map(address, size)
+                            allocations.append((address, size))
+                        vm.reg_write(arm.UC_ARM_REG_R0, address)
+                    elif number == 91:
+                        vm.mem_unmap(registers[0], registers[1])
+                        allocations.remove((registers[0], registers[1]))
+                        vm.reg_write(arm.UC_ARM_REG_R0, 0)
+                    elif number == 5:
+                        vm.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFFE)
+                    elif number == 39:
+                        vm.reg_write(arm.UC_ARM_REG_R0, 0)
+                    else:
+                        raise AssertionError(f'Unexpected syscall {number}')
+
+                machine.hook_add(unicorn.UC_HOOK_INTR, syscall)
+                for call in range(2 if fail_fixed is None else 1):
+                    if call:
+                        # The stock writer reconstructs JpgInfo for its second pass.
+                        machine.mem_write(info_address, bytes(info))
+                        # OFF must finish an already-cropped file's second header pass.
+                        machine.mem_write(bss, struct.pack('<I', 0))
+                    machine.reg_write(arm.UC_ARM_REG_R0, info_address)
+                    machine.reg_write(arm.UC_ARM_REG_SP, 0x21F000)
+                    machine.reg_write(arm.UC_ARM_REG_LR, 0x800001)
+                    machine.emu_start(0x10000 + symbols['photo_scope_239_before_header'], 0x800000,
+                                      count=30000000)
+                    self.assertEqual(machine.reg_read(arm.UC_ARM_REG_PC), 0x800000)
+                    self.assertEqual(machine.reg_read(arm.UC_ARM_REG_SP), 0x21F000)
+                    self.assertEqual(bytes(machine.mem_read(0x700000, len(raw))), raw)
+                    self.assertEqual(allocations, [])
+                    actual = bytes(machine.mem_read(info_address, len(info)))
+                    if fail_fixed is None:
+                        self.assertEqual(struct.unpack('<I', machine.mem_read(exif_address + 0x60, 4))[0],
+                                         expected_crop.height)
+                        for index, data in enumerate((main, thumbnail, preview)):
+                            size = struct.unpack_from('<I', actual, 0x94 + index * 16)[0]
+                            cropped = bytes(machine.mem_read(source_addresses[index], size))
+                            expected = self.crop(data, 164 if index == 2 else 0,
+                                                 8 if index == 0 else 1)[1]
+                            self.assertEqual(cropped, expected)
+                    else:
+                        self.assertEqual(actual, bytes(info))
+                        self.assertEqual(struct.unpack('<I', machine.mem_read(exif_address + 0x60, 4))[0], 120)
+                        for address, data in zip(source_addresses, (main, thumbnail, preview)):
+                            self.assertEqual(bytes(machine.mem_read(address, len(data))), data)
+
+        # Run the actual LCD worker against a captured native viewport layout.
+        machine = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_THUMB)
+        machine.mem_map(0x10000, 0x10000)
+        machine.mem_write(0x10000, code)
+        machine.mem_map(0x200000, 0x20000)
+        machine.mem_map(0x713C000, 0x2000)
+        machine.mem_map(0x900000, 0x20000)
+        machine.mem_map(0xA00000, 0xA0000)
+        machine.mem_map(0xB00000, 0x10000)
+        machine.reg_write(arm.UC_ARM_REG_C1_C0_2, 0xF00000)
+        machine.reg_write(arm.UC_ARM_REG_FPEXC, 0x40000000)
+        machine.mem_write(0x713CEAC, struct.pack('<I', 0xB00000))
+        manager = [0] * 32
+        manager[0], manager[8], manager[23] = 1, 0xB01000, 165
+        machine.mem_write(0xB00000, struct.pack('<32I', *manager))
+        machine.mem_write(0xB01000, struct.pack('<4I', 1, 0xB02000, 165, 0))
+        machine.mem_write(0xB02000, struct.pack('<I', 0x15EC4D90))
+        machine.mem_write(0x900000 + 0x1300, struct.pack('<I', 3))
+        machine.mem_write(0x900000 + 0x1320, struct.pack('<4I', 0x23A80000, 1280, 0, 479))
+        grid = [0] * 18
+        grid[1], grid[2], grid[8], grid[10] = 0, 480, 50, 540
+        machine.mem_write(0x910000 + 0xDC8 + 0x48, struct.pack('<18I', *grid))
+        original = b'\x34\x12' * (640 * 480)
+        machine.mem_write(0xA00000, original)
+        bss = 0x10000 + symbols['__smod_bss']
+        machine.mem_write(bss + 1024, struct.pack('<2I', 1, 1))
+        ticks = []
+
+        def guide_syscall(vm, _number, _data):
+            number = vm.reg_read(arm.UC_ARM_REG_R7)
+            if number == 5:
+                vm.reg_write(arm.UC_ARM_REG_R0, 3)
+            elif number == 192:
+                physical = vm.reg_read(arm.UC_ARM_REG_R5) << 12
+                vm.reg_write(arm.UC_ARM_REG_R0,
+                             {0xF3440000: 0x900000, 0x041C2000: 0x910000, 0x23A80000: 0xA00000}[physical])
+            elif number == 162:
+                ticks.append(vm.reg_read(arm.UC_ARM_REG_PC))
+                vm.reg_write(arm.UC_ARM_REG_R0, 0)
+                vm.emu_stop()
+            else:
+                raise AssertionError(f'Unexpected guide syscall {number}')
+
+        machine.hook_add(unicorn.UC_HOOK_INTR, guide_syscall)
+        machine.reg_write(arm.UC_ARM_REG_R0, 0)
+        machine.reg_write(arm.UC_ARM_REG_SP, 0x21F000)
+        machine.emu_start(0x10000 + symbols['guide_worker'], 0x800000, count=1000000)
+        self.assertEqual(len(ticks), 1)
+        expected = bytearray(original)
+        for y in (89, 390):
+            expected[(y * 640 + 50) * 2:(y * 640 + 590) * 2] = b'\xf8\xff' * 540
+        self.assertEqual(bytes(machine.mem_read(0xA00000, len(original))), bytes(expected))
+        # Foreground menu/movie views suppress the guides and restore only owned pixels.
+        machine.mem_write(0xB02000, struct.pack('<I', 0x12345678))
+        machine.emu_start(ticks[-1] | 1, 0x800000, count=1000000)
+        self.assertEqual(len(ticks), 2)
+        self.assertEqual(bytes(machine.mem_read(0xA00000, len(original))), original)
+
+
+if __name__ == '__main__':
+    unittest.main()

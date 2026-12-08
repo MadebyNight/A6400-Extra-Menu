@@ -51,6 +51,7 @@ def build_boot_tar_gz() -> tuple[bytes, list[dict]]:
         ("RearLcd60fps.mod", MODS_OUT / "RearLcd60fps.mod", 0o644, "mod"),
         ("Wifi5GHz.mod", MODS_OUT / "Wifi5GHz.mod", 0o644, "mod"),
         ("DisplayCal.mod", MODS_OUT / "DisplayCal.mod", 0o644, "mod"),
+        ("PhotoScope239.mod", MODS_OUT / "PhotoScope239.mod", 0o644, "mod_2019"),
         ("ModsTabLook_2019.mod", MODS_OUT / "ModsTabLook_qemu.mod", 0o644, "mod_2019"),
         ("ModsTabLook_2021.mod", MODS_OUT / "release" / "ModsTabLook_2021.mod", 0o644, "mod_2021"),
         ("ShutterSound_2019.mod", MODS_OUT / "release" / "ShutterSound_2019.mod", 0o644, "mod_2019"),
@@ -267,6 +268,9 @@ if test -f "$STAGE/Wifi5GHz.mod"; then
 fi
 if test -f "$STAGE/DisplayCal.mod"; then
     "$BB" cp "$STAGE/DisplayCal.mod" "$RAM/mods/DisplayCal.mod" || fail stage_dcal_mod
+fi
+if test "$LIBOBJ_REV" = "2019" && test -f "$STAGE/PhotoScope239.mod"; then
+    "$BB" cp "$STAGE/PhotoScope239.mod" "$RAM/mods/PhotoScope239.mod" || fail stage_scope239_mod
 fi
 if test "$LIBOBJ_REV" = "2019" || test "$LIBOBJ_REV" = "2021"; then
     "$BB" cp "$STAGE/ModsTabLook_${{LIBOBJ_REV}}.mod" "$RAM/mods/ModsTabLook.mod" || fail stage_mtl_mod
