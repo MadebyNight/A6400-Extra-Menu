@@ -103,6 +103,20 @@ def inspect_preview_mapping(info, region, length):
             "private_mapping_bytes": required}
 
 
+def inspect_user_resource(data):
+    if len(data) != 24:
+        raise ValueError("User DMM reply must contain its header and one complete extent")
+    operation, status, handle, reply_id, count, flags, unit, address, capacity = struct.unpack(
+        "<HhHHHHIII", data)
+    if operation != 0x8001 or status != 0 or handle == 0xFFFF or count != 1 or unit != PREVIEW_RESOURCE_UNIT:
+        raise ValueError("User DMM allocation did not return the requested single resource")
+    if (address & 31 or not 0x04000000 <= address < address + capacity <= 0x40000000 or
+            capacity < 0x40000 + PREVIEW_SIZE[0] * PREVIEW_SIZE[1] * 2):
+        raise ValueError("User DMM allocation has an unsupported physical extent")
+    return {"handle": handle, "reply_id": reply_id, "flags": flags, "unit": unit,
+            "address": address, "capacity": capacity}
+
+
 def guest_uptime(text):
     samples = re.findall(r"^\s*(\d+\.\d+)\s+\d+\.\d+\s*$", text, re.MULTILINE)
     if not samples:
@@ -167,6 +181,21 @@ def preview_allocator(maps_text, firmware_root):
     base = library_base(maps_text, path.name)
     return {"address": base + symbols["mmap"],
             "signature": data[symbols["mmap"]:symbols["mmap"] + 16].hex(), "libc_sha256": digest}
+
+
+def user_resource_functions(maps_text, firmware_root):
+    relative, size, digest = PROBE.FIRMWARE_FILES["libmprctrl.so"]
+    data = (firmware_root / relative).read_bytes()
+    if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("User DMM library identity mismatch")
+    base = library_base(maps_text, "libmprctrl.so")
+    names = {"allocate": "_ZN9DmmAccess18DmmAllocateAndOpenEj",
+             "close_free": "_ZN9DmmAccess15DmmCloseAndFreeEt", "free_reply": "_ZN9DmmAccess7BufFreeEPh"}
+    return {label: {"address": base + (PROBE.USER_DMM_EXPORTS[name] & ~1),
+                    "callable_address": base + PROBE.USER_DMM_EXPORTS[name],
+                    "signature": data[PROBE.USER_DMM_EXPORTS[name] & ~1:
+                                      (PROBE.USER_DMM_EXPORTS[name] & ~1) + 16].hex()}
+            for label, name in names.items()}
 
 
 def prepare_plan(library, descriptor, parameters, height_alignment=8):
@@ -294,7 +323,7 @@ def capture_checks(jpegs, raw, observations, crop, crop_preview=False, synthetic
 class GeometryObserver:
     def __init__(self, remote, library, crop, out_dir, library_breakpoints, crop_preview=False,
                  physical_read=None, physical_mapping=None, allocator=None, trace_resources=False,
-                 native_preview_memory=False):
+                 native_preview_memory=False, user_allocator=None):
         self.remote = remote
         self.library = library
         self.crop = crop
@@ -308,6 +337,9 @@ class GeometryObserver:
         self.unmatched_dmm_returns = 0
         self.native_preview_memory = native_preview_memory
         self.preview_resource = None
+        self.user_allocator = user_allocator
+        self.user_resource = None
+        self.pending_user_resource = None
         self.pending_resource = None
         self.rows = []
         self.errors = []
@@ -567,6 +599,30 @@ class GeometryObserver:
                 raise RuntimeError("Could not enter the stock QEMU mmap allocator")
         self.resume()
 
+    def call_user_resource(self, pc, stack, phase):
+        function = self.user_allocator[phase]
+        if self.memory(function["address"], 16).hex() != function["signature"]:
+            raise RuntimeError("User DMM runtime instruction mismatch")
+        if self.pending_user_resource is None:
+            saved = self.remote.command("g")
+            cpsr = self.remote.read_reg(25)
+            if not saved or saved.startswith("E") or cpsr is None or cpsr & 0x3F != 0x30:
+                raise RuntimeError("User DMM probe requires a saved user-mode Thumb caller")
+            self.pending_user_resource = {"registers": saved, "cpsr": cpsr,
+                                          "stack": (stack - 16) & ~7, "return_pc": pc}
+            self.user_resource = {"allocated": False, "released": False, "reply_freed": False,
+                                  "caller_cpsr": cpsr, "events": [], "error": None}
+        pending = self.pending_user_resource
+        pending["phase"] = phase
+        argument = (PREVIEW_RESOURCE_UNIT if phase == "allocate" else self.user_resource["handle"]
+                    if phase == "close_free" else self.user_resource["reply_pointer"])
+        for index, value in ((0, argument), (1, 0), (2, 0), (3, 0), (13, pending["stack"]),
+                             (14, pc | 1), (15, function["address"]), (25, pending["cpsr"])):
+            if self.remote.command(f"P{index:x}={struct.pack('<I', value).hex()}") != "OK":
+                raise RuntimeError("Could not enter the native user DMM export")
+        self.rows[-1]["user_dmm_call"] = phase
+        self.resume()
+
     def observe(self):
         from tools.research.gdb_rsp import parse_tid
 
@@ -588,6 +644,43 @@ class GeometryObserver:
                 pc = self.remote.read_reg(15)
                 registers = [self.remote.read_reg(index) for index in range(4)]
                 stack = self.remote.read_reg(13)
+                if self.pending_user_resource and pc == self.pending_user_resource["return_pc"]:
+                    pending = self.pending_user_resource
+                    if stack != pending["stack"]:
+                        raise RuntimeError("Concurrent caller reached the user DMM probe return point")
+                    phase, value = pending["phase"], registers[0]
+                    self.user_resource["events"].append({"phase": phase, "return_value": value})
+                    next_phase = None
+                    if phase == "allocate":
+                        if not value or value >= 0x60000000:
+                            self.user_resource["error"] = f"User DMM allocation returned {value:#x}"
+                        else:
+                            data = self.memory(value, 24)
+                            handle = struct.unpack_from("<H", data, 4)[0]
+                            self.user_resource.update({"allocated": True, "reply_pointer": value,
+                                                       "handle": handle, "reply_header": data.hex()})
+                            try:
+                                self.user_resource.update(inspect_user_resource(data))
+                            except ValueError as error:
+                                self.user_resource["error"] = str(error)
+                            next_phase = "close_free" if handle != 0xFFFF else "free_reply"
+                    elif phase == "close_free":
+                        self.user_resource["released"] = value == 1
+                        if value != 1:
+                            self.user_resource["error"] = f"User DMM close/free returned {value:#x}"
+                        next_phase = "free_reply"
+                    else:
+                        self.user_resource["reply_freed"] = True
+                    if next_phase:
+                        self.call_user_resource(pc, stack, next_phase)
+                        continue
+                    if self.remote.command("G" + pending["registers"]) != "OK":
+                        raise RuntimeError("Could not restore caller after the user DMM probe")
+                    self.pending_user_resource = None
+                    if self.user_resource["error"]:
+                        raise RuntimeError(self.user_resource["error"])
+                    registers = [self.remote.read_reg(index) for index in range(4)]
+                    stack = self.remote.read_reg(13)
                 resource_result = None
                 if self.pending_resource and pc == self.pending_resource["return_pc"]:
                     call = self.pending_resource
@@ -681,6 +774,9 @@ class GeometryObserver:
                             if pointer:
                                 self.rows[-1][f"encode_meta_{index}"] = self.memory(pointer, 0xB0).hex()
                     if label == "make_write_still":
+                        if self.user_allocator and self.user_resource is None:
+                            self.call_user_resource(pc, stack, "allocate")
+                            continue
                         if self.crop_preview and self.preview_bytes and not self.preview_storage:
                             self.allocate_preview(pc, stack, registers[2])
                             continue
@@ -973,7 +1069,11 @@ class GeometryObserver:
                     self.running = False
                 for address in (*self.breakpoints, *self.library_breakpoints):
                     self.remote.remove_breakpoint(address, kind=2)
-                self.resume()
+                # An unfinished injected call still owns its altered register context.
+                # Keep the disposable guest stopped rather than resume into an invalid caller.
+                if not any((self.pending_user_resource, self.pending_resource,
+                            self.pending_allocation, self.preview_call)):
+                    self.resume()
             except (OSError, RuntimeError, EOFError) as error:
                 self.errors.append(f"QEMU observation cleanup failed: {error}")
             self.finished.set()
@@ -1000,6 +1100,7 @@ def run(args):
     report = {"mode": "qemu-private-crop-experiment" if args.crop else "qemu-stock-observation",
               "camera_accessed": False, "deployable": False, "sensor_pixels": False,
               "native_preview_memory": args.native_preview_memory,
+              "user_resource_probe_requested": args.probe_user_resources,
               "bionz_commit": commit, "breakpoints": [hex(address) for address in breakpoints]}
     packaged.DEFAULT_ULOGIO = args.data_dir / "ulogio.bin"
     try:
@@ -1095,6 +1196,8 @@ def run(args):
                                                      in library_breakpoints.items()}
                     allocator = preview_allocator(maps_text, args.firmware_root) if args.crop_preview else None
                     report["preview_allocator"] = allocator
+                    user_allocator = user_resource_functions(maps_text, args.firmware_root) if args.probe_user_resources else None
+                    report["user_dmm_functions"] = user_allocator
                     for address in (*breakpoints, *library_breakpoints):
                         if not remote.insert_breakpoint(address, kind=2):
                             raise RuntimeError(f"Could not set QEMU breakpoint: {address:#x}")
@@ -1124,7 +1227,7 @@ def run(args):
                     observer = GeometryObserver(remote, library, args.crop, args.out_dir,
                                                 library_breakpoints, args.crop_preview, physical_read,
                                                 physical_mapping, allocator, args.trace_resources,
-                                                args.native_preview_memory)
+                                                args.native_preview_memory, user_allocator)
                     observer.thread.start()
                     if not observer.ready.wait(10):
                         raise RuntimeError("QEMU observation worker did not resume the guest")
@@ -1171,6 +1274,7 @@ def run(args):
                     report["observations"] = observer.rows
                     report["observer_errors"] = observer.errors
                     report["native_preview_resource"] = observer.preview_resource
+                    report["user_dmm_resource"] = observer.user_resource
                     if args.trace_resources or args.native_preview_memory:
                         report["dmm_calls"] = observer.dmm_calls
                         report["dmm_summary"] = {
@@ -1204,6 +1308,9 @@ def run(args):
             if args.native_preview_memory and not (observer.preview_resource and
                                                     observer.preview_resource["released"]):
                 raise RuntimeError("Private preview did not finish its native DMM resource lifecycle")
+            if args.probe_user_resources and not (observer.user_resource and all(
+                    observer.user_resource.get(key) for key in ("allocated", "released", "reply_freed"))):
+                raise RuntimeError("User DMM probe did not complete allocation, close/free and reply release")
             report["result"] = "captured"
     except Exception as error:
         report["result"] = "error"
@@ -1228,6 +1335,7 @@ def main():
     parser.add_argument("--raw-jpeg", action="store_true")
     parser.add_argument("--trace-resources", action="store_true")
     parser.add_argument("--native-preview-memory", action="store_true")
+    parser.add_argument("--probe-user-resources", action="store_true")
     parser.add_argument("--timeout", type=float, default=600)
     args = parser.parse_args()
     if sys.platform != "linux":
@@ -1236,6 +1344,8 @@ def main():
         parser.error("--crop-preview requires --crop and is an incomplete offline experiment")
     if args.native_preview_memory and not args.crop_preview:
         parser.error("--native-preview-memory requires --crop-preview")
+    if args.probe_user_resources and not args.native_preview_memory:
+        parser.error("--probe-user-resources requires --native-preview-memory")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
     raise SystemExit(run(args))

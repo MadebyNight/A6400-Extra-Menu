@@ -514,6 +514,116 @@ class PhotoScopeProbeTests(unittest.TestCase):
 
 
 class PhotoScopeQemuToolTests(unittest.TestCase):
+    def test_user_dmm_reply_uses_dynamic_reply_id_and_verified_extent_layout(self):
+        data = struct.pack("<HhHHHHIII", 0x8001, 0, 42, 0x1234, 1, 0,
+                           QEMU.PREVIEW_RESOURCE_UNIT, 0x3E980A00, 1024000)
+        result = QEMU.inspect_user_resource(data)
+        self.assertEqual((result["handle"], result["reply_id"], result["address"], result["capacity"]),
+                         (42, 0x1234, 0x3E980A00, 1024000))
+        for offset, format_, value in ((0, "H", 1), (2, "h", -3), (4, "H", 0xFFFF),
+                                        (8, "H", 2), (12, "I", 0x1B9),
+                                        (16, "I", 0x97800000), (20, "I", 4096)):
+            invalid = bytearray(data)
+            struct.pack_into("<" + format_, invalid, offset, value)
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                QEMU.inspect_user_resource(invalid)
+        with self.assertRaises(ValueError):
+            QEMU.inspect_user_resource(data[:-1])
+
+    def test_user_dmm_call_requires_user_mode_and_keeps_thumb_state(self):
+        for cpsr in (0x30, 0x33):
+            with self.subTest(cpsr=cpsr):
+                observer, memory, _ = self.preview_fixture(False)
+                observer.rows.append({})
+                observer.user_allocator = {"allocate": {"address": 0x28000, "signature": bytes(16).hex()}}
+                observer.remote.command.side_effect = lambda packet: "01234567" if packet == "g" else "OK"
+                observer.remote.read_reg.return_value = cpsr
+                before = bytes(memory)
+                if cpsr == 0x33:
+                    with self.assertRaisesRegex(RuntimeError, "user-mode Thumb"):
+                        observer.call_user_resource(0x6000, 0x27800, "allocate")
+                else:
+                    observer.call_user_resource(0x6000, 0x27800, "allocate")
+                    self.assertEqual(observer.pending_user_resource["stack"], 0x277F0)
+                    self.assertEqual(observer.pending_user_resource["registers"], "01234567")
+                    writes = {int(call.args[0][1:].split("=")[0], 16):
+                              int.from_bytes(bytes.fromhex(call.args[0].split("=")[1]), "little")
+                              for call in observer.remote.command.call_args_list if call.args[0].startswith("P")}
+                    self.assertEqual(writes, {0: QEMU.PREVIEW_RESOURCE_UNIT, 1: 0, 2: 0, 3: 0,
+                                              13: 0x277F0, 14: 0x6001, 15: 0x28000, 25: 0x30})
+                self.assertEqual(bytes(memory), before)
+
+    def test_user_dmm_probe_rejects_a_foreign_caller_without_restoring_into_it(self):
+        observer, _, _ = self.preview_fixture(False)
+        observer.rows.append({})
+        observer.user_allocator = {"allocate": {"address": 0x28000, "signature": bytes(16).hex()}}
+        observer.remote.command.side_effect = lambda packet: "01234567" if packet == "g" else "OK"
+        observer.remote.read_reg.return_value = 0x30
+        observer.call_user_resource(0x6000, 0x27800, "allocate")
+        observer.remote.command.reset_mock()
+        observer.remote.send_packet.reset_mock()
+        observer.remote.read_reg.side_effect = lambda register: {13: 0x26000, 15: 0x6000}.get(register, 0)
+        observer.remote.read_packet.return_value = "T05thread:02;"
+        with patch.dict("sys.modules", {"tools.research.gdb_rsp": Mock(parse_tid=lambda packet: "02")}):
+            observer.observe()
+        self.assertIn("Concurrent caller", observer.errors[0])
+        self.assertFalse(observer.user_resource["events"])
+        observer.remote.command.assert_not_called()
+        observer.remote.send_packet.assert_called_once_with("vCont;c")
+
+    def test_user_dmm_probe_closes_lease_frees_reply_and_restores_original_caller(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            observer, memory, still_info = self.preview_fixture(False)
+            observer.out_dir = Path(temporary)
+            observer.crop = observer.crop_preview = False
+            observer.rows.append({"pc": "0x6000"})
+            observer.library_breakpoints = {0x6000: {"label": "make_write_still", "signature": bytes(8).hex()}}
+            observer.user_allocator = {name: {"address": 0x28000 + index * 0x100, "signature": bytes(16).hex()}
+                                       for index, name in enumerate(("allocate", "close_free", "free_reply"))}
+            struct.pack_into("<HhHHHHIII", memory, 0x20000, 0x8001, 0, 42, 0x1234, 1, 0,
+                             QEMU.PREVIEW_RESOURCE_UNIT, 0x3E980A00, 1024000)
+            original = {0: 7, 1: 0x24000, 2: still_info, 13: 0x27800, 15: 0x6000, 25: 0x30}
+            registers = dict(original)
+            original_command = observer.remote.command.side_effect
+            def command(packet):
+                if packet == "g":
+                    return "01234567"
+                if packet.startswith("G"):
+                    registers.clear()
+                    registers.update(original)
+                    observer.stop_requested.set()
+                    return "OK"
+                if packet.startswith("P"):
+                    index, value = packet[1:].split("=")
+                    registers[int(index, 16)] = int.from_bytes(bytes.fromhex(value), "little")
+                    return "OK"
+                return original_command(packet)
+            observer.remote.command.side_effect = command
+            observer.remote.read_reg.side_effect = lambda register: registers.get(register, 0)
+            observer.remote.read_packet.return_value = "T05thread:01;"
+            observer.remote.interrupt.return_value = "T02thread:01;"
+            observer.remote.step_over.return_value = "T05thread:01;"
+            arguments = []
+            def resume(packet):
+                pending = observer.pending_user_resource
+                if pending:
+                    arguments.append((pending["phase"], registers[0]))
+                    registers[0] = {"allocate": 0x20000, "close_free": 1, "free_reply": 0}[pending["phase"]]
+                    registers[13], registers[15] = pending["stack"], pending["return_pc"]
+            observer.remote.send_packet.side_effect = resume
+            observer.call_user_resource(0x6000, 0x27800, "allocate")
+            # observe() resumes an already prepared call once at startup.
+            arguments.clear()
+            with patch.dict("sys.modules", {"tools.research.gdb_rsp": Mock(parse_tid=lambda packet: "01")}):
+                observer.observe()
+            self.assertFalse(observer.errors)
+            self.assertTrue(all(observer.user_resource[key] for key in ("allocated", "released", "reply_freed")))
+            self.assertEqual([event["phase"] for event in observer.user_resource["events"]],
+                             ["allocate", "close_free", "free_reply"])
+            self.assertEqual(arguments[1:], [("close_free", 42), ("free_reply", 0x20000)])
+            self.assertIsNone(observer.pending_user_resource)
+            self.assertEqual(registers, original)
+
     def test_rejected_native_allocation_is_closed_before_the_original_error_is_reported(self):
         for address, expected in ((0x97800000, "unsupported physical extent"),
                                   (0x18000000, "alias mismatch")):
@@ -951,6 +1061,13 @@ class PhotoScopeQemuToolTests(unittest.TestCase):
         result = QEMU.preview_allocator(maps, Path(root))
         self.assertEqual(result["address"], 0x409DE70)
         self.assertEqual(len(bytes.fromhex(result["signature"])), 16)
+        user_maps = "06000000-06100000 r-xp 00000000 00:00 2 /usr/lib/libmprctrl.so"
+        functions = QEMU.user_resource_functions(user_maps, Path(root))
+        self.assertEqual(functions["allocate"]["address"], 0x6020240)
+        self.assertEqual(functions["allocate"]["callable_address"], 0x6020241)
+        self.assertEqual(functions["close_free"]["callable_address"], 0x601FCF5)
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            QEMU.user_resource_functions("", Path(root))
         with self.assertRaisesRegex(ValueError, "Ambiguous"):
             QEMU.preview_allocator("", Path(root))
         with tempfile.TemporaryDirectory() as temporary:
