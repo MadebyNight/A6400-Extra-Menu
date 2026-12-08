@@ -10,7 +10,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parent
@@ -495,6 +495,10 @@ class PhotoScopeProbeTests(unittest.TestCase):
         if not root:
             self.skipTest("Set A6400_SCOPE_FIRMWARE_ROOT to existing unpacked FW 2.00")
         report = PROBE.replay_firmware(Path(root))
+        self.assertEqual(len(report["native_dmm_getter_cases"]), 6)
+        self.assertEqual(len(report["native_jpeg_mapping_cases"]), 2)
+        self.assertEqual(len(report["native_jpeg_padding_cases"]), 3)
+        self.assertFalse(report["user_dmm_interface"]["runtime_allocation_verified"])
         self.assertEqual(len(report["native_crop_cases"]), 12)
         self.assertEqual(len(report["native_jpeg_parameter_cases"]), 4)
         self.assertEqual(len(report["native_yc_geometry_cases"]), 20)
@@ -510,6 +514,257 @@ class PhotoScopeProbeTests(unittest.TestCase):
 
 
 class PhotoScopeQemuToolTests(unittest.TestCase):
+    def test_rejected_native_allocation_is_closed_before_the_original_error_is_reported(self):
+        for address, expected in ((0x97800000, "unsupported physical extent"),
+                                  (0x18000000, "alias mismatch")):
+            with self.subTest(address=address):
+                observer, memory, _ = self.preview_fixture(False)
+                observer.native_preview_memory = True
+                struct.pack_into("<HhHH4I", memory, 0x20000, 0x8001, 0, 42, 0x55,
+                                 1, QEMU.PREVIEW_RESOURCE_UNIT, address, 1024000)
+                call = {"allocate": True, "return_pc": 0x636A90D4, "output": 0x20000,
+                        "registers": "01234567", "stack": 0x27400, "original_stack": bytes(8)}
+                observer.pending_resource = call
+                observer.initialize_native_preview_header = Mock(side_effect=RuntimeError("alias mismatch"))
+                observer.remote.read_reg.side_effect = lambda register: {
+                    0: 0, 13: 0x27800, 15: 0x636A90D4}.get(register, 0)
+                observer.remote.read_packet.return_value = "T05thread:01;"
+                original_command = observer.remote.command.side_effect
+                observer.remote.command.side_effect = lambda packet: (
+                    "OK" if packet.startswith("G") else original_command(packet))
+                def release(pc, stack, allocate):
+                    observer.pending_resource = {**call, "allocate": False}
+                observer.call_preview_resource = Mock(side_effect=release)
+                with patch.dict("sys.modules", {"tools.research.gdb_rsp": Mock(parse_tid=lambda packet: "01")}):
+                    observer.observe()
+                observer.call_preview_resource.assert_called_once_with(0x636A90D4, 0x27800, False)
+                self.assertTrue(observer.preview_resource["released"])
+                self.assertIsNone(observer.pending_resource)
+                self.assertIn(expected, observer.errors[0])
+
+    def test_synthetic_preview_comparison_rejects_decodeable_corruption_without_claiming_real_pixels(self):
+        image = {"width": 6000, "height": 2512, "exif_size": [6000, 2512],
+                 "frame_sizes": [[6000, 2512], [688, 288]], "preview_rgb_mae": [[0.58, 0.31, 1.14]]}
+        observations = [{"candidate_ccnr_crop": [6000, 4000, 6000, 2512, 0, 744]},
+                        {"jpeg_private_preview": {"candidate_size": [688, 288]}}]
+        checks = QEMU.capture_checks({"test.JPG": image}, None, observations, True, True, True)
+        self.assertTrue(checks["synthetic_preview_matches_main"])
+        self.assertFalse(checks["preview_pixels_verified"])
+        self.assertFalse(checks["pixel_crop_verified"])
+        for metric in ([], [[120.4, 111.0, 122.6]], [[0, 0, 8.1]]):
+            with self.subTest(metric=metric), self.assertRaisesRegex(ValueError, "main image pattern"):
+                QEMU.capture_checks({"test.JPG": {**image, "preview_rgb_mae": metric}}, None,
+                                    observations, True, True, True)
+
+    def test_private_resize_preserves_native_yc_format_and_rejects_unknown_format_before_writing(self):
+        for native_format in (None, struct.pack("<2I", 3, 3)):
+            with self.subTest(native_format=native_format), tempfile.TemporaryDirectory() as temporary:
+                observer, memory, _ = self.preview_fixture(False)
+                observer.out_dir = Path(temporary)
+                observer.preview_call = {"source_address": 0x1A000}
+                observer.preview_resize = {"source_address": 0x1A000}
+                observer.preview_source_format = native_format
+                observer.ccnr_crop = {"preview_plan": bytes(40)}
+                observer.remote.read_reg.side_effect = lambda register: {
+                    1: 0x18000, 6: 0x25000, 13: 0x27800, 15: 0x636BD0BC}.get(register, 0)
+                observer.remote.read_packet.return_value = "T05thread:01;"
+                observer.remote.interrupt.return_value = "T02thread:01;"
+                before = bytes(memory)
+                def finish_step(thread):
+                    observer.stop_requested.set()
+                    return "T05thread:01;"
+                observer.remote.step_over.side_effect = finish_step
+                with patch.dict("sys.modules", {"tools.research.gdb_rsp": Mock(parse_tid=lambda packet: "01")}):
+                    observer.observe()
+                if native_format is None:
+                    self.assertIn("native packed YC", observer.errors[0])
+                    self.assertEqual(bytes(memory), before)
+                else:
+                    self.assertFalse(observer.errors)
+                    self.assertEqual(bytes(memory[0x180D8:0x180E0]), native_format)
+                    self.assertEqual(observer.preview_resize["format"], native_format)
+
+    def test_preview_mapping_uses_owned_capacity_and_rejects_other_file_segments(self):
+        info = bytearray(0xC0)
+        struct.pack_into("<2I", info, 0x80, 0x10000, 0x1000)
+        struct.pack_into("<2I", info, 0x90, 0x11000, 0x1000)
+        struct.pack_into("<2I", info, 0xB0, 0x12000, 0x1000)
+        region = struct.pack("<2I", 0x10000, 0x8000)
+        plan = QEMU.inspect_preview_mapping(info, region, 0x2800)
+        self.assertEqual(plan, {"base": 0x10000, "capacity": 0x8000,
+                                "preview_offset": 0x2000, "private_mapping_bytes": 0x6000})
+        with self.assertRaisesRegex(ValueError, "writer padding exceed"):
+            QEMU.inspect_preview_mapping(info, region, 0x6000)
+        for invalid_region in (region[:-1], struct.pack("<2I", 0x10001, 0x4000),
+                               struct.pack("<2I", 0x10000, 0x2000)):
+            with self.assertRaises(ValueError):
+                QEMU.inspect_preview_mapping(info, invalid_region, 0x2800)
+        struct.pack_into("<2I", info, 0xA0, 0x14000, 0x1000)
+        with self.assertRaisesRegex(ValueError, "another file segment"):
+            QEMU.inspect_preview_mapping(info, region, 0x2800)
+
+    def test_private_preview_allocation_requires_actual_capacity_when_encoded_length_is_smaller(self):
+        observer, memory, still_info = self.preview_fixture(False)
+        observer.native_preview_memory = True
+        observer.preview_regions = {0x5000: {"base": 0x8000, "capacity": 0x8000,
+                                           "preview_offset": 0, "private_mapping_bytes": 0x8000}}
+        observer.preview_bytes = bytes(0x1800)
+        observer.allocator = {"address": 0x28000, "signature": bytes(16).hex()}
+        original_command = observer.remote.command.side_effect
+        observer.remote.command.side_effect = lambda packet: (
+            "01234567" if packet == "g" else "OK" if packet.startswith("P") else original_command(packet))
+        observer.remote.read_reg.return_value = 0x30
+        observer.allocate_preview(0x6000, 0x27000, still_info)
+        self.assertEqual(observer.pending_allocation["size"], 0x8000)
+        observer.preview_regions.clear()
+        before = bytes(memory)
+        with self.assertRaisesRegex(RuntimeError, "owning mapping"):
+            observer.allocate_preview(0x6000, 0x27000, still_info)
+        self.assertEqual(bytes(memory), before)
+
+    def test_private_encoder_failure_restores_caller_and_requests_native_release(self):
+        for status in (0, 1):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as temporary:
+                observer, memory, _ = self.preview_fixture()
+                observer.out_dir = Path(temporary)
+                observer.native_preview_memory = True
+                observer.preview_resource = {"handle": 42, "released": False}
+                observer.preview_call = {"result": 0x20000, "output_address": 0x18000000,
+                                         "header_reserved_bytes": 0xA4, "registers": "01234567"}
+                struct.pack_into("<2I", memory, 0x20000, 100, 0)
+                observer.physical_read = Mock(return_value=b"invalid encoded preview")
+                observer.remote.read_reg.side_effect = lambda register: {
+                    0: status, 13: 0x27800, 15: 0x636A90D4}.get(register, 0)
+                observer.remote.read_packet.return_value = "T05thread:01;"
+                observer.remote.command.side_effect = lambda packet: "OK"
+                observer.call_preview_resource = Mock(side_effect=lambda *args: observer.stop_requested.set())
+                with patch.dict("sys.modules", {"tools.research.gdb_rsp": Mock(parse_tid=lambda packet: "01")}):
+                    observer.observe()
+                observer.call_preview_resource.assert_called_once_with(0x636A90D4, 0x27800, False)
+                observer.remote.command.assert_called_once_with("G01234567")
+                self.assertIsNone(observer.preview_call)
+                self.assertIsNotNone(observer.preview_error)
+                self.assertFalse(observer.errors)
+
+    def test_native_preview_header_initializes_only_verified_owned_physical_memory(self):
+        observer, _, _ = self.preview_fixture()
+        observer.preview_resource = {"handle": 42, "address": 0x18000000, "released": False}
+        observer.rows.append({})
+        stale = bytes([0xEB]) * 0xA4
+        observer.memory = Mock(return_value=stale)
+        observer.write = Mock()
+        observer.physical_read = Mock(side_effect=[stale, bytes(0xA4)])
+        observer.initialize_native_preview_header()
+        observer.write.assert_called_once_with(0x78000000, stale, bytes(0xA4))
+        observer.memory.assert_called_once_with(0x78000000, 0xA4)
+        observer.write.reset_mock()
+        observer.physical_read = Mock(return_value=bytes(0xA4))
+        with self.assertRaisesRegex(RuntimeError, "linear alias"):
+            observer.initialize_native_preview_header()
+        observer.write.assert_not_called()
+        observer.preview_resource["released"] = True
+        with self.assertRaisesRegex(RuntimeError, "live owned"):
+            observer.initialize_native_preview_header()
+        observer.write.assert_not_called()
+
+    def test_native_preview_resource_rejects_wrong_unit_invalid_extent_and_small_capacity(self):
+        data = bytearray(0x70)
+        struct.pack_into("<HhHH4I", data, 0, 0x8001, 0, 42, 0x55, 1, 0x2FA, 0x3E980A00, 1024000)
+        result = QEMU.inspect_preview_resource(data)
+        self.assertEqual((result["handle"], result["address"], result["capacity"], result["released"]),
+                         (42, 0x3E980A00, 1024000, False))
+        for offset, format_, value in ((2, "h", -3), (4, "H", 0xFFFF), (6, "H", 0),
+                                        (8, "I", 2), (12, "I", 0x299),
+                                        (16, "I", 0x18000001), (16, "I", 0x97800000),
+                                        (20, "I", 0x40000)):
+            invalid = bytearray(data)
+            struct.pack_into("<" + format_, invalid, offset, value)
+            with self.subTest(offset=offset, value=value), self.assertRaises(ValueError):
+                QEMU.inspect_preview_resource(invalid)
+        with self.assertRaises(ValueError):
+            QEMU.inspect_preview_resource(data[:-1])
+
+    def test_native_dmm_call_uses_unit_and_client_contract_with_saved_caller(self):
+        for allocate in (True, False):
+            with self.subTest(allocate=allocate):
+                observer, memory, _ = self.preview_fixture()
+                observer.rows.append({})
+                observer.preview_resource = {"handle": 42}
+                original_read = observer.memory
+                functions = {address: bytes.fromhex(signature) for name, (address, signature)
+                             in PROBE.ORIL_FUNCTIONS.items() if name in ("dmm_alloc_new", "dmm_free")}
+                observer.memory = lambda address, size: (functions[address][:size] if address in functions
+                                                        else original_read(address, size))
+                original_command = observer.remote.command.side_effect
+                observer.remote.command.side_effect = lambda packet: (
+                    "01234567" if packet == "g" else "OK" if packet.startswith("P")
+                    else original_command(packet))
+                before = bytes(memory[0x27400:0x27580])
+                observer.call_preview_resource(0x6000, 0x27800, allocate)
+                pending = observer.pending_resource
+                self.assertEqual(pending["registers"], "01234567")
+                self.assertEqual(pending["original_stack"], before)
+                self.assertEqual(struct.unpack_from("<I", memory, 0x27400)[0], 5)
+                writes = {int(call.args[0][1:].split("=")[0], 16):
+                          int.from_bytes(bytes.fromhex(call.args[0].split("=")[1]), "little")
+                          for call in observer.remote.command.call_args_list if call.args[0].startswith("P")}
+                arguments = (0x2FA, 0x11, 0, 0x27500) if allocate else (42, 2, 5, 0)
+                expected = dict(enumerate(arguments))
+                expected.update({13: 0x27400, 14: 0x6001, 15: 0x63940284 if allocate else 0x63940720})
+                self.assertEqual(writes, expected)
+                observer.remote.send_packet.assert_called_once_with("vCont;c")
+
+    def test_observer_shutdown_pauses_running_guest_before_removing_breakpoints(self):
+        for stop in (None, "T05thread:1;"):
+            with self.subTest(stop=stop):
+                observer, _, _ = self.preview_fixture()
+                def request_stop(timeout):
+                    observer.stop_requested.set()
+                    return stop
+                observer.remote.read_packet.side_effect = request_stop
+                observer.remote.interrupt.return_value = "T02thread:1;"
+                with patch.dict("sys.modules", {"tools.research.gdb_rsp": Mock()}):
+                    observer.observe()
+                self.assertTrue(observer.finished.is_set())
+                self.assertFalse(observer.errors)
+                self.assertEqual(observer.remote.send_packet.call_count, 2)
+                if stop is None:
+                    observer.remote.interrupt.assert_called_once_with()
+                    calls = [call[0] for call in observer.remote.mock_calls]
+                    self.assertLess(calls.index("interrupt"), calls.index("remove_breakpoint"))
+                else:
+                    observer.remote.interrupt.assert_not_called()
+
+    def test_dmm_packet_decoder_keeps_request_reply_and_native_failure_distinct(self):
+        request = bytearray(0x78)
+        struct.pack_into("<HH", request, 4, 4, 0x1234)
+        struct.pack_into("<H", request, 0x18, 0x55)
+        result = QEMU.inspect_dmm_message(request)
+        self.assertEqual((result["operation"], result["reply"], result["handle"], result["status"]),
+                         (4, False, 0x1234, None))
+        reply = bytearray(0x78)
+        struct.pack_into("<HhHH", reply, 4, 0x8001, -3, 0xFFFF, 0x55)
+        result = QEMU.inspect_dmm_message(reply)
+        self.assertEqual((result["operation"], result["reply"], result["handle"], result["status"]),
+                         (1, True, 0xFFFF, -3))
+        for invalid in (bytes(0x77), bytes(0x79), bytes(0x78)):
+            with self.assertRaises(ValueError):
+                QEMU.inspect_dmm_message(invalid)
+
+    def test_dmm_observation_pairs_by_call_stack_without_writing_guest_memory(self):
+        observer, memory, _ = self.preview_fixture()
+        pointer = 0x20000
+        struct.pack_into("<H", memory, pointer + 4, 1)
+        struct.pack_into("<H", memory, pointer + 0x18, 0x55)
+        observer.record_dmm_message(QEMU.RESOURCE_BREAKPOINTS[0], [pointer, 0, 0, 0], 0x27000, 0x1001)
+        struct.pack_into("<HhHH", memory, pointer + 4, 0x8001, 0, 7, 0x55)
+        observer.record_dmm_message(QEMU.RESOURCE_BREAKPOINTS[1], [0, 0, 0, 0], 0x26FF8, 0)
+        self.assertFalse(observer.pending_dmm)
+        self.assertEqual(observer.dmm_calls[0]["reply"]["handle"], 7)
+        observer.remote.command.assert_not_called()
+        observer.record_dmm_message(QEMU.RESOURCE_BREAKPOINTS[1], [0, 0, 0, 0], 0x26FF8, 0)
+        self.assertEqual(observer.unmatched_dmm_returns, 1)
+
     def test_observer_reads_and_writes_large_buffers_in_bounded_packets(self):
         observer, memory, _ = self.preview_fixture()
         original_read = observer.remote.read_mem.side_effect

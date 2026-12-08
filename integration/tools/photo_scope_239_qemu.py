@@ -1,6 +1,7 @@
 """Offline QEMU-only still capture and private JPEG geometry experiment."""
 
 import argparse
+from collections import Counter
 import ctypes
 import hashlib
 import importlib.util
@@ -43,6 +44,63 @@ LIBRARY_BREAKPOINTS = {
 LIBC_FILE = ("0700_part_image/dev/nflasha7_unpacked/lib/libc-2.11.2.so", 984276,
              "bceb5cfb7769b54bf9c9d178b8a5f4579531c0f60e673cbcae872a8c7a3508fb")
 PREVIEW_SIZE = (688, 288)
+PREVIEW_RESOURCE_UNIT = 0x2FA
+RESOURCE_BREAKPOINTS = (0x635DD770, 0x635DD782)
+
+
+def inspect_dmm_message(data):
+    if len(data) != 0x78:
+        raise ValueError("DMM message must contain the verified 120-byte packet")
+    code = struct.unpack_from("<H", data, 4)[0]
+    reply = bool(code & 0x8000)
+    operation = code & 0x7FFF
+    service = struct.unpack_from("<H", data, 0xA if reply else 0x18)[0]
+    if service != 0x55:
+        raise ValueError("Packet is not the verified DMM service")
+    handle = None
+    if reply and operation == 1:
+        handle = struct.unpack_from("<H", data, 8)[0]
+    elif not reply and operation == 4:
+        handle = struct.unpack_from("<H", data, 6)[0]
+    return {"operation": operation, "reply": reply, "handle": handle,
+            "status": struct.unpack_from("<h", data, 6)[0] if reply else None,
+            "raw": data.hex()}
+
+
+def inspect_preview_resource(data):
+    if len(data) != 0x70:
+        raise ValueError("Native DMM allocation info must contain 112 bytes")
+    operation, status, handle, service, count, unit, address, capacity = struct.unpack_from(
+        "<HhHH4I", data)
+    if (operation, status, service, unit) != (0x8001, 0, 0x55, PREVIEW_RESOURCE_UNIT) or handle == 0xFFFF:
+        raise ValueError("Native preview resource allocation did not return the requested unit")
+    if count != 1 or address & 31 or not 0x04000000 <= address < address + capacity <= 0x40000000:
+        raise ValueError("Native preview resource has an unsupported physical extent")
+    if capacity < 0x40000 + PREVIEW_SIZE[0] * PREVIEW_SIZE[1] * 2:
+        raise ValueError("Native preview resource cannot hold separate YC and encoder output")
+    return {"handle": handle, "unit": unit, "address": address, "capacity": capacity,
+            "released": False}
+
+
+def inspect_preview_mapping(info, region, length):
+    if len(info) != 0xC0 or len(region) != 8 or not 0xA6 < length < 0x40000:
+        raise ValueError("Private JPEG mapping input is outside the verified layout")
+    base, capacity = struct.unpack("<2I", region)
+    preview, encoded = struct.unpack_from("<2I", info, 0xB0)
+    if (not base or (base | capacity | preview) & 4095 or not 0 < capacity <= 0x400000 or
+            not base <= preview < preview + encoded <= base + capacity < 0x60000000):
+        raise ValueError("Private JPEG preview is outside its mapped region")
+    # DCFStillWriter always advances to the next 32 KiB boundary, including an aligned input.
+    padded_end = ((preview - base + length) // 0x8000 + 1) * 0x8000
+    required = padded_end - (preview - base)
+    if padded_end > capacity:
+        raise ValueError("Private JPEG preview and writer padding exceed the owning mapped region")
+    for offset in range(0, 0xB0, 0x10):
+        address, size = struct.unpack_from("<2I", info, offset)
+        if address and size and address < preview + required and preview < address + size:
+            raise ValueError("Private JPEG preview padding overlaps another file segment")
+    return {"base": base, "capacity": capacity, "preview_offset": preview - base,
+            "private_mapping_bytes": required}
 
 
 def guest_uptime(text):
@@ -101,13 +159,14 @@ def preview_allocator(maps_text, firmware_root):
         raise ValueError("QEMU preview allocator libc identity mismatch")
     with path.open("rb") as stream:
         elf = ELFFile(stream)
-        symbols = [symbol for symbol in elf.get_section_by_name(".dynsym").iter_symbols()
-                   if symbol.name == "mmap"]
-    if len(symbols) != 1 or symbols[0]["st_value"] != 0x9DE70:
+        symbols = {symbol.name: symbol["st_value"]
+                   for symbol in elf.get_section_by_name(".dynsym").iter_symbols()
+                   if symbol.name == "mmap"}
+    if symbols != {"mmap": 0x9DE70}:
         raise ValueError("QEMU preview allocator is not the verified ARM mmap function")
-    offset = symbols[0]["st_value"]
-    return {"address": library_base(maps_text, path.name) + offset,
-            "signature": data[offset:offset + 16].hex(), "libc_sha256": digest}
+    base = library_base(maps_text, path.name)
+    return {"address": base + symbols["mmap"],
+            "signature": data[symbols["mmap"]:symbols["mmap"] + 16].hex(), "libc_sha256": digest}
 
 
 def prepare_plan(library, descriptor, parameters, height_alignment=8):
@@ -132,7 +191,7 @@ def prepare_yc_plan(library, geometry, height_alignment=8):
 
 
 def inspect_jpeg(path):
-    from PIL import Image
+    from PIL import Image, ImageChops, ImageStat
 
     with Image.open(path) as image:
         image.load()
@@ -151,11 +210,17 @@ def inspect_jpeg(path):
             with Image.open(io.BytesIO(tiff[offset:offset + length])) as preview:
                 preview.load()
                 result["thumbnail_size"] = list(preview.size)
+        main = image.convert("RGB")
         frames = []
+        result["preview_rgb_mae"] = []
         for index in range(result["frames"]):
             image.seek(index)
             image.load()
             frames.append(list(image.size))
+            if index:
+                reference = main.resize(image.size, Image.Resampling.BOX)
+                difference = ImageChops.difference(reference, image.convert("RGB"))
+                result["preview_rgb_mae"].append(ImageStat.Stat(difference).mean)
         result["frame_sizes"] = frames
     result["bytes"] = path.stat().st_size
     result["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -171,11 +236,12 @@ def inspect_preview_ecs(data):
             "standalone_jpeg": False}
 
 
-def capture_checks(jpegs, raw, observations, crop, crop_preview=False):
+def capture_checks(jpegs, raw, observations, crop, crop_preview=False, synthetic_preview=False):
     checks = {"main_size_matches_plan": None, "exif_matches_main": None,
               "preview_frame_sizes": [], "raw_dimensions_unchanged": None,
               "raw_preview_size": raw.get("preview_size") if raw else None,
               "preview_size_matches_plan": None, "raw_preview_size_unchanged": None,
+              "synthetic_preview_matches_main": None, "synthetic_preview_rgb_mae": [],
               "pixel_crop_verified": False, "raw_samples_verified": False,
               "preview_pixels_verified": False}
     if not jpegs:
@@ -205,6 +271,15 @@ def capture_checks(jpegs, raw, observations, crop, crop_preview=False):
             image["frame_sizes"][1:] == [preview_plans[-1]] for image in jpegs.values())
         if not checks["preview_size_matches_plan"]:
             raise ValueError("Decoded JPEG preview dimensions differ from the private preview plan")
+    if synthetic_preview:
+        checks["synthetic_preview_rgb_mae"] = [metric for image in jpegs.values()
+                                                for metric in image.get("preview_rgb_mae", [])]
+        checks["synthetic_preview_matches_main"] = all(
+            len(image.get("preview_rgb_mae", [])) == len(image["frame_sizes"]) - 1 > 0 and
+            all(len(metric) == 3 and all(0 <= channel <= 8 for channel in metric)
+                for metric in image["preview_rgb_mae"]) for image in jpegs.values())
+        if not checks["synthetic_preview_matches_main"]:
+            raise ValueError("Decoded synthetic JPEG preview does not match the main image pattern")
     if raw:
         checks["raw_dimensions_unchanged"] = (raw["width"], raw["height"]) == (6048, 4024)
         if not checks["raw_dimensions_unchanged"]:
@@ -218,20 +293,31 @@ def capture_checks(jpegs, raw, observations, crop, crop_preview=False):
 
 class GeometryObserver:
     def __init__(self, remote, library, crop, out_dir, library_breakpoints, crop_preview=False,
-                 physical_read=None, physical_mapping=None, allocator=None):
+                 physical_read=None, physical_mapping=None, allocator=None, trace_resources=False,
+                 native_preview_memory=False):
         self.remote = remote
         self.library = library
         self.crop = crop
         self.crop_preview = crop_preview
         self.out_dir = out_dir
         self.library_breakpoints = library_breakpoints
+        self.breakpoints = BREAKPOINTS + (RESOURCE_BREAKPOINTS if trace_resources else ())
+        self.trace_resources = trace_resources
+        self.dmm_calls = []
+        self.pending_dmm = {}
+        self.unmatched_dmm_returns = 0
+        self.native_preview_memory = native_preview_memory
+        self.preview_resource = None
+        self.pending_resource = None
         self.rows = []
         self.errors = []
         self.pending = None
         self.ccnr_crop = None
         self.preview_resize = None
+        self.preview_source_format = None
         self.preview_call = None
         self.preview_encoded = None
+        self.preview_error = None
         self.preview_initial_object = None
         self.preview_bytes = None
         self.physical_read = physical_read
@@ -240,9 +326,17 @@ class GeometryObserver:
         self.preview_storage = None
         self.preview_staged = False
         self.pending_allocation = None
+        self.jpg_inputs = {}
+        self.preview_regions = {}
+        self.stop_requested = threading.Event()
         self.finished = threading.Event()
+        self.running = False
         self.ready = threading.Event()
         self.thread = threading.Thread(target=self.observe, daemon=True)
+
+    def resume(self):
+        self.remote.send_packet("vCont;c")
+        self.running = True
 
     def memory(self, address, size):
         result = bytearray()
@@ -265,14 +359,43 @@ class GeometryObserver:
         if self.memory(address, len(after)) != after:
             raise RuntimeError(f"QEMU private geometry write failed: {address:#x}")
 
+    def record_dmm_message(self, pc, registers, stack, caller):
+        if pc == RESOURCE_BREAKPOINTS[0]:
+            pointer = registers[0]
+            header = self.memory(pointer, 0x20)
+            if struct.unpack_from("<H", header, 0x18)[0] != 0x55:
+                return
+            request = inspect_dmm_message(self.memory(pointer, 0x78))
+            if request["reply"]:
+                raise RuntimeError("DMM dispatch entry received a reply packet")
+            self.pending_dmm[stack] = {"pointer": pointer, "request": request, "caller": caller}
+        else:
+            pending = self.pending_dmm.pop(stack + 8, None)
+            if pending is None:
+                self.unmatched_dmm_returns += 1
+                return
+            reply = inspect_dmm_message(self.memory(pending["pointer"], 0x78))
+            if not reply["reply"] or reply["operation"] != pending["request"]["operation"]:
+                raise RuntimeError("DMM reply does not match its request")
+            self.dmm_calls.append({**pending, "reply": reply, "return_value": registers[0]})
+
     def repeat_preview(self, pc, stack):
         width, height = PREVIEW_SIZE
         request = bytearray(self.memory(self.remote.read_reg(4) + 0xF4, 0x234))
         output = request[0x84:0xC8]
         count, address, capacity = struct.unpack_from("<3I", output)
-        if count != 1 or capacity < 0xF0000 + width * height * 2:
+        if count != 1:
+            raise RuntimeError("Preview output has an unsupported extent count")
+        if self.native_preview_memory:
+            if not self.preview_resource or self.preview_resource["released"]:
+                raise RuntimeError("Private preview does not own a live native DMM resource")
+            output_address = self.preview_resource["address"]
+            source_address = output_address + 0x40000
+        elif capacity >= 0xF0000 + width * height * 2:
+            output_address = address + 0x20000
+            source_address = address + 0xF0000
+        else:
             raise RuntimeError("Preview output buffer has no space for the private QEMU fixture")
-        output_address = address + 0x20000
         struct.pack_into("<II", request, 0x88, output_address, 0x40000)
         struct.pack_into("<6I", request, 0xC8, output_address, 0x40000, 0xA4,
                          0x40000 - 0xA4, width | height << 16, 0)
@@ -287,7 +410,7 @@ class GeometryObserver:
         if not saved or saved.startswith("E"):
             raise RuntimeError("Could not save QEMU register context for private preview encoding")
         self.preview_call = {"registers": saved, "stack": new_stack, "result": result_pointer,
-                             "output_address": output_address, "source_address": address + 0xF0000,
+                             "output_address": output_address, "source_address": source_address,
                              "header_reserved_bytes": struct.unpack_from("<I", request, 0xD0)[0]}
         object_pointer = self.remote.read_reg(5)
         self.write(object_pointer, self.memory(object_pointer, 0xB8), self.preview_initial_object)
@@ -295,7 +418,52 @@ class GeometryObserver:
                              (13, new_stack), (14, pc | 1), (15, 0x636BD7D0)):
             if self.remote.command(f"P{index:x}={struct.pack('<I', value).hex()}") != "OK":
                 raise RuntimeError("Could not enter QEMU private preview encoding call")
-        self.remote.send_packet("vCont;c")
+        self.resume()
+
+    def initialize_native_preview_header(self):
+        resource = self.preview_resource
+        if not resource or resource["released"] or not self.physical_read:
+            raise RuntimeError("Native preview header does not have a live owned physical buffer")
+        physical = resource["address"]
+        alias = physical + 0x60000000
+        original = self.memory(alias, 0xA4)
+        if original != self.physical_read(physical, 0xA4):
+            raise RuntimeError("Native DMM buffer does not match its kernel linear alias")
+        self.write(alias, original, bytes(0xA4))
+        if any(self.physical_read(physical, 0xA4)):
+            raise RuntimeError("Native preview header initialization did not reach the owned physical buffer")
+        self.rows[-1]["native_preview_header_initialized"] = {"handle": resource["handle"],
+                                                               "bytes": 0xA4, "alias": alias}
+
+    def call_preview_resource(self, pc, stack, allocate):
+        if stack & 0x1FFF < 0x1400:
+            raise RuntimeError("QEMU preview worker has insufficient stack for native DMM call")
+        function = "dmm_alloc_new" if allocate else "dmm_free"
+        address, signature = PROBE.ORIL_FUNCTIONS[function]
+        if self.memory(address, len(bytes.fromhex(signature))).hex() != signature:
+            raise RuntimeError("Native DMM instruction signature mismatch")
+        saved = self.remote.command("g")
+        if not saved or saved.startswith("E"):
+            raise RuntimeError("Could not save QEMU context for native DMM call")
+        call_stack = stack - 0x400
+        original = self.memory(call_stack, 0x180)
+        output = stack - 0x300
+        self.write(call_stack, original, struct.pack("<I", 5) + bytes(0x17C))
+        self.pending_resource = {"allocate": allocate, "registers": saved, "stack": call_stack,
+                                 "original_stack": original, "output": output, "return_pc": pc}
+        arguments = (PREVIEW_RESOURCE_UNIT, 0x11, 0, output) if allocate else (
+            self.preview_resource["handle"], 2, 5, 0)
+        # Free mode 2 closes the reference opened by AllocNew before releasing its extent.
+        if RESOURCE_BREAKPOINTS[0] not in self.breakpoints:
+            for breakpoint in RESOURCE_BREAKPOINTS:
+                if not self.remote.insert_breakpoint(breakpoint, kind=2):
+                    raise RuntimeError("Could not observe the private native DMM resource call")
+            self.breakpoints += RESOURCE_BREAKPOINTS
+        for index, value in (*enumerate(arguments), (13, call_stack), (14, pc | 1), (15, address)):
+            if self.remote.command(f"P{index:x}={struct.pack('<I', value).hex()}") != "OK":
+                raise RuntimeError("Could not enter the native QEMU DMM call")
+        self.rows[-1]["native_preview_resource_call"] = function
+        self.resume()
 
     def stage_jpeg_preview(self, still_info):
         data = self.preview_bytes
@@ -366,7 +534,16 @@ class GeometryObserver:
             raise RuntimeError("QEMU preview allocator requires a saved Thumb caller")
         size = (len(self.preview_bytes) + 4095) & ~4095
         address, length = struct.unpack("<2I", self.memory(still_info + 0xB8, 8))
-        if not address or address & 4095 or not len(self.preview_bytes) <= length < 0x40000:
+        capacity = length
+        if self.native_preview_memory:
+            regions = [region for region in self.preview_regions.values()
+                       if address == region["base"] + region["preview_offset"]]
+            if len(regions) != 1:
+                raise RuntimeError("Private JPEG preview has no verified owning mapping")
+            capacity = regions[0]["base"] + regions[0]["capacity"] - address
+            size = regions[0]["private_mapping_bytes"]
+        if (not address or address & 4095 or not 0 < length < 0x40000 or
+                max(len(self.preview_bytes), size) > capacity):
             raise RuntimeError("JPEG preview mapping cannot hold the private QEMU output")
         raw_preview = None
         if struct.unpack("<I", self.memory(still_info + 0xC10, 4))[0]:
@@ -388,28 +565,62 @@ class GeometryObserver:
                              (14, pc | 1), (15, self.allocator["address"]), (25, cpsr & ~0x20)):
             if self.remote.command(f"P{index:x}={struct.pack('<I', value).hex()}") != "OK":
                 raise RuntimeError("Could not enter the stock QEMU mmap allocator")
-        self.remote.send_packet("vCont;c")
+        self.resume()
 
     def observe(self):
         from tools.research.gdb_rsp import parse_tid
 
         try:
-            self.remote.send_packet("vCont;c")
+            self.resume()
             self.ready.set()
-            while not self.finished.is_set():
+            while not self.stop_requested.is_set():
                 stop = self.remote.read_packet(1)
                 if stop is None:
                     continue
-                if self.finished.is_set():
-                    break
                 if not stop.startswith(("T", "S")):
                     raise RuntimeError(f"Unexpected QEMU stop: {stop}")
+                self.running = False
+                if self.stop_requested.is_set():
+                    break
                 tid = parse_tid(stop)
                 if tid:
                     self.remote.select(tid)
                 pc = self.remote.read_reg(15)
                 registers = [self.remote.read_reg(index) for index in range(4)]
                 stack = self.remote.read_reg(13)
+                resource_result = None
+                if self.pending_resource and pc == self.pending_resource["return_pc"]:
+                    call = self.pending_resource
+                    try:
+                        if registers[0] != 0:
+                            raise RuntimeError(f"Native preview DMM call failed: {registers[0]:#x}")
+                        if call["allocate"]:
+                            allocation_info = self.memory(call["output"], 0x70)
+                            # AllocNew already checked its successful reply and handle. Keep the lease
+                            # so an unsupported extent can be closed before reporting the rejection.
+                            self.preview_resource = {"handle": struct.unpack_from("<H", allocation_info, 4)[0],
+                                                     "unit": PREVIEW_RESOURCE_UNIT, "released": False}
+                            try:
+                                self.preview_resource = inspect_preview_resource(allocation_info)
+                            except ValueError as error:
+                                self.preview_error = f"{type(error).__name__}: {error}"
+                        else:
+                            self.preview_resource["released"] = True
+                        resource_result = dict(self.preview_resource)
+                    finally:
+                        self.write(call["stack"], self.memory(call["stack"], len(call["original_stack"])),
+                                   call["original_stack"])
+                        if self.remote.command("G" + call["registers"]) != "OK":
+                            raise RuntimeError("Could not restore QEMU context after native DMM call")
+                        self.pending_resource = None
+                    if not call["allocate"] and not self.trace_resources:
+                        for breakpoint in RESOURCE_BREAKPOINTS:
+                            if not self.remote.remove_breakpoint(breakpoint, kind=2):
+                                raise RuntimeError("Could not finish private DMM resource observation")
+                        self.breakpoints = tuple(address for address in self.breakpoints
+                                                 if address not in RESOURCE_BREAKPOINTS)
+                    registers = [self.remote.read_reg(index) for index in range(4)]
+                    stack = self.remote.read_reg(13)
                 allocation = None
                 if self.pending_allocation and pc == self.pending_allocation["return_pc"]:
                     allocation = self.pending_allocation
@@ -431,6 +642,21 @@ class GeometryObserver:
                                   "registers": registers, "sp": stack,
                                   "saved_registers": [self.remote.read_reg(index) for index in range(4, 12)],
                                   "lr": self.remote.read_reg(14)})
+                if pc in RESOURCE_BREAKPOINTS:
+                    self.record_dmm_message(pc, registers, stack, self.rows[-1]["lr"])
+                if resource_result:
+                    self.rows[-1]["native_preview_resource_result"] = resource_result
+                    if not resource_result["released"]:
+                        if not self.preview_error:
+                            try:
+                                self.initialize_native_preview_header()
+                            except (RuntimeError, OSError) as error:
+                                self.preview_error = f"{type(error).__name__}: {error}"
+                        if self.preview_error:
+                            self.call_preview_resource(pc, stack, False)
+                            continue
+                    elif self.preview_error:
+                        raise RuntimeError(self.preview_error)
                 if allocation:
                     self.rows[-1]["preview_allocation"] = {"address": self.preview_storage[0],
                         "size": self.preview_storage[1], "owner": "qemu_fixture_until_shutdown",
@@ -446,6 +672,8 @@ class GeometryObserver:
                     self.rows[-1]["label"] = label
                     if label in ("make_still_info", "make_jpg_info", "make_mpo_info"):
                         self.rows[-1]["info_input"] = self.memory(registers[1], 0x50).hex()
+                    if label == "make_jpg_info" and self.native_preview_memory:
+                        self.jpg_inputs[stack] = registers[1]
                     if label == "fea_encode_still":
                         self.rows[-1]["encode_region"] = self.memory(registers[1], 0x28).hex()
                         self.rows[-1]["encode_stack"] = self.memory(stack, 32).hex()
@@ -487,6 +715,14 @@ class GeometryObserver:
                     if label == "jpg_info_return":
                         pointer = self.remote.read_reg(4)
                         info = self.memory(pointer, 0xC0)
+                        if self.native_preview_memory:
+                            input_pointer = self.jpg_inputs.pop(stack + 0x38, None)
+                            if input_pointer is None:
+                                raise RuntimeError("JPEG mapped-region return has no matched caller")
+                            record = input_pointer + 0x28
+                            self.preview_regions[record] = inspect_preview_mapping(
+                                info, self.memory(record, 8), len(self.preview_bytes))
+                            self.rows[-1]["preview_owning_mapping"] = self.preview_regions[record]
                         self.rows[-1]["jpg_info"] = info.hex()
                         for offset in range(0, 0xC0, 0x10):
                             address, length = struct.unpack_from("<2I", info, offset)
@@ -571,6 +807,8 @@ class GeometryObserver:
                 if pc == 0x636BD0BC:
                     self.rows[-1]["preview_before_resize"] = self.memory(registers[1], 0x110).hex()
                     if self.preview_call:
+                        if self.preview_source_format != struct.pack("<2I", 3, 3):
+                            raise RuntimeError("Private preview has no verified native packed YC format")
                         width, height = PREVIEW_SIZE
                         pointer = registers[1]
                         source = self.memory(pointer + 0x4C, 20)
@@ -585,7 +823,7 @@ class GeometryObserver:
                         extents = struct.pack("<3I", 1, source_address, width * height * 2) + bytes(56)
                         geometry = struct.pack("<I10H", source_address, width, height, 0, 0,
                                                width, height, 0, 0, width, height)
-                        pixel_format = struct.pack("<II", 0, 1)
+                        pixel_format = self.preview_source_format
                         for offset, data in ((0x7C, extents), (0xC0, geometry), (0xD8, pixel_format)):
                             self.write(pointer + offset, self.memory(pointer + offset, len(data)), bytes(data))
                         self.preview_resize.update({"extents": bytes(extents), "geometry": geometry,
@@ -595,39 +833,63 @@ class GeometryObserver:
                     self.rows[-1]["preview_before_pipeline_object"] = self.memory(pointer, 0xB8).hex()
                 if pc == 0x63C6B3F4:
                     self.rows[-1]["preview_before_encoder"] = self.memory(registers[2], 0xF0).hex()
+                    if not self.preview_call:
+                        self.preview_source_format = self.memory(registers[2] + 0x5C, 8)
                     if self.preview_call and self.preview_resize:
                         pointer = registers[2]
                         for offset, key in ((0, "extents"), (0x44, "geometry"), (0x5C, "format")):
                             data = self.preview_resize[key]
                             self.write(pointer + offset, self.memory(pointer + offset, len(data)), data)
                         self.rows[-1]["candidate_preview_encoder"] = self.memory(pointer, 0xF0).hex()
+                        if self.physical_read:
+                            source = self.preview_resize["source_address"]
+                            pixels = self.physical_read(source, PREVIEW_SIZE[0] * PREVIEW_SIZE[1] * 2)
+                            (self.out_dir / "private-preview-yc.bin").write_bytes(pixels)
+                            self.rows[-1]["private_preview_yc"] = {"address": source, "bytes": len(pixels),
+                                                                   "sha256": hashlib.sha256(pixels).hexdigest()}
                 if pc in (0x63C613B8, 0x636A90D4):
                     status = self.remote.read_reg(6) if pc == 0x63C613B8 else registers[0]
                     self.rows[-1]["preview_return"] = status
-                    if status != 0:
+                    if status != 0 and not (pc == 0x636A90D4 and self.preview_call and
+                                            self.native_preview_memory):
                         raise RuntimeError(f"QEMU preview preparation/encoding returned {status:#x}")
                     if pc == 0x636A90D4 and self.crop_preview:
                         if self.preview_call:
-                            length, quality = struct.unpack("<2I", self.memory(self.preview_call["result"], 8))
-                            address = self.preview_call["output_address"]
-                            reserved = self.preview_call["header_reserved_bytes"]
-                            total_length = length + reserved
-                            self.preview_encoded = {"address": address, "length": total_length,
-                                                    "encoder_bytes": length, "header_reserved_bytes": reserved}
-                            self.rows[-1]["private_preview_result"] = [length, quality]
-                            if reserved != 0xA4 or not 0 < length < total_length < 0x40000:
-                                raise RuntimeError("Private QEMU preview encoder returned unexpected output")
-                            if not self.physical_read:
-                                raise RuntimeError("Physical QEMU output reader is unavailable")
-                            self.preview_bytes = self.physical_read(address, total_length)
-                            (self.out_dir / "private-preview-ecs.bin").write_bytes(self.preview_bytes)
-                            self.rows[-1]["private_preview_contract"] = inspect_preview_ecs(self.preview_bytes)
+                            try:
+                                if status != 0:
+                                    raise RuntimeError(f"Private QEMU preview encoder failed: {status:#x}")
+                                length, quality = struct.unpack("<2I", self.memory(self.preview_call["result"], 8))
+                                address = self.preview_call["output_address"]
+                                reserved = self.preview_call["header_reserved_bytes"]
+                                total_length = length + reserved
+                                self.preview_encoded = {"address": address, "length": total_length,
+                                                        "encoder_bytes": length, "header_reserved_bytes": reserved}
+                                self.rows[-1]["private_preview_result"] = [length, quality]
+                                if reserved != 0xA4 or not 0 < length < total_length < 0x40000:
+                                    raise RuntimeError("Private QEMU preview encoder returned unexpected output")
+                                if not self.physical_read:
+                                    raise RuntimeError("Physical QEMU output reader is unavailable")
+                                self.preview_bytes = self.physical_read(address, total_length)
+                                (self.out_dir / "private-preview-ecs.bin").write_bytes(self.preview_bytes)
+                                self.rows[-1]["private_preview_contract"] = inspect_preview_ecs(self.preview_bytes)
+                            except Exception as error:
+                                self.preview_error = f"{type(error).__name__}: {error}"
                             saved = self.preview_call["registers"]
                             self.preview_call = None
                             if self.remote.command("G" + saved) != "OK":
                                 raise RuntimeError("Could not restore QEMU context after preview encoding")
                             self.rows[-1]["private_preview_encoded"] = self.preview_encoded
+                            if self.native_preview_memory:
+                                self.call_preview_resource(pc, self.remote.read_reg(13), False)
+                                continue
+                            if self.preview_error:
+                                raise RuntimeError(self.preview_error)
                         elif not self.preview_encoded:
+                            if self.native_preview_memory and not self.preview_resource:
+                                if self.preview_source_format != struct.pack("<2I", 3, 3):
+                                    raise RuntimeError("Private preview has no verified native packed YC format")
+                                self.call_preview_resource(pc, stack, True)
+                                continue
                             self.repeat_preview(pc, stack)
                             continue
                 if pc in (0x636BD0C0, 0x63C6B2EC, 0x63C6B406):
@@ -685,29 +947,35 @@ class GeometryObserver:
                 elif pc == 0x638C9986:
                     self.rows[-1]["released_yc_handle"] = registers[1]
                     self.pending = None
-                if pc not in BREAKPOINTS and not entry:
+                if pc not in self.breakpoints and not entry:
                     raise RuntimeError(f"Unexpected QEMU breakpoint: {pc}")
                 with (self.out_dir / "observations.jsonl").open("a", encoding="utf-8") as stream:
                     stream.write(json.dumps(self.rows[-1]) + "\n")
                 if not self.remote.remove_breakpoint(pc, kind=2):
                     raise RuntimeError("Could not remove QEMU breakpoint")
+                self.running = True
                 step = self.remote.step_over(tid)
+                if step and step.startswith(("T", "S")):
+                    self.running = False
                 if step is None or (parse_tid(step) is not None and parse_tid(step) != tid):
                     raise RuntimeError(f"Unexpected QEMU single-step stop: {step}")
                 if not self.remote.insert_breakpoint(pc, kind=2):
                     raise RuntimeError("Could not restore QEMU breakpoint")
-                self.remote.send_packet("vCont;c")
+                self.resume()
         except Exception as error:
-            if not self.finished.is_set():
-                self.errors.append(f"{type(error).__name__}: {error}")
+            self.errors.append(f"{type(error).__name__}: {error}")
         finally:
             try:
-                for address in (*BREAKPOINTS, *self.library_breakpoints):
+                if self.running:
+                    stop = self.remote.interrupt()
+                    if stop is None or not stop.startswith(("T", "S")):
+                        raise RuntimeError(f"Could not pause QEMU observation for cleanup: {stop}")
+                    self.running = False
+                for address in (*self.breakpoints, *self.library_breakpoints):
                     self.remote.remove_breakpoint(address, kind=2)
-                self.remote.send_packet("vCont;c")
+                self.resume()
             except (OSError, RuntimeError, EOFError) as error:
-                if not self.finished.is_set():
-                    self.errors.append(f"QEMU observation cleanup failed: {error}")
+                self.errors.append(f"QEMU observation cleanup failed: {error}")
             self.finished.set()
 
 
@@ -728,9 +996,11 @@ def run(args):
     if args.out_dir.exists():
         raise ValueError("Choose a new report directory")
     args.out_dir.mkdir(parents=True)
+    breakpoints = BREAKPOINTS + (RESOURCE_BREAKPOINTS if args.trace_resources else ())
     report = {"mode": "qemu-private-crop-experiment" if args.crop else "qemu-stock-observation",
               "camera_accessed": False, "deployable": False, "sensor_pixels": False,
-              "bionz_commit": commit, "breakpoints": [hex(address) for address in BREAKPOINTS]}
+              "native_preview_memory": args.native_preview_memory,
+              "bionz_commit": commit, "breakpoints": [hex(address) for address in breakpoints]}
     packaged.DEFAULT_ULOGIO = args.data_dir / "ulogio.bin"
     try:
         with tempfile.TemporaryDirectory(prefix="photo-scope-qemu-") as temporary:
@@ -825,7 +1095,7 @@ def run(args):
                                                      in library_breakpoints.items()}
                     allocator = preview_allocator(maps_text, args.firmware_root) if args.crop_preview else None
                     report["preview_allocator"] = allocator
-                    for address in (*BREAKPOINTS, *library_breakpoints):
+                    for address in (*breakpoints, *library_breakpoints):
                         if not remote.insert_breakpoint(address, kind=2):
                             raise RuntimeError(f"Could not set QEMU breakpoint: {address:#x}")
                     def physical_read(address, length):
@@ -853,7 +1123,8 @@ def run(args):
 
                     observer = GeometryObserver(remote, library, args.crop, args.out_dir,
                                                 library_breakpoints, args.crop_preview, physical_read,
-                                                physical_mapping, allocator)
+                                                physical_mapping, allocator, args.trace_resources,
+                                                args.native_preview_memory)
                     observer.thread.start()
                     if not observer.ready.wait(10):
                         raise RuntimeError("QEMU observation worker did not resume the guest")
@@ -886,9 +1157,8 @@ def run(args):
                         except Exception as error:
                             report["timeout_diagnostics"]["error"] = f"{type(error).__name__}: {error}"
                     report["after_shutter"] = snapshot("after_shutter")
-                    observer.finished.set()
-                    session.qmp.command("stop")
-                    observer.thread.join(timeout=10)
+                    observer.stop_requested.set()
+                    observer.thread.join(timeout=35)
                     if observer.thread.is_alive():
                         raise RuntimeError("QEMU observation worker did not stop before virtual SD eject")
                     if observer.errors:
@@ -896,10 +1166,20 @@ def run(args):
                     session.eject_sd()
             finally:
                 if observer:
-                    observer.finished.set()
-                    observer.thread.join(timeout=3)
+                    observer.stop_requested.set()
+                    observer.thread.join(timeout=35)
                     report["observations"] = observer.rows
                     report["observer_errors"] = observer.errors
+                    report["native_preview_resource"] = observer.preview_resource
+                    if args.trace_resources or args.native_preview_memory:
+                        report["dmm_calls"] = observer.dmm_calls
+                        report["dmm_summary"] = {
+                            "scope": "capture-window" if args.trace_resources else "private-preview-call-window",
+                            "completed": len(observer.dmm_calls), "pending": len(observer.pending_dmm),
+                            "unmatched_returns": observer.unmatched_dmm_returns,
+                            "operations": dict(Counter(call["request"]["operation"]
+                                                       for call in observer.dmm_calls)),
+                            "backing_memory_ownership_verified": False}
                 if remote:
                     remote.close()
                 for name in ("serial.log", "driver.log"):
@@ -920,7 +1200,10 @@ def run(args):
             if args.raw_jpeg:
                 report["raw"] = verify_arw(before, exported)
             report["checks"] = capture_checks(report["jpegs"], report.get("raw"), observer.rows,
-                                              args.crop, args.crop_preview)
+                                              args.crop, args.crop_preview, args.native_preview_memory)
+            if args.native_preview_memory and not (observer.preview_resource and
+                                                    observer.preview_resource["released"]):
+                raise RuntimeError("Private preview did not finish its native DMM resource lifecycle")
             report["result"] = "captured"
     except Exception as error:
         report["result"] = "error"
@@ -930,7 +1213,7 @@ def run(args):
     finally:
         (args.out_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({key: value for key, value in report.items()
-                      if key not in ("observations", "library_maps")}, indent=2))
+                      if key not in ("observations", "library_maps", "dmm_calls")}, indent=2))
     return 0 if report["result"] == "captured" else 1
 
 
@@ -943,12 +1226,16 @@ def main():
     parser.add_argument("--crop", action="store_true")
     parser.add_argument("--crop-preview", action="store_true")
     parser.add_argument("--raw-jpeg", action="store_true")
+    parser.add_argument("--trace-resources", action="store_true")
+    parser.add_argument("--native-preview-memory", action="store_true")
     parser.add_argument("--timeout", type=float, default=600)
     args = parser.parse_args()
     if sys.platform != "linux":
         parser.error("Run inside the existing Linux analysis container; no camera transport is supported")
     if args.crop_preview and not args.crop:
         parser.error("--crop-preview requires --crop and is an incomplete offline experiment")
+    if args.native_preview_memory and not args.crop_preview:
+        parser.error("--native-preview-memory requires --crop-preview")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
     raise SystemExit(run(args))

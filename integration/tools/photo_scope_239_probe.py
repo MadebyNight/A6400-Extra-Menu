@@ -45,6 +45,25 @@ ORIL_FUNCTIONS = {
     "yc_descriptor_bridge": (0x638E66EC, "2de9f04f95b082468b461f9c1e46"),
     "yc_geometry_window": (0x638E649A, "01238df86431a09bbdf884225a955c93"),
     "jpeg_compressed_input_check": (0x639F7854, "30b587b0002304460593c3684bb90569"),
+    "dmm_dispatch": (0x635DD770, "08b5044b044a7b44"),
+    "dmm_dispatch_return": (0x635DD782, "08bd"),
+    "dmm_alloc_new": (0x63940284, "2de9f04fa1b005460f46bdf8"),
+    "dmm_free": (0x63940720, "2de9f041a0b005460e461746"),
+}
+USER_DMM_EXPORTS = {
+    "_ZN9DmmAccess18DmmAllocateAndOpenEj": 0x20241,
+    "_ZN9DmmAccess15DmmCloseAndFreeEt": 0x1FCF5,
+    "_ZN9DmmAccess7BufFreeEPh": 0x1F719,
+    "_ZN12DmmAccessPLA23GetExtCountFromDmmAllocEPv": 0x213F9,
+    "_ZN12DmmAccessPLA22GetExtAdrsFromDmmAllocEPvt": 0x21409,
+    "_ZN12DmmAccessPLA22GetExtSizeFromDmmAllocEPvt": 0x21421,
+    "_ZN12DmmAccessPLA25GetUnitHandleFromDmmAllocEPv": 0x21439,
+}
+JPEG_MAPPING_WINDOWS = {
+    0xDEA504: "2de9f04f85b002af0e460446",
+    0xDEA822: "48460321b66afbf7d0ff",
+    0xDEA82C: "f0b103692bb1c268c4f8b430b618c4f8b060",
+    0xDEA86C: "07f10c07bd46bde8f08f00bf",
 }
 NATIVE_CALLS = {
     "raw_crop": (0x638D4C4A, 0x638DF704),
@@ -189,6 +208,7 @@ def _geometry_labels(image):
 
 def inspect_firmware(root):
     from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB
+    from elftools.elf.elffile import ELFFile
 
     files = {}
     for name, (relative, expected_bytes, expected_sha) in FIRMWARE_FILES.items():
@@ -217,6 +237,23 @@ def inspect_firmware(root):
         raise ValueError("JPEG dispatcher request-size mismatch")
 
     segments, imports = _elf_image(root / FIRMWARE_FILES["libmprctrl.so"][0])
+    with (root / FIRMWARE_FILES["libmprctrl.so"][0]).open("rb") as stream:
+        symbols = {symbol.name: symbol["st_value"] for symbol in
+                   ELFFile(stream).get_section_by_name(".dynsym").iter_symbols()
+                   if symbol.name in USER_DMM_EXPORTS and symbol["st_shndx"] != "SHN_UNDEF"}
+    if symbols != USER_DMM_EXPORTS:
+        raise ValueError("User DMM export identity mismatch")
+    for address, name in ((0x11484, "_ZN9DmmAccess26DmmAllocateNEWAndOpen_bodyEjttt"),
+                          (0x121EC, "_ZN9DmmAccess19DmmCloseORFree_bodyEttt")):
+        if _plt_import(segments, imports, address) != name:
+            raise ValueError("User DMM wrapper transport mismatch")
+    obj_segments, _ = _elf_image(root / FIRMWARE_FILES["libObj.so"][0])
+    for address, signature in JPEG_MAPPING_WINDOWS.items():
+        if _segment_bytes(obj_segments, address, len(bytes.fromhex(signature))).hex() != signature:
+            raise ValueError("Native JPEG mapping window identity mismatch")
+    mpr_segments, _ = _elf_image(root / FIRMWARE_FILES["libmpr.so"][0])
+    if _segment_bytes(mpr_segments, 0x45961E, 12).hex() != "4fea4a463a69760cc6f50046":
+        raise ValueError("Native JPEG writer padding window identity mismatch")
     division = {0x119D8: "__aeabi_uidiv", 0x11BE4: "__aeabi_uidivmod"}
     for address, name in division.items():
         if _plt_import(segments, imports, address) != name:
@@ -247,6 +284,10 @@ def inspect_firmware(root):
         },
         "stock_size_table": table,
         "classifier_offset": f"{ASPECT_CLASSIFIER:#x}",
+        "user_dmm_interface": {"library": "libmprctrl.so", "exports": USER_DMM_EXPORTS,
+                               "runtime_allocation_verified": False},
+        "jpeg_mapping_layout": {"region_base_offset": 0x28, "preview_pointer_offset": 0xB0,
+                                "preview_encoded_length_offset": 0xB4, "writer_padding_alignment": 0x8000},
         "jpeg_request_window": {"start": "0x638c9716", "stop": "0x638c9786"},
         "geometry_labels": _geometry_labels(image),
         "jpeg_transport": {"dispatcher": "0x638c95b4", "message": "0x560013",
@@ -478,6 +519,75 @@ def replay_firmware(root, *, yc_descriptors=YC_DESCRIPTOR_CASES, jpeg_parameters
             raise ValueError(f"Native aspect replay failed: {width}x{height}")
         classifier_cases.append({"size": [width, height], "result": f"{actual:#x}"})
 
+    machine.mem_map(source, 4096, unicorn.UC_PROT_READ)
+    allocation = struct.pack("<HhHH6I", 0x8001, 0, 42, 0x55, 2, 0x1B9,
+                             0x18000000, 0x120000, 0x19000000, 0x80000)
+    machine.mem_write(source, allocation)
+    dmm_getter_cases = []
+    for function, index, expected in ((0x21438, 0, 42), (0x213F8, 0, 2),
+                                      (0x21408, 0, 0x18000000), (0x21420, 0, 0x120000),
+                                      (0x21408, 1, 0x19000000), (0x21420, 1, 0x80000)):
+        machine.reg_write(arm.UC_ARM_REG_R0, source)
+        machine.reg_write(arm.UC_ARM_REG_R1, index)
+        machine.reg_write(arm.UC_ARM_REG_SP, stack + 2048)
+        machine.reg_write(arm.UC_ARM_REG_LR, sentinel | 1)
+        for register, value in zip(saved_registers, preserved):
+            machine.reg_write(register, value)
+        machine.emu_start(function | 1, sentinel, count=100)
+        if (machine.reg_read(arm.UC_ARM_REG_PC) != sentinel or
+                machine.reg_read(arm.UC_ARM_REG_R0) != expected or
+                machine.reg_read(arm.UC_ARM_REG_SP) != stack + 2048 or
+                [machine.reg_read(register) for register in saved_registers] != preserved or
+                bytes(machine.mem_read(source, len(allocation))) != allocation):
+            raise ValueError("Native DMM allocation-info getter replay diverged")
+        dmm_getter_cases.append({"function": hex(function), "extent_index": index, "value": expected})
+
+    obj_segments, _ = _elf_image(root / FIRMWARE_FILES["libObj.so"][0])
+    machine = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_THUMB)
+    machine.mem_map(0xDEA000, 4096, unicorn.UC_PROT_READ | unicorn.UC_PROT_EXEC)
+    machine.mem_write(0xDEA000, _segment_bytes(obj_segments, 0xDEA000, 4096))
+    machine.mem_map(source, 4096, unicorn.UC_PROT_READ)
+    machine.mem_map(output, 4096, unicorn.UC_PROT_READ | unicorn.UC_PROT_WRITE)
+    jpeg_mapping_cases = []
+    for mapped_base in (0x2515F000, 0x27100000):
+        node, offset, encoded_length = source + 0x100, 0x80000, 76353
+        machine.mem_write(source + 0x28, struct.pack("<I", mapped_base))
+        machine.reg_write(arm.UC_ARM_REG_R6, source)
+        machine.reg_write(arm.UC_ARM_REG_R9, source + 8)
+        machine.emu_start(0xDEA823, 0xDEA828, count=10)
+        if (machine.reg_read(arm.UC_ARM_REG_PC) != 0xDEA828 or
+                machine.reg_read(arm.UC_ARM_REG_R0) != source + 8 or
+                machine.reg_read(arm.UC_ARM_REG_R1) != 3 or
+                machine.reg_read(arm.UC_ARM_REG_R6) != mapped_base):
+            raise ValueError("Native JPEG region-base lookup replay diverged")
+        machine.mem_write(node, struct.pack("<5I", 0, 0, 3, offset, encoded_length))
+        before = bytes([0xA5]) * 0xC0
+        machine.mem_write(output, before)
+        machine.reg_write(arm.UC_ARM_REG_R0, node)
+        machine.reg_write(arm.UC_ARM_REG_R4, output)
+        machine.emu_start(0xDEA82D, 0xDEA83E, count=20)
+        expected = bytearray(before)
+        struct.pack_into("<2I", expected, 0xB0, mapped_base + offset, encoded_length)
+        if (machine.reg_read(arm.UC_ARM_REG_PC) != 0xDEA83E or
+                bytes(machine.mem_read(output, 0xC0)) != bytes(expected)):
+            raise ValueError("Native JPEG mapped-pointer replay diverged")
+        jpeg_mapping_cases.append({"base": mapped_base, "preview": mapped_base + offset,
+                                   "encoded_length": encoded_length})
+
+    mpr_segments, _ = _elf_image(root / FIRMWARE_FILES["libmpr.so"][0])
+    machine.mem_map(0x459000, 4096, unicorn.UC_PROT_READ | unicorn.UC_PROT_EXEC)
+    machine.mem_write(0x459000, _segment_bytes(mpr_segments, 0x459000, 4096))
+    jpeg_padding_cases = []
+    for end in (0x9C149, 0xA0000, 0x17FF0):
+        machine.reg_write(arm.UC_ARM_REG_R7, source)
+        machine.reg_write(arm.UC_ARM_REG_R10, end)
+        machine.emu_start(0x45961F, 0x45962A, count=10)
+        padding = 0x8000 - end % 0x8000
+        if (machine.reg_read(arm.UC_ARM_REG_PC) != 0x45962A or
+                machine.reg_read(arm.UC_ARM_REG_R6) != padding):
+            raise ValueError("Native JPEG writer padding replay diverged")
+        jpeg_padding_cases.append({"end": end, "padding": padding, "padded_end": end + padding})
+
     report.update({
         "verification": "offline-static-and-bounded-unicorn",
         "native_crop_cases": crop_cases,
@@ -485,6 +595,9 @@ def replay_firmware(root, *, yc_descriptors=YC_DESCRIPTOR_CASES, jpeg_parameters
         "native_yc_geometry_cases": yc_cases,
         "native_compressed_input_cases": compressed_input_cases,
         "native_classifier_cases": classifier_cases,
+        "native_dmm_getter_cases": dmm_getter_cases,
+        "native_jpeg_mapping_cases": jpeg_mapping_cases,
+        "native_jpeg_padding_cases": jpeg_padding_cases,
         "substituted_dependencies": list(division_imports.values()),
         "jpeg_encoding_executed": False,
     })
