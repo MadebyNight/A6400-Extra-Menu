@@ -409,6 +409,8 @@ python3 v5-tab7/tools/build_v5_packages.py \
 
 纯 RAW 连续拍摄补测继续保留失败边界。`raw-settle-20261210-125` 将拍摄后等待延长到 60 guest 秒，受到夹具每次等待 120 wall 秒的上限中止，末次记录的 guest 时间仍在推进，不能称为 guest 死锁。`raw-settle-20261210-127` 只放宽夹具 wall 上限，第一张保存后菜单截图为全黑，未能经菜单关闭，也没有第二张验收结果。原厂长时间待机与纯 RAW 完成状态的对应仍需诊断。当前纯 RAW 只记录 `raw-only-20261210-117` 的单张通过，连续 JPEG/RAW+JPEG 通过记录不扩大成连续纯 RAW 保证。
 
+`raw-wake-20261210-131` 在长等待后先半按唤醒，菜单关闭成功，但最终仍只有一张 ARW。随后夹具将固定等待改为虚拟卡 ARW 的完整检查及连续两次摘要稳定，再允许发出下一次快门。`raw-complete-20261210-132` 首版临时目录缺少验证器要求的 DCIM 层级，已中止并保留。修正后的 `raw-complete-20261210-134` 确认第一张 `24,546,048` 字节 ARW 完整，第二次快门后第二张没有生成，最终明确报告 `RAW file DSC00002.ARW did not complete on the virtual card`。这轮没有修改相机模块二进制，后续原厂对照独立记录。夹具改动的相关 `14` 项测试通过。
+
 ### 原厂回放与 QEMU 缩放契约修正（2026-12-10）
 
 在无 Mod Loader、无 SMOD 的新 guest 中，`photo-playback-stock-20261210-118` 能正常回放原厂 JPEG，`photo-playback-crop-20261210-118` 对宽幅 JPEG 出现黑屏。后者模型日志为 `jpeg_decode bad dims full=0 w=6000 h=2512 pitch=3008`。该错误来自 SA 模型将源尺寸当成输出尺寸，忽略已经请求的半尺寸解码。
