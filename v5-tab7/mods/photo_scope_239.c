@@ -76,7 +76,58 @@ static void log_number(uint32_t value) {
 }
 
 static int overlaps(uint32_t a, uint32_t size, uint32_t b, uint32_t other_size) {
-    return a < b + other_size && b < a + size;
+    return a <= b ? b - a < size : a - b < other_size;
+}
+
+static uint32_t read_hex(const char **text) {
+    uint32_t value = 0;
+    for (;;) {
+        uint32_t digit = (uint8_t)**text;
+        if (digit >= '0' && digit <= '9') digit -= '0';
+        else if (digit >= 'a' && digit <= 'f') digit -= 'a' - 10u;
+        else break;
+        value = value * 16u + digit;
+        ++*text;
+    }
+    return value;
+}
+
+/* MAP_FIXED must stay within the existing writable JPEG VMA, including the
+ * stock writer's padding. Never replace a neighbouring mapping on size drift.
+ */
+static int mapping_contains(uint32_t address, uint32_t size, int writable) {
+    if (address < 0x10000u || !size || size > 0xffffffffu - address) return 0;
+    long fd = syscall3(5, (long)"/proc/self/maps", 0, 0);
+    if (fd < 0) return 0;
+    char buffer[1024], prefix[40];
+    uint32_t used = 0;
+    int found = 0;
+    long count;
+    while (!found && (count = syscall3(3, fd, (long)buffer, sizeof(buffer))) > 0) {
+        for (long index = 0; index < count; ++index) {
+            char character = buffer[index];
+            if (character != '\n') {
+                if (used + 1u < sizeof(prefix)) prefix[used++] = character;
+                continue;
+            }
+            prefix[used] = 0;
+            const char *cursor = prefix;
+            uint32_t start = read_hex(&cursor);
+            if (*cursor == '-') {
+                ++cursor;
+                uint32_t end = read_hex(&cursor);
+                if (end > start && prefix + used - cursor >= 4 &&
+                    *cursor == ' ' && cursor[1] == 'r' && (!writable || cursor[2] == 'w') &&
+                    cursor[3] == '-' && address >= start && address < end && size <= end - address) {
+                    found = 1;
+                    break;
+                }
+            }
+            used = 0;
+        }
+    }
+    syscall3(6, fd, 0, 0);
+    return found;
 }
 
 static int supported_library(const char *path, uint32_t size, uint32_t expected_hash) {
@@ -106,20 +157,24 @@ static int prepare_segment(uint32_t *info, uint32_t offset, uint32_t prefix,
                                          (size + 0x8000u) & ~0x7fffu;
     if (!address || address >= 0x60000000u || size < prefix + 16u || size > 0x2000000u ||
         (address & 4095u) || address + map_bytes > 0x60000000u) return 0;
+    if (overlaps(address, map_bytes, (uint32_t)info, 0xCC8u) ||
+        overlaps(address, map_bytes, info[0], 0x6Cu)) return 0;
     if (raw) {
+        if (overlaps(address, map_bytes, raw[0], 0x6Cu)) return 0;
         for (uint32_t index = 0; index < 0xC0u / 4u; index += 4u) {
             if (raw[index] && raw[index + 1u] &&
                 overlaps(address, map_bytes, raw[index], raw[index + 1u])) return 0;
         }
     }
-    for (uint32_t index = 0; index < 0xB0u / 4u; index += 4u) {
+    for (uint32_t index = 0; index < 0xC0u / 4u; index += 4u) {
         if (index != offset / 4u && info[index] && info[index + 1u] &&
             overlaps(address, map_bytes, info[index], info[index + 1u])) return 0;
     }
+    if (!mapping_contains(address, map_bytes, 1)) return 0;
     uint8_t *scratch = allocate(0, map_bytes * 2u);
     if (!scratch) return 0;
     PhotoScope239LosslessResult result;
-    copy_bytes(scratch, (const uint8_t *)address, size);
+    copy_bytes(scratch, (const uint8_t *)address, map_bytes);
     int ok = photo_scope_239_lossless(scratch, size, prefix, scratch + map_bytes,
                                       map_bytes, offset == 0x90u ? 8u : 1u, &result);
     if (ok && offset != 0xA0u) {
@@ -150,7 +205,9 @@ static void apply_info(uint32_t *info, const CroppedImage *image) {
 /* Called by the register-preserving trampoline before the stock header builder. */
 void photo_scope_239_before_header(uint32_t *info) {
     PhotoScopeState *state = ST;
-    if (!info || !info[0]) return;
+    if (!state->enabled && !state->completed) return;
+    if (((uint32_t)info & 3u) || !mapping_contains((uint32_t)info, 0xCC8u, 1) ||
+        (info[0] & 3u) || !mapping_contains(info[0], 0x6Cu, 1)) return;
     while (__sync_lock_test_and_set(&state->busy, 1u)) {
         uint32_t delay[2] = {0, 1000000u};
         syscall3(162, (long)delay, 0, 0);
@@ -159,7 +216,8 @@ void photo_scope_239_before_header(uint32_t *info) {
     uint32_t main_bytes = info[0x94u / 4u];
     /* The helper also builds ARW headers with a different segment layout. */
     if ((uint32_t)main_payload < 0x10000u || (uint32_t)main_payload >= 0x60000000u ||
-        main_bytes < 16u || main_bytes > 0x2000000u || main_payload[0] != 255u ||
+        main_bytes < 16u || main_bytes > 0x2000000u ||
+        !mapping_contains((uint32_t)main_payload, 2u, 0) || main_payload[0] != 255u ||
         (main_payload[1] != 0xDBu && main_payload[1] != 0xD8u &&
          (main_payload[1] < 0xE0u || main_payload[1] > 0xEFu))) {
         __sync_lock_release(&state->busy);
@@ -169,7 +227,10 @@ void photo_scope_239_before_header(uint32_t *info) {
     for (uint32_t index = 0; index < 8u; ++index) {
         const CroppedImage *image = &state->images[index];
         if (image->source_exif == info[0] && image->segments[0].source == info[0x90 / 4] &&
+            image->segments[1].source == info[0xA0 / 4] &&
             image->segments[2].source == info[0xB0 / 4] &&
+            exif[0x5C / 4] == image->segments[0].crop.width &&
+            exif[0x68 / 4] == image->segments[2].crop.height &&
             exif[0x60 / 4] == image->segments[0].crop.height) {
             apply_info(info, image);
             __sync_lock_release(&state->busy);
@@ -219,7 +280,7 @@ void photo_scope_239_before_header(uint32_t *info) {
     if (mapped_count != 3u) {
         for (uint32_t index = 0; index < mapped_count; ++index) {
             copy_bytes((uint8_t *)prepared[index].segment.source, prepared[index].scratch,
-                       prepared[index].segment.old_bytes);
+                       prepared[index].map_bytes);
         }
         for (uint32_t index = 0; index < 3u; ++index) release_prepared(&prepared[index]);
         goto fail;
