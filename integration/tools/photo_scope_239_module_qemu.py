@@ -74,6 +74,10 @@ def run(args):
               'bionz_commit': commit, 'shots': args.shots, 'raw_jpeg': args.raw_jpeg,
               'raw_only': args.raw_only,
               'code_injected_by_gdb': False, 'loader': None, 'result': 'error'}
+    qemu_root = Path(os.environ.get('A6400_QEMU_DIR', str(packaged.DEFAULT_QEMU_DIR)))
+    for name, path in (('qemu_binary_sha256', qemu_root / 'build/qemu-system-arm'),
+                       ('qemu_sa_model_sha256', qemu_root / 'hw/misc/cxd90014_sa.c')):
+        report[name] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
     packaged.DEFAULT_ULOGIO = args.data_dir / 'ulogio.bin'
     # Use the existing model's documented capture handshake recovery for repeat shots.
     os.environ['CAIF_CAPTURE_SYNC'] = '1'
@@ -236,6 +240,19 @@ def run(args):
                         wait_guest(10)
                         screenshot(f'shot-{shot + 1}')
                         expected[f'DCIM/100MSDCF/DSC{shot + 1:05}.JPG'] = True
+                    if args.playback_check:
+                        session.press('play', settle=0)
+                        wait_guest(10)
+                        screenshot('cropped-playback')
+                        report['playback_guides'] = inspect_guides(args.out_dir / 'cropped-playback.png')
+                        if report['playback_guides']['visible']:
+                            raise RuntimeError('Photo guides remained over playback')
+                        session.press('shutter-half', settle=0)
+                        wait_guest(5)
+                        screenshot('photo-after-playback')
+                        report['guides_after_playback'] = inspect_guides(args.out_dir / 'photo-after-playback.png')
+                        if not report['guides_after_playback']['visible']:
+                            raise RuntimeError('Photo guides did not return after playback')
                     if args.off_check:
                         toggle_menu('off')
                         log = session.sh('cat /tmp_bt/mods/photo_scope_239.log')
@@ -362,6 +379,8 @@ def main():
     mode.add_argument('--raw-only', action='store_true')
     parser.add_argument('--off-check', action='store_true')
     parser.add_argument('--evf-check', action='store_true')
+    parser.add_argument('--playback-check', action='store_true',
+                        help='Inspect cropped playback, absence of guides and return to photo view')
     parser.add_argument('--menu-check', action='store_true',
                         help='Keep the exact delivery SMOD and enable it through MENU from default OFF')
     parser.add_argument('--cold-boot-check', action='store_true',

@@ -2,6 +2,7 @@
 
 import ctypes
 import io
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -128,6 +129,39 @@ class LosslessCropTests(unittest.TestCase):
         before = bytes(result)
         self.assertEqual(self.api(source, len(data), 0, source, len(source), 8, ctypes.byref(result)), 0)
         self.assertEqual(bytes(result), before)
+
+    def test_native_playback_scales_output_before_checking_the_pitch(self):
+        firmware = os.environ.get('A6400_SCOPE_FIRMWARE_ROOT')
+        if not firmware:
+            self.skipTest('Fixed firmware input unavailable')
+        import hashlib
+        import unicorn
+        from unicorn import arm_const as arm
+
+        path = Path(firmware) / '0700_part_image/dev/nflasha3_unpacked/av-cam.bin'
+        image = path.read_bytes()
+        self.assertEqual(hashlib.sha256(image).hexdigest(),
+                         '90d515cfec8b936f1ba9a69dcac462816b880297752a652474d67c4bba39125e')
+        base = 0x635C6000
+        machine = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_THUMB)
+        machine.mem_map(base, (len(image) + 4095) & ~4095)
+        machine.mem_write(base, image)
+        machine.mem_map(0x200000, 0x10000)
+        machine.mem_map(0x300000, 0x10000)
+        # Actual dgis_jpeg_decode output-size cases, including its own division
+        # helpers. The hardware descriptor retains the unscaled source geometry.
+        for scale, start in ((0, 0x639FA5BC), (1, 0x639FA5C0), (2, 0x639FA548), (3, 0x639FA54C)):
+            with self.subTest(scale=scale):
+                info = bytearray(0x100)
+                struct.pack_into('<2H', info, 0x2C, 375, 2512)
+                machine.mem_write(0x200000, bytes(info))
+                machine.reg_write(arm.UC_ARM_REG_R7, 0x200000)
+                machine.reg_write(arm.UC_ARM_REG_SP, 0x30F000)
+                machine.emu_start(start | 1, 0x639FA5F6, count=10000)
+                self.assertEqual(machine.reg_read(arm.UC_ARM_REG_PC), 0x639FA5F6)
+                self.assertEqual(machine.reg_read(arm.UC_ARM_REG_R9), 6000 >> scale)
+                self.assertEqual(machine.reg_read(arm.UC_ARM_REG_R0), 2512 >> scale)
+                self.assertEqual(machine.reg_read(arm.UC_ARM_REG_SP), 0x30F000)
 
     def test_arm_abi_matches_host_without_neon_or_runtime_helpers(self):
         if not shutil.which('zig'):
