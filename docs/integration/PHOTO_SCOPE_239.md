@@ -1,4 +1,4 @@
-# 照片 2.39:1：离线原型与验证进度
+# 超宽幅照片 2.39:1
 
 需求与进度：[Issue #2](https://github.com/MadebyNight/A6400-Extra-Menu/issues/2)。
 
@@ -8,7 +8,7 @@
 
 架构沿用 Mod Loader v2、SMOD v2 和 Sony 原厂 JPEG 编码、封装及写入链。2026-12-09 增加编码后、写入前的 JPEG MCU 行无损裁切路径，保留量化系数，不进行像素解码后有损压缩。工具沿用现有 Docker Linux 环境、Zig 0.13.0、Unicorn 2.1.4 与 pyelftools。
 
-**`PhotoScope239.mod` 已接入正常 Mod Loader v2，默认关闭。固定 QEMU 中的单 JPEG、RAW+JPEG 连续拍摄、纯 RAW、菜单关闭后的原厂恢复，以及 LCD/EVF 参考线切换已通过离线验收。L 24M 主图/EXIF 为 `6000×2512`，screennail 为 `1616×676`，小缩略图为 `160×67`，RAW 保留 `6048×4024` 及 `1616×1080` 全幅预览。支持身份限定为 2019 / 8.2.5.7。真机像素、性能、回放、连拍、对焦/触控与 LUT 效果仍待实测，因此 Issue 的真机验收仍未完成。**
+**`PhotoScope239.mod` 已接入正常 Mod Loader v2，中文菜单名称为「超宽幅」，默认关闭。固定 QEMU 中的单 JPEG、RAW+JPEG 连续拍摄、纯 RAW、菜单关闭后的原厂恢复，以及 LCD/EVF 参考线切换已通过离线验收。L 24M 主图/EXIF 为 `6000×2512`，screennail 为 `1616×676`，小缩略图为 `160×67`，RAW 保留 `6048×4024` 及 `1616×1080` 全幅预览。支持身份限定为 2019 / 8.2.5.7。真机像素、性能、回放、连拍、对焦/触控与 LUT 效果仍待实测，因此 Issue 的真机验收仍未完成。**
 
 前期原厂 YC 自定义裁切入口的连续拍摄实验出现斜向色条，错误文件头声明 `6000` 宽，码流却对应 `5920` 宽。该入口的时序原因仍未修复。2026-12-09 已实现编码后、写入前的 MCU 行无损裁切，使用原厂完整尺寸 JPEG 作为输入，在相机进程内完成裁切，再由原厂封装器写卡。该模块已取得连续出片通过记录，见下方最新验收表。
 
@@ -346,11 +346,98 @@
 
 ### 构建与使用范围
 
-在工程既有 Zig/Python 环境运行 `v5-tab7/tools/build_tab7.sh`，产出 `PhotoScope239.mod`、`mlv2/core.bin` 及原有加载器文件。实验模块需要本提交的 core 生命周期配合。打包脚本将它加入 2019 构建分支，启动后由用户在第 7 页「照片 2.39:1」开启，英文显示为 `Photo 2.39:1`，默认关闭。
+在工程既有 Zig/Python 环境运行 `v5-tab7/tools/build_tab7.sh`，产出 `PhotoScope239.mod`、`mlv2/core.bin` 及原有加载器文件。实验模块需要本提交的 core 生命周期配合。打包脚本将它加入 2019 构建分支，启动后由用户在第 7 页「超宽幅」开启，英文显示为 `Photo 2.39:1`，默认关闭。
 
 首轮照片设置采用 L 24M、3:2、普通单张 JPEG 或 RAW+JPEG。纯 RAW 模式提供相同构图参考线。L 的 `6000×2512` 实际比例约为 `2.388535:1`，满足 8 像素高度对齐。编码后的裁切保留原 JPEG 的量化系数，已有 LUT 颜色不会被本模块重新套用；实际 FilmSimLUT 共存仍以实测记录为准。
 
-正常加载的离线入口为 `integration/tools/photo_scope_239_module_qemu.py`。`--build-dir` 包含 `PhotoScope239.mod` 和 `loader/{core.bin,mlv2.req,mlv2_guard_arm}`，`--shots 2 --raw-jpeg` 验证连续 RAW+JPEG，`--raw-only` 验证纯 RAW，`--off-check` 验证菜单关闭及原厂照片恢复，`--evf-check` 验证 EVF/LCD 切换。每次使用新的 `--out-dir`，失败也保留原始虚拟 SD 导出的文件。
+正常加载的离线入口为 `integration/tools/photo_scope_239_module_qemu.py`。`--build-dir` 包含 `PhotoScope239.mod` 和 `loader/{core.bin,mlv2.req,mlv2_guard_arm}`，`--shots 2 --raw-jpeg` 验证连续 RAW+JPEG，`--raw-only` 验证纯 RAW，`--off-check` 验证菜单关闭及原厂照片恢复，`--evf-check` 验证 EVF/LCD 切换。`--menu-check` 保持交付 SMOD 逐字节不变，检查默认关闭并通过菜单开启。`--cold-boot-check` 结束于开启状态后，另起全新 guest，检查默认关闭并拍出原厂照片。每次使用新的 `--out-dir`，失败也保留原始虚拟 SD 导出的文件。
+
+`--playback-check` 进入原厂回放，核对参考线退出，半按快门回到照片取景后核对参考线恢复。宽幅主图回放需要下文记录的 QEMU 缩放模型补丁。新报告同时保存 QEMU 可执行文件和 SA 模型源码 SHA-256，明确使用的仿真版本。
+
+### 离线安全补强与交付边界（2026-12-10）
+
+修改前的报告 `menu-20261209-77` 已用未经 auto-on 修改的 `7,012` 字节交付模块验证默认关闭、菜单启停、RAW+JPEG 与 EVF/LCD。本轮继续检查输入和失败恢复，修复了以下问题。
+
+- JPEG 替换前必须完整位于已存在的可读写、非执行 VMA 中，范围包括原厂写入补齐。先验证 JpgInfo、EXIF 和最初的标记字节，再读取指针内容。无法读取 `/proc/self/maps` 时保留原厂路径。
+- 三个 JPEG 段、RAW 描述符、JPEG/RAW 元数据及 JpgInfo 的内存重叠均拒绝。区间检查通过减法避免加法溢出。
+- 三段结果全部准备好后才替换页面。任一临时申请失败时释放已申请工作区。固定映射部分失败时，恢复已经替换区域的原始数据及完整 padding，保留 EXIF、描述符和 RAW 字节。
+- 默认关闭且没有已裁文件时直接返回。关闭后的已裁文件仍能完成重复封装。匹配条件包含主图、缩略图、预览地址及尺寸，避免复用过期结果。
+- LCD/EVF 视口和物理地址的边界检查避免无符号加法溢出。无效矩形不绘制。
+- 原厂库身份校验拒绝后，core 将模块显示为错误，处理函数保持透传。旧版 core 可能显示开启，与模块实际状态不一致，因此交付必须同时更新 core。
+
+`test_photo_scope_239_lossless.py` 的模块级 ARM 回放覆盖 25 种输入/失败场景，包含默认 OFF、非法/未映射/未对齐指针、短映射、只读映射、元数据重叠、RAW/JPEG 重叠、损坏 JPEG、maps 打开/读取失败、未知库，以及三个临时申请和三个固定映射失败点。检查原始段及 padding、RAW 字节、EXIF、描述符和临时内存释放。另有六组加载器状态对照，以及五组溢出视口/物理地址用例。这些是执行实际编译 ARM 代码并替代 syscall 返回值的有界故障回放，完整拍摄通过另有 QEMU 报告。
+
+报告 `cold-20261210-95` 使用 `7,148` 字节、SHA-256 为 `4989d842ba67d824319eaa3c7142d6a27263bdb05c9641365433a1c0cf2fb1e2` 的默认 OFF 模块，正常 Mod Loader 入口完成以下顺序。
+
+1. 默认关闭，不显示参考线，交付文件与测试文件的 SHA-256 相同。
+2. 菜单开启，LCD → EVF → LCD，两张 RAW+JPEG 主图 `6000×2512`，预览和缩略图均解码通过。
+3. 菜单关闭，第三张恢复 `6000×4000`。三张 RAW 的 `24,337,152` 字节样本区 SHA-256 相同。
+4. 菜单再次开启后终止该 guest。新 guest 正常装载同一交付文件，默认 OFF，无参考线，第四张为 `6000×4000`，没有 `jpeg-cropped` 日志。
+
+冷启动对照使用新的仿真进程和文件系统快照，并重新走 Mod Loader 安装入口。它验证模块状态没有持久化，真实相机的上电挂载顺序和持久启动器还需要硬件验证。
+
+`test_v5_tab7.py` 在隔离临时目录实际执行安装器的回滚命令，核对自动启动 Hook、启动脚本、bundle 被移除，并保留无关 preload 条目。它没有连接 USB 或操作真实相机。回滚能力分为以下范围。
+
+| 操作 | 已核对行为 | 条件与边界 |
+| --- | --- | --- |
+| 菜单关闭 | 停止新照片裁切，清理参考线，完成正在封装的已裁照片 | 当次进程仍保留透明 Hook 和 worker，不代表卸载整个加载器 |
+| 冷启动 | PhotoScope239 的 RAM 状态清零，默认关闭 | 真机持久安装入口仍会运行，其他模组按各自规则启动 |
+| 安装器 `--rollback` | 移除自动启动入口、脚本和 bundle，核对清理结果 | 需要 Windows USB 驱动、相机服务模式和通信可达，无法保证不可启动时也能回滚 |
+| `boot.guard` | 核对注入后约三秒内 im.elf 是否存活 | 不覆盖用户之后启用照片模组、拍摄卡死或断电期间的问题 |
+| 启动禁用文件 | 早期 Hook 检查 `/mnt/disable_hook`、`/mnt/disable.txt` 和 `/tmp/disable_hook`，v5.4.2 另有 SD guard | 早期 `/mnt` 是否挂载 SD 没有证据，不保证放置任意 SD 禁用文件一定能救援 |
+
+运行时裁切与开关状态位于 RAM。完整安装器会持久写入 `/etc/a6400-autoexec.so`、`/etc/ld.so.preload`、`/tmp/autoexec.sh` 和 bundle，真实机身的 `/tmp` 是 flash 配置区。因此完整安装不能描述为仅修改 RAM。
+
+可从现有 v5.4.2 完整安装目录生成照片更新包。脚本验证原包 manifest、bootstrap 和每个 archive 文件的摘要，保留其他模块、安装器与驱动文件，替换成配套的 core、guard、请求及默认关闭的「超宽幅」。已存在的输出目录、损坏的基础包和 auto-on 照片模块均拒绝。
+
+```sh
+python3 v5-tab7/tools/build_v5_packages.py \
+  --photo-scope-base /inputs/A6400-Tab7-LUT-3Sound-Win-NoWSL \
+  --photo-scope-build /reports/photo-build \
+  --photo-scope-out /reports/A6400-PhotoScope239-Win-NoWSL
+```
+
+基础包、原厂固件和缓存只作为本地输入。提交与 PR 不包含原厂固件。现有完整文件解码、合成 RAW 比对、LUT 共存及本轮安全回放，仍不能替代真实相机的回放、视野、性能、内存压力、连拍和 AF/触控验收。
+
+本轮源码在主工作区提交为 `5389b2c` 和 `0f637a1`，移植到用户 Fork 的 PR 分支后分别为 `1b1b1e2` 和 `3acad9b`。`build-20261210-107` 从该 Fork 分支构建。非 root 全量回归 `regression-20261210-108.log` 为 `318` 项，`313` 通过、`5` 项缺历史归档跳过，耗时 `396.897` 秒。Windows 安装器在本机执行 `--smoke-test` 返回 `WIN_ONECLICK_SMOKE_OK`，此入口仅检查依赖和 libusb backend。
+
+基础 v5.4.2 的 package ID 为 `f69d9122ba282cf7`。照片更新替换 core、guard 和安装请求，新增默认 OFF 的 `PhotoScope239.mod`。其余 `21` 个 archive 文件与 `20` 个外层文件按字节保留，原始 bundle 由 `143,722` 字节增加到 `150,749` 字节，约 `147.2 KiB`。最终 package ID 为 `374a20aa70db2aa8`，bundle SHA-256 为 `374a20aa70db2aa81ee72c60fd2b33d10c6f44046a579e6e507fa5fa77fd8a01`。最终交付清单以包内 `local-boot-package/manifest.json` 和 `SHA256SUMS.txt` 为准。
+
+`final-20261210-109` 从该最终安装包的 archive 直接取出 SMOD、core、请求和 guard，完成默认 OFF、菜单 ON、连续两张 RAW+JPEG、EVF/LCD、菜单 OFF、第三张原厂照片、再次 ON 及全新 guest 默认 OFF、第四张原厂照片。结果为 `captured`。三张 ARW 的原始样本区摘要相同。`raw-only-20261210-117` 用相同最终模块通过默认 OFF、菜单 ON 及纯 RAW，只有完整 ARW，没有 JPEG 或裁切日志。
+
+失败记录 `raw-only-20261210-115` 请求两次 RAW 快门但只导出一张 ARW，文件计数验收拒绝，保留为失败。`lut-playback-20261210-114` 的导航选错了重命名后排序变化的菜单行，未启用 LUT，保留为失败。修正导航后的 `lut-playback-20261210-116` 完成原有 v5.4.2 FilmSimLUT 选择、`ok_lock`、`isp_apply` 和出片，但新增回放检查失败，因此整轮也保留为失败。
+
+### 原厂回放与 QEMU 缩放契约修正（2026-12-10）
+
+在无 Mod Loader、无 SMOD 的新 guest 中，`photo-playback-stock-20261210-118` 能正常回放原厂 JPEG，`photo-playback-crop-20261210-118` 对宽幅 JPEG 出现黑屏。后者模型日志为 `jpeg_decode bad dims full=0 w=6000 h=2512 pitch=3008`。该错误来自 SA 模型将源尺寸当成输出尺寸，忽略已经请求的半尺寸解码。
+
+`photo-playback-crop-20261210-119` 保存完整原厂 DGI 描述符。`+0x18=375` 为源宽度的 16 像素单位，`+0x1c=2512` 为源高度，`+0x20=3008` 为目标步幅，`+0x30=0x20000` 含 `scale=1`。`test_native_playback_scales_output_before_checking_the_pitch` 实际执行固定固件 `0x639fa5bc..0x639fa5f6` 的四个分支及原厂除法函数，没有替代外部调用，得到以下输出。
+
+| 缩放字段 | 源尺寸 | 原厂计算的输出 |
+| --- | --- | --- |
+| 0 | 6000×2512 | 6000×2512 |
+| 1 | 6000×2512 | 3000×1256 |
+| 2 | 6000×2512 | 1500×628 |
+| 3 | 6000×2512 | 750×314 |
+
+新增 `integration/patches/qemu_jpeg_decode_scale.patch` 将模型的源尺寸和缩放后输出尺寸分别计算，继续严格检查源尺寸、目标步幅、DRAM 范围和解码结果。该补丁只用于 Linux 仿真器，不写入相机安装包。
+
+`photo-playback-crop-20261210-120` 在可丢弃容器中验证修正，使用与失败对照逐字节相同的宽幅 JPEG。原厂回放呈现居中宽幅画面，半按快门退出后恢复取景。截图的有效图像区域为 `(0,62,640,420)`，避开 HUD 的比较区域与主图缩放后的 RGB MAE 为 `[1.8952,1.1097,3.8323]`，均低于 `8/255`。没有修改 JPEG 文件、EXIF 或相机模组来使对照通过。
+
+最终补丁在 `photo-playback-model-20261210-123-qtest.log` 中通过上游实际 JPEG 解码、编码、RC0、VPH 与 cRAW2 综合 qtest。`replay-tests-20261210-122.log` 的 `14` 项相关测试全部通过，包含新增原厂四档缩放回放。
+
+`lut-playback-20261210-123` 使用最终交付包内保留的 v5.4.2 `FilmSimLUT.mod`、新 core 和 PhotoScope239，在修正后的模型中一次完成 LUT 选择、`ok_lock`、`isp_apply`、宽幅 JPEG 出片、原厂回放、半按快门退出及参考线恢复，结果为 `captured`。回放时两条参考线覆盖率为 `0`，回到照片取景后为 `1.0` / `0.923`。截图已人工检查。该组合验收的 SMOD 夹具临时启用 auto-on，原始交付文件仍默认 OFF，默认关闭与菜单启停由 `final-20261210-109` 独立验证。
+
+加入原厂缩放契约测试后的最终非 root 全量回归为 `319` 项，`314` 通过、`5` 项缺历史归档跳过，耗时 `393.099` 秒，日志为 `photo-scope-239-regression-20261210-124.log`。仿真模型补丁能在干净源码上通过 `git apply --check`，并以 `*.patch text eol=lf` 固定补丁的换行符。相机模块二进制与 `build-20261210-107` 相同，本次新增的是离线回放测试和仿真模型修正。
+
+复现时在可丢弃容器的 QEMU 源码中应用补丁并增量构建，工作区和固件保持只读挂载。
+
+```sh
+git -C /opt/qemu apply /work/integration/patches/qemu_jpeg_decode_scale.patch
+ninja -C /opt/qemu/build -j 2 qemu-system-arm
+```
+
+视频 Issue #3 的空 MP4 排查独立记录。`stock-20261209-88` 和 `stock-20261209-92` 在完全无模组时也导出 `0` 字节 MP4。`movie-stock-canonical-20261210-111` 使用未修改的上游 `run_movie_flow`、临时虚拟 SD 和原始 WBI 运行条件，得到 `4,197,693` 字节 MP4，视频为 `1920×1080`、`60000/1001 fps`、`30` 帧，封装和样本表通过，FFmpeg 完整解码通过。这说明存在可工作的原厂仿真路径，仍需逐项定位之前夹具的运行条件差异，不能归因于显示模组或宣称视频三态已经验收。
 
 ## 复现
 
