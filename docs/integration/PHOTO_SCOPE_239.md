@@ -407,6 +407,8 @@ python3 v5-tab7/tools/build_v5_packages.py \
 
 失败记录 `raw-only-20261210-115` 请求两次 RAW 快门但只导出一张 ARW，文件计数验收拒绝，保留为失败。`lut-playback-20261210-114` 的导航选错了重命名后排序变化的菜单行，未启用 LUT，保留为失败。修正导航后的 `lut-playback-20261210-116` 完成原有 v5.4.2 FilmSimLUT 选择、`ok_lock`、`isp_apply` 和出片，但新增回放检查失败，因此整轮也保留为失败。
 
+纯 RAW 连续拍摄补测继续保留失败边界。`raw-settle-20261210-125` 将拍摄后等待延长到 60 guest 秒，受到夹具每次等待 120 wall 秒的上限中止，末次记录的 guest 时间仍在推进，不能称为 guest 死锁。`raw-settle-20261210-127` 只放宽夹具 wall 上限，第一张保存后菜单截图为全黑，未能经菜单关闭，也没有第二张验收结果。原厂长时间待机与纯 RAW 完成状态的对应仍需诊断。当前纯 RAW 只记录 `raw-only-20261210-117` 的单张通过，连续 JPEG/RAW+JPEG 通过记录不扩大成连续纯 RAW 保证。
+
 ### 原厂回放与 QEMU 缩放契约修正（2026-12-10）
 
 在无 Mod Loader、无 SMOD 的新 guest 中，`photo-playback-stock-20261210-118` 能正常回放原厂 JPEG，`photo-playback-crop-20261210-118` 对宽幅 JPEG 出现黑屏。后者模型日志为 `jpeg_decode bad dims full=0 w=6000 h=2512 pitch=3008`。该错误来自 SA 模型将源尺寸当成输出尺寸，忽略已经请求的半尺寸解码。
@@ -438,6 +440,10 @@ ninja -C /opt/qemu/build -j 2 qemu-system-arm
 ```
 
 视频 Issue #3 的空 MP4 排查独立记录。`stock-20261209-88` 和 `stock-20261209-92` 在完全无模组时也导出 `0` 字节 MP4。`movie-stock-canonical-20261210-111` 使用未修改的上游 `run_movie_flow`、临时虚拟 SD 和原始 WBI 运行条件，得到 `4,197,693` 字节 MP4，视频为 `1920×1080`、`60000/1001 fps`、`30` 帧，封装和样本表通过，FFmpeg 完整解码通过。这说明存在可工作的原厂仿真路径，仍需逐项定位之前夹具的运行条件差异，不能归因于显示模组或宣称视频三态已经验收。
+
+`movie-stock-short-20261210-126` 用现有 PackagedSession 夹具对齐无镜头和短录制条件后，得到 `8,392,145` 字节、`60` 帧 MP4，FFmpeg 完整解码通过。`movie-stock-caif-20261210-128` 恢复 CAIF 选项的短录制仍通过。`movie-stock-long-20261210-129` 在无模组、无镜头和关闭 CAIF 条件下，延长到约 15 guest 秒，编码 `420` 帧后又导出 `0` 字节 MP4，持续录制或停录事件链仍待定位。
+
+`movie-mask-short-20261210-130` 在黑幕原型中得到同样的 `60` 帧、`1920×1080`、`60000/1001 fps` 短片，录制截图的上下黑幕与 HUD 可见。与原厂短片经 FFmpeg 解码后逐帧摘要完全一致，`video-comparison.json` 保存双份摘要及流信息。这只支持短录制对照，视频模块、菜单三态、持续录制和全部模式切换仍待验收。照片交付包沿用基础包中的既有视频功能。
 
 ## 复现
 
