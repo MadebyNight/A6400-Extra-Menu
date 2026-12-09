@@ -1,9 +1,6 @@
 --- a/hw/misc/cxd90014_sa.c
 +++ b/hw/misc/cxd90014_sa.c
-@@ -381,12 +381,16 @@
-     }
-     bool full_jpeg = (ecs_off == 0 && head[0] == 0xFF && head[1] == 0xD8);
- 
+@@ -384,6 +384,9 @@
 -    uint32_t dst_w = ldl_le_p(d + 0x18) & 0xFFFFu;
 +    uint32_t source_width = ldl_le_p(d + 0x18) & 0xFFFFu;
 +    uint32_t source_height = ldl_le_p(d + 0x1c) & 0xFFFFu;
@@ -16,13 +13,12 @@
 +    uint32_t dst_w = (source_width + (1u << scale) - 1u) >> scale;
 +    uint32_t dst_h = (source_height + (1u << scale) - 1u) >> scale;
      uint32_t dst_pitch_px = ldl_le_p(d + 0x20) & 0xFFFFu;
- 
+@@ -391,2 +394,3 @@
 -    if (!dst_w || (dst_w & 1u) || dst_w > 8192 || !dst_h || dst_h > 8192 ||
 +    if (!source_width || source_width > 8192 || !source_height || source_height > 8192 ||
 +        !dst_w || (dst_w & 1u) || dst_w > 8192 || !dst_h || dst_h > 8192 ||
          dst_pitch_px < dst_w || dst_pitch_px > 16384) {
-@@ -440,9 +444,8 @@
-         }
+@@ -441,7 +445,6 @@
          bool is_420 = (ldl_le_p(d + 0x00) & 0x100u) != 0;
          uint16_t dri = (uint16_t)(ldl_le_p(d + 0x0c) & 0xFFFFu);
 -        uint32_t scale = (ldl_le_p(d + 0x30) >> 17) & 3u;
@@ -30,6 +26,5 @@
 -        uint32_t src_h = dst_h << scale;
 +        uint32_t src_w = source_width;
 +        uint32_t src_h = source_height;
- 
+
          /* If Read Extent 0 precedes src_jpeg_pa, recover exact SOF0 dimensions. */
-         uint32_t ext0_pa = ldl_le_p(d + 0x124);
