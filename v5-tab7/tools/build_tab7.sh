@@ -295,7 +295,7 @@ zig_ld --build-id=none --no-gc-sections -T "$MLV2_SRC/mod_v2.ld" \
     "$OUT/photo_scope_239_geometry.o" "$OUT/photo_scope_239_guides.o" \
     "$OUT/photo_scope_239_trampoline.o" -o "$OUT/photo_scope_239.elf"
 check_elf_syms "$OUT/photo_scope_239.elf"
-"$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/photo_scope_239.elf" --name "照片 2.39:1" \
+"$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/photo_scope_239.elf" --name "超宽幅" \
     --on photo_scope_239_on --off photo_scope_239_off --bss 8192 \
     --hook "0x075c14a4:2de9f04f83b0044602af0d46:photo_scope_239_header" \
     --reloc-layout "$MLV2_SRC/reference_layout_ilce6400.txt" \

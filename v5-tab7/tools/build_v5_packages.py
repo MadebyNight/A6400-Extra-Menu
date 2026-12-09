@@ -9,7 +9,9 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
+import struct
 import sys
 import tarfile
 import zipfile
@@ -33,6 +35,85 @@ DIST_ZIP = DIST_BASE / f"{PKG_NAME}.zip"
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def build_photo_scope_update(base: Path, build: Path, destination: Path) -> Path:
+    """Update an existing installer while preserving its other modules and tools."""
+    if destination.exists():
+        raise ValueError("Choose a new delivery directory")
+    package = base / "local-boot-package"
+    manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
+    original_tar = (package / "persistent/a6400-film-boot-v15.tar").read_bytes()
+    bootstrap = (package / "bootstrap-local.sh").read_bytes()
+    if (sha256_bytes(original_tar) != manifest["boot_tar_sha256"] or
+            len(original_tar) != manifest["boot_tar_bytes"] or
+            sha256_bytes(bootstrap) != manifest["bootstrap_sha256"]):
+        raise ValueError("Base package integrity check failed")
+    replacements = {
+        "core.bin": (build / "loader/core.bin").read_bytes(),
+        "mlv2.req": (build / "loader/mlv2.req").read_bytes(),
+        "mlv2_guard_compact.elf": (build / "loader/mlv2_guard_arm").read_bytes(),
+        "PhotoScope239.mod": (build / "PhotoScope239.mod").read_bytes(),
+    }
+    module = replacements["PhotoScope239.mod"]
+    if (len(module) < 68 or struct.unpack_from("<2I", module) != (0x444F4D53, 2) or
+            struct.unpack_from("<I", module, 8)[0] & 8 or
+            module[12:44].split(b"\0")[0].decode("utf-8") != "超宽幅"):
+        raise ValueError("PhotoScope239 delivery must use the default-OFF 超宽幅 module")
+    known = {entry["dest"]: entry for entry in manifest["artifacts"]}
+    output = io.BytesIO()
+    artifacts = []
+    with tarfile.open(fileobj=io.BytesIO(original_tar), mode="r:*") as source, \
+            tarfile.open(fileobj=output, mode="w:gz", format=tarfile.USTAR_FORMAT) as target:
+        members = source.getmembers()
+        names = [entry.name for entry in members]
+        if len(names) != len(set(names)) or set(names) != set(known):
+            raise ValueError("Base archive differs from its manifest")
+        for entry in members:
+            if not entry.isfile() or entry.name.startswith("/") or ".." in Path(entry.name).parts:
+                raise ValueError("Unsafe base archive member")
+            data = source.extractfile(entry).read()
+            if len(data) != known[entry.name]["size"] or sha256_bytes(data) != known[entry.name]["sha256"]:
+                raise ValueError(f"Base artifact integrity check failed for {entry.name}")
+            data = replacements.pop(entry.name, data)
+            entry.size = len(data)
+            target.addfile(entry, io.BytesIO(data))
+            artifacts.append({**known[entry.name], "size": len(data), "sha256": sha256_bytes(data)})
+        if set(replacements) != {"PhotoScope239.mod"}:
+            raise ValueError("Base installer is missing required Mod Loader artifacts")
+        entry = tarfile.TarInfo("PhotoScope239.mod")
+        entry.size, entry.mode, entry.mtime = len(module), 0o644, 1764200000
+        target.addfile(entry, io.BytesIO(module))
+        artifacts.append({"dest": entry.name, "size": len(module), "mode": entry.mode,
+                          "role": "mod_2019", "sha256": sha256_bytes(module)})
+    data = output.getvalue()
+    tar_hash = sha256_bytes(data)
+    text = bootstrap.decode("utf-8")
+    for field, value in (("BUNDLE_SHA", tar_hash), ("BUNDLE_BYTES", str(len(data)))):
+        text, count = re.subn(rf"^{field}=[^\n]+$", f"{field}={value}", text, flags=re.MULTILINE)
+        if count != 1:
+            raise ValueError(f"Base bootstrap has no unique {field}")
+    anchor = 'if test "$LIBOBJ_REV" = "2019" || test "$LIBOBJ_REV" = "2021"; then'
+    if text.count(anchor) != 1 or "PhotoScope239.mod" in text:
+        raise ValueError("Unrecognized base module staging")
+    text = text.replace(anchor, 'if test "$LIBOBJ_REV" = "2019"; then\n'
+                        '    "$BB" cp "$STAGE/PhotoScope239.mod" "$RAM/mods/PhotoScope239.mod" || fail stage_scope239_mod\n'
+                        'fi\n' + anchor)
+    text = text.replace(manifest["package_id"], tar_hash[:16])
+    manifest.update(package_id=tar_hash[:16], edition=manifest["edition"] + "+PhotoScope239-Safety",
+                    built_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    base_boot_tar_sha256=manifest["boot_tar_sha256"],
+                    boot_tar_sha256=tar_hash, boot_tar_bytes=len(data),
+                    bootstrap_sha256=sha256_bytes(text.encode("utf-8")), artifacts=artifacts)
+    shutil.copytree(base, destination)
+    package = destination / "local-boot-package"
+    (package / "persistent/a6400-film-boot-v15.tar").write_bytes(data)
+    (package / "bootstrap-local.sh").write_bytes(text.encode("utf-8"))
+    (package / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    sums = [f"{sha256_bytes(path.read_bytes())}  {path.relative_to(destination).as_posix()}"
+            for path in sorted(destination.rglob("*")) if path.is_file() and path.name != "SHA256SUMS.txt"]
+    (destination / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
+    return destination
 
 
 def build_boot_tar_gz() -> tuple[bytes, list[dict]]:
@@ -900,4 +981,13 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 1:
+        import argparse
+        parser = argparse.ArgumentParser(description="Build a PhotoScope239 update from an existing installer")
+        parser.add_argument("--photo-scope-base", type=Path, required=True)
+        parser.add_argument("--photo-scope-build", type=Path, required=True)
+        parser.add_argument("--photo-scope-out", type=Path, required=True)
+        args = parser.parse_args()
+        print(build_photo_scope_update(args.photo_scope_base, args.photo_scope_build, args.photo_scope_out))
+    else:
+        main()

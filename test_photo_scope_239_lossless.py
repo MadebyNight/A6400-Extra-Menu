@@ -232,8 +232,20 @@ class LosslessCropTests(unittest.TestCase):
         preview = bytes(164) + image[2:]
         source_addresses = (0x400000, 0x500000, 0x600000)
         expected_crop = self.crop(main)[2].crop
-        for fail_fixed in (None, 0, 1, 2):
-            with self.subTest(fail_fixed=fail_fixed):
+        scenarios = [('success', None, None), ('default-off', None, None),
+                     ('raw-alias', None, None), ('jpeg-alias', None, None),
+                     ('short-vma', None, None), ('readonly-vma', None, None),
+                     ('malformed', None, None), ('null-info', None, None),
+                     ('unmapped-info', None, None), ('unaligned-info', None, None),
+                     ('short-info', None, None), ('unmapped-exif', None, None),
+                     ('readonly-exif', None, None), ('unmapped-main', None, None),
+                     ('metadata-alias', None, None), ('raw-exif-alias', None, None),
+                     ('maps-open-failure', None, None), ('maps-read-failure', None, None),
+                     ('unsupported-library', None, None)]
+        scenarios += [('mmap-failure', index, None) for index in range(3)]
+        scenarios += [('allocation-failure', None, index) for index in range(3)]
+        for scenario, fail_fixed, fail_allocation in scenarios:
+            with self.subTest(scenario=scenario, fail_fixed=fail_fixed, fail_allocation=fail_allocation):
                 machine = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_THUMB)
                 machine.mem_map(0x10000, 0x10000)
                 machine.mem_write(0x10000, code)
@@ -243,12 +255,13 @@ class LosslessCropTests(unittest.TestCase):
                 machine.reg_write(arm.UC_ARM_REG_C1_C0_2, 0xF00000)
                 machine.reg_write(arm.UC_ARM_REG_FPEXC, 0x40000000)
                 bss = 0x10000 + symbols['__smod_bss']
-                machine.mem_write(bss, struct.pack('<I', 1))
+                machine.mem_write(bss, struct.pack('<I', scenario != 'default-off'))
                 info_address, exif_address = 0x200000, 0x202000
                 info = bytearray(0xD48)
                 struct.pack_into('<I', info, 0, exif_address)
                 for index, data in enumerate((main, thumbnail, preview)):
                     machine.mem_map(source_addresses[index], 0x20000)
+                    machine.mem_write(source_addresses[index], b'\x5a' * 0x20000)
                     machine.mem_write(source_addresses[index], data)
                     struct.pack_into('<2I', info, 0x90 + index * 16, source_addresses[index], len(data))
                 raw = bytes((index * 31) % 256 for index in range(2000))
@@ -257,10 +270,38 @@ class LosslessCropTests(unittest.TestCase):
                 struct.pack_into('<2I', info, 0xC08 + 0xB0, 0x700000, len(raw))
                 machine.mem_write(info_address, bytes(info))
                 machine.mem_write(exif_address + 0x5C, struct.pack('<4I', 160, 120, 160, 120))
+                if scenario == 'raw-alias':
+                    struct.pack_into('<2I', info, 0xC08 + 0xB0, source_addresses[0], len(raw))
+                elif scenario == 'jpeg-alias':
+                    struct.pack_into('<I', info, 0xB0, source_addresses[0] + 0x2000)
+                elif scenario == 'malformed':
+                    machine.mem_write(source_addresses[2] + 164, b'\xff\xc2')
+                elif scenario == 'unmapped-exif':
+                    struct.pack_into('<I', info, 0, 0x300000)
+                elif scenario == 'unmapped-main':
+                    struct.pack_into('<I', info, 0x90, 0x300000)
+                elif scenario == 'metadata-alias':
+                    struct.pack_into('<I', info, 0xB0, exif_address)
+                elif scenario == 'raw-exif-alias':
+                    struct.pack_into('<I', info, 0xC08, source_addresses[2])
+                machine.mem_write(info_address, bytes(info))
+                originals = [bytes(machine.mem_read(address, 0x20000)) for address in source_addresses]
+                info_end = info_address + (0xC00 if scenario == 'short-info' else 0x20000)
+                if scenario == 'readonly-exif':
+                    info_maps = (f'{info_address:08x}-{exif_address:08x} rw-p 00000000 00:00 0\n'
+                                 f'{exif_address:08x}-{info_end:08x} r--p 00000000 00:00 0\n')
+                else:
+                    info_maps = f'{info_address:08x}-{info_end:08x} rw-p 00000000 00:00 0\n'
+                maps = (info_maps + ''.join(f'{address:08x}-{address + (4096 if scenario == "short-vma" else 0x20000):08x} '
+                               f'{"r--p" if scenario == "readonly-vma" else "rw-s"} 00000000 00:00 0\n'
+                               for address in source_addresses)).encode()
+                maps_cursor = 0
                 allocations = []
                 fixed = []
+                allocation_calls = []
 
                 def syscall(vm, _number, _data):
+                    nonlocal maps_cursor
                     number = vm.reg_read(arm.UC_ARM_REG_R7)
                     registers = [vm.reg_read(getattr(arm, f'UC_ARM_REG_R{i}')) for i in range(6)]
                     if number == 192:
@@ -273,6 +314,11 @@ class LosslessCropTests(unittest.TestCase):
                                 return
                             vm.mem_write(address, bytes(size))
                         else:
+                            index = len(allocation_calls)
+                            allocation_calls.append(size)
+                            if index == fail_allocation:
+                                vm.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFF4)
+                                return
                             address = 0x1000000 + len(allocations) * 0x200000
                             vm.mem_map(address, size)
                             allocations.append((address, size))
@@ -282,30 +328,54 @@ class LosslessCropTests(unittest.TestCase):
                         allocations.remove((registers[0], registers[1]))
                         vm.reg_write(arm.UC_ARM_REG_R0, 0)
                     elif number == 5:
-                        vm.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFFE)
+                        text = bytes(vm.mem_read(registers[0], 32)).split(b'\0')[0]
+                        if text == b'/proc/self/maps' and scenario != 'maps-open-failure':
+                            maps_cursor = 0
+                            vm.reg_write(arm.UC_ARM_REG_R0, 9)
+                        else:
+                            vm.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFFE)
+                    elif number == 3:
+                        self.assertEqual(registers[0], 9)
+                        if scenario == 'maps-read-failure':
+                            vm.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFFB)
+                            return
+                        # Split lines across reads to exercise the VMA parser.
+                        chunk = maps[maps_cursor:maps_cursor + min(29, registers[2])]
+                        vm.mem_write(registers[1], chunk)
+                        maps_cursor += len(chunk)
+                        vm.reg_write(arm.UC_ARM_REG_R0, len(chunk))
+                    elif number == 6:
+                        self.assertEqual(registers[0], 9)
+                        vm.reg_write(arm.UC_ARM_REG_R0, 0)
                     elif number == 39:
                         vm.reg_write(arm.UC_ARM_REG_R0, 0)
                     else:
                         raise AssertionError(f'Unexpected syscall {number}')
 
                 machine.hook_add(unicorn.UC_HOOK_INTR, syscall)
-                for call in range(2 if fail_fixed is None else 1):
+                for call in range(2 if scenario == 'success' else 1):
                     if call:
                         # The stock writer reconstructs JpgInfo for its second pass.
                         machine.mem_write(info_address, bytes(info))
                         # OFF must finish an already-cropped file's second header pass.
                         machine.mem_write(bss, struct.pack('<I', 0))
-                    machine.reg_write(arm.UC_ARM_REG_R0, info_address)
+                    argument = {'null-info': 0, 'unmapped-info': 0x300000,
+                                'unaligned-info': info_address + 1}.get(scenario, info_address)
+                    machine.reg_write(arm.UC_ARM_REG_R0, argument)
                     machine.reg_write(arm.UC_ARM_REG_SP, 0x21F000)
                     machine.reg_write(arm.UC_ARM_REG_LR, 0x800001)
-                    machine.emu_start(0x10000 + symbols['photo_scope_239_before_header'], 0x800000,
+                    entry = 'photo_scope_239_on' if scenario == 'unsupported-library' else 'photo_scope_239_before_header'
+                    machine.emu_start(0x10000 + symbols[entry], 0x800000,
                                       count=30000000)
                     self.assertEqual(machine.reg_read(arm.UC_ARM_REG_PC), 0x800000)
                     self.assertEqual(machine.reg_read(arm.UC_ARM_REG_SP), 0x21F000)
                     self.assertEqual(bytes(machine.mem_read(0x700000, len(raw))), raw)
                     self.assertEqual(allocations, [])
+                    if scenario == 'unsupported-library':
+                        self.assertEqual(machine.reg_read(arm.UC_ARM_REG_R0), 0xFFFFFFFF)
+                        self.assertEqual(bytes(machine.mem_read(bss, 4)), bytes(4))
                     actual = bytes(machine.mem_read(info_address, len(info)))
-                    if fail_fixed is None:
+                    if scenario == 'success':
                         self.assertEqual(struct.unpack('<I', machine.mem_read(exif_address + 0x60, 4))[0],
                                          expected_crop.height)
                         for index, data in enumerate((main, thumbnail, preview)):
@@ -317,8 +387,10 @@ class LosslessCropTests(unittest.TestCase):
                     else:
                         self.assertEqual(actual, bytes(info))
                         self.assertEqual(struct.unpack('<I', machine.mem_read(exif_address + 0x60, 4))[0], 120)
-                        for address, data in zip(source_addresses, (main, thumbnail, preview)):
+                        for address, data in zip(source_addresses, originals):
                             self.assertEqual(bytes(machine.mem_read(address, len(data))), data)
+                        if scenario != 'mmap-failure':
+                            self.assertEqual(fixed, [])
 
         # Run the actual LCD worker against a captured native viewport layout.
         machine = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_THUMB)
@@ -390,6 +462,84 @@ class LosslessCropTests(unittest.TestCase):
         machine.emu_start(ticks[-1] | 1, 0x800000, count=1000000)
         self.assertEqual(len(ticks), 4)
         self.assertEqual(bytes(machine.mem_read(0xA00000, len(original))), original)
+        machine.mem_write(bss + 1024, struct.pack('<I', 1))
+        for x, y, width, height, physical in ((0xFFFFFF00, 43, 1024, 682, 0x23A80000),
+                                              (0, 0xFFFFFF00, 1024, 682, 0x23A80000),
+                                              (0, 0, 0xFFFFFF00, 480, 0x23A80000),
+                                              (0, 0, 640, 0xFFFFFF00, 0x23A80000),
+                                              (0, 43, 1024, 682, 0xFFFF0000)):
+            with self.subTest(invalid_viewport=(x, y, width, height, physical)):
+                grid[1], grid[2], grid[8], grid[10] = y, height, x, width
+                machine.mem_write(0x910000 + 0xDC8 + 0x48, struct.pack('<18I', *grid))
+                machine.mem_write(0x900000 + 0x1320, struct.pack('<I', physical))
+                machine.emu_start(ticks[-1] | 1, 0x800000, count=1000000)
+                self.assertEqual(bytes(machine.mem_read(0xA00000, len(original))), original)
+
+    def test_loader_reports_rejected_photo_lifecycle_as_error(self):
+        if not shutil.which('zig'):
+            self.skipTest('ARM compiler unavailable')
+        import unicorn
+        from unicorn import arm_const as arm
+        from elftools.elf.elffile import ELFFile
+
+        root = Path(self.temporary.name)
+        wrapper = root / 'photo-lifecycle.c'
+        wrapper.write_text('#include "core_qemu.c"\n'
+                           'int check_photo_lifecycle(int label) {\n'
+                           '    Mod mod;\n'
+                           '    volatile unsigned char *zero = (volatile unsigned char *)&mod;\n'
+                           '    for (unsigned i = 0; i < sizeof(mod); ++i) zero[i] = 0;\n'
+                           '    mod.kind = KIND_V2; mod.addr = 0x400000;\n'
+                           '    mod.code_size = 0x1000; mod.map_size = 0x2000;\n'
+                           '    const char *name = label == 0 ? "超宽幅" :\n'
+                           '                       label == 1 ? "照片 2.39:1" : "OtherMod";\n'
+                           '    for (unsigned i = 0; name[i]; ++i) mod.name[i] = name[i];\n'
+                           '    int started = start_lifecycle(&mod, 1);\n'
+                           '    return started | mod.enabled << 1 | mod.invalid << 2 | mod.off_called << 3;\n'
+                           '}\n', encoding='utf-8')
+        output = root / 'photo-lifecycle.elf'
+        object_file = root / 'photo-lifecycle.o'
+        compilation = subprocess.run(['zig', 'cc', '-target', 'thumb-linux-gnueabi', '-mcpu=cortex_a5-neon',
+                        '-mfloat-abi=softfp', '-mfpu=vfpv3-d16', '-Os', '-ffreestanding', '-fpie',
+                        '-fvisibility=hidden', '-Xclang', '-target-feature', '-Xclang', '+no-movt',
+                        '-fno-builtin', '-nostdlib', '-fno-stack-protector', '-fno-unwind-tables',
+                        '-fno-asynchronous-unwind-tables', '-I', str(ROOT / 'v5-tab7/mlv2'),
+                        '-I', str(ROOT / 'v5-tab7/mods'),
+                        '-c', str(wrapper), '-o', str(object_file)],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(compilation.returncode, 0, compilation.stderr.decode())
+        subprocess.run(['zig', 'ld.lld', '--build-id=none', '-T', str(ROOT / 'v5-tab7/mlv2/core.ld'),
+                        str(object_file), '-o', str(output)], check=True)
+        with output.open('rb') as stream:
+            elf = ELFFile(stream)
+            text = elf.get_section_by_name('.text')
+            code = text.data()
+            entry = next(s['st_value'] for s in elf.get_section_by_name('.symtab').iter_symbols()
+                         if s.name == 'check_photo_lifecycle')
+        machine = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_THUMB)
+        machine.mem_map(0x10000, 0x20000)
+        machine.mem_write(0x10000, code)
+        machine.mem_map(0x400000, 0x2000)
+        machine.mem_map(0x500000, 0x10000)
+        machine.mem_map(0x600000, 0x1000)
+        machine.reg_write(arm.UC_ARM_REG_C1_C0_2, 0xF00000)
+        machine.reg_write(arm.UC_ARM_REG_FPEXC, 0x40000000)
+
+        def syscall(vm, _number, _data):
+            self.assertEqual(vm.reg_read(arm.UC_ARM_REG_R7), 5)
+            vm.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFFE)
+
+        machine.hook_add(unicorn.UC_HOOK_INTR, syscall)
+        for label, enabled, expected in ((0, 0, 12), (1, 0, 12), (0, 1, 3), (1, 1, 3), (2, 0, 3)):
+            with self.subTest(label=label, enabled=enabled):
+                machine.mem_write(0x401000, struct.pack('<I', enabled))
+                machine.reg_write(arm.UC_ARM_REG_R0, label)
+                machine.reg_write(arm.UC_ARM_REG_SP, 0x50F000)
+                machine.reg_write(arm.UC_ARM_REG_LR, 0x600001)
+                machine.emu_start(0x10000 + entry, 0x600000, count=1000000)
+                self.assertEqual(machine.reg_read(arm.UC_ARM_REG_PC), 0x600000)
+                self.assertEqual(machine.reg_read(arm.UC_ARM_REG_SP), 0x50F000)
+                self.assertEqual(machine.reg_read(arm.UC_ARM_REG_R0), expected)
 
 
 if __name__ == '__main__':

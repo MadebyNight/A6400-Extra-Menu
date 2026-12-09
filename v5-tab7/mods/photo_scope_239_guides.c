@@ -87,7 +87,8 @@ static void *guide_worker(void *unused) {
     const volatile uint32_t *grid = grid_page + (0xDC8u + 0x48u) / 4u;
     for (;;) {
         uint32_t x = grid[8], y = grid[1], width = grid[10], height = grid[2];
-        int evf = width > GUIDE_WIDTH && width <= 1024u && x + width <= 1024u && y + height <= 768u;
+        int evf = width > GUIDE_WIDTH && width <= 1024u && x <= 1024u - width &&
+                  height <= 768u && y <= 768u - height;
         uint32_t coordinate_width = evf ? 1024u : GUIDE_WIDTH;
         uint32_t coordinate_height = evf ? 768u : GUIDE_HEIGHT;
         uint32_t physical = vph[0x1320u / 4u];
@@ -97,9 +98,9 @@ static void *guide_worker(void *unused) {
                      ((vph[0x1348u / 4u] & 65535u) == 0u ||
                       (vph[0x1348u / 4u] & 65535u) == GUIDE_WIDTH * 2u) &&
                      !(vph[0x404u / 4u] & 1u) &&
-                     width >= 160u && x + width <= coordinate_width &&
-                     height >= 120u && y + height <= coordinate_height &&
-                     physical >= 0x20000000u && physical + GUIDE_FRAME_BYTES < 0x40000000u &&
+                     width >= 160u && width <= coordinate_width && x <= coordinate_width - width &&
+                     height >= 120u && height <= coordinate_height && y <= coordinate_height - height &&
+                     physical >= 0x20000000u && physical <= 0x40000000u - GUIDE_FRAME_BYTES &&
                      !(physical & 4095u);
         /* VDF's panel canvas uses the LCD's 4:3 pixel aspect ratio. Scale the
          * retained vertical fraction, preserving the original image placement.

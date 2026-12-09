@@ -86,16 +86,20 @@ def run(args):
             if struct.unpack_from('<2I', fixture) != (0x444F4D53, 2):
                 raise ValueError('Expected SMOD v2')
             flags = struct.unpack_from('<I', fixture, 8)[0]
-            struct.pack_into('<I', fixture, 8, flags | 8)
+            if flags & 8:
+                raise ValueError('Delivery module must default OFF')
+            if not args.menu_check:
+                struct.pack_into('<I', fixture, 8, flags | 8)
             module.write_bytes(fixture)
             report['module_sha256'] = hashlib.sha256(original).hexdigest()
             report['fixture_sha256'] = hashlib.sha256(fixture).hexdigest()
-            report['fixture_auto_on'] = True
+            report['fixture_auto_on'] = not args.menu_check
             report['release_auto_on'] = bool(flags & 8)
             sd = scratch / 'sd.img'
             packaged.create_sdhc_fat32_image(sd, size_gib=4)
             exported = args.out_dir / 'capture'
             serial = None
+            menu_visited = False
             try:
                 with packaged.PackagedSession(scratch / 'run', args.data_dir, sd_image=sd,
                                                loader=args.build_dir / 'loader', mod=module,
@@ -122,6 +126,21 @@ def run(args):
                         path, _ = session.screendump(tag)
                         Image.open(path).save(args.out_dir / f'{tag}.png')
 
+                    def toggle_menu(tag):
+                        nonlocal menu_visited
+                        rear, _ = packaged.load_frontends()
+                        # Sony remembers the selected tab after the first menu toggle.
+                        keys = ('menu', 'center') if menu_visited else (
+                            'menu', 'disp', 'drive', 'exposure', 'center')
+                        for index, name in enumerate(keys):
+                            session.qmp.command('send-key', keys=[{'type': 'qcode', 'data': rear.KEYS[name]}],
+                                                **{'hold-time': 120})
+                            wait_guest(2)
+                            screenshot(f'{tag}-menu-{index}-{name}')
+                        session.press('menu', settle=0)
+                        wait_guest(3)
+                        menu_visited = True
+
                     report['boot'] = session.wait_liveview(120)
                     print('QEMU liveview ready', flush=True)
                     if not session.insert_sd():
@@ -139,9 +158,40 @@ def run(args):
                                                 **{'hold-time': 120})
                             wait_guest(seconds)
                             screenshot(f'raw-menu-{index}')
-                    report['loader'] = session.load_mod(args.out_dir)
-                    if not report['loader']['mod_on']:
-                        raise RuntimeError('Mod Loader did not enable PhotoScope239')
+                    if args.menu_check:
+                        rear, moddev = packaged.load_frontends()
+                        dev = moddev.ModDev(session.console, session.loader, [module],
+                                           nudge=lambda: rear.press_control(session.qmp, 'menu'),
+                                           staged=session.staged)
+                        dev.wait_menu(240)
+                        dev.install()
+                        session.press('menu', settle=0)
+                        wait_guest(5)
+                        screenshot('default-off-menu')
+                        loader_log = session.sh('cat /tmp_bt/mods/mod_loader.log')
+                        report['loader'] = {
+                            'installed': True, 'events': list(dev.status.get('events', [])),
+                            'loader_log': loader_log, 'core_load': 'core_load' in loader_log,
+                            'mod_on': 'mod_on' in loader_log, 'auto_on': 'auto_on' in loader_log,
+                        }
+                        if not report['loader']['core_load']:
+                            raise RuntimeError('Mod Loader did not list the delivery module')
+                        if report['loader']['mod_on'] or report['loader']['auto_on']:
+                            raise RuntimeError('Delivery module unexpectedly enabled itself')
+                        session.press('menu', settle=0)
+                        wait_guest(3)
+                        screenshot('default-off')
+                        report['default_off_guides'] = inspect_guides(args.out_dir / 'default-off.png')
+                        if report['default_off_guides']['visible']:
+                            raise RuntimeError('Default OFF still showed scope guides')
+                        toggle_menu('enable')
+                        report['menu_on_log'] = session.sh('cat /tmp_bt/mods/photo_scope_239.log')
+                        if 'enabled' not in report['menu_on_log']:
+                            raise RuntimeError('MENU did not enable the delivery module')
+                    else:
+                        report['loader'] = session.load_mod(args.out_dir)
+                        if not report['loader']['mod_on']:
+                            raise RuntimeError('Mod Loader did not enable PhotoScope239')
                     print('Mod Loader enabled PhotoScope239', flush=True)
                     wait_guest(5)
                     screenshot('before_shutter')
@@ -187,17 +237,10 @@ def run(args):
                         screenshot(f'shot-{shot + 1}')
                         expected[f'DCIM/100MSDCF/DSC{shot + 1:05}.JPG'] = True
                     if args.off_check:
-                        rear, _ = packaged.load_frontends()
-                        for index, name in enumerate(('menu', 'disp', 'drive', 'exposure', 'center')):
-                            session.qmp.command('send-key', keys=[{'type': 'qcode', 'data': rear.KEYS[name]}],
-                                                **{'hold-time': 120})
-                            wait_guest(2)
-                            screenshot(f'off-menu-{index}-{name}')
+                        toggle_menu('off')
                         log = session.sh('cat /tmp_bt/mods/photo_scope_239.log')
                         if 'disabled' not in log:
                             raise RuntimeError('MENU navigation did not switch the module OFF')
-                        session.press('menu', settle=0)
-                        wait_guest(3)
                         screenshot('module-off')
                         report['lcd_guides_off'] = inspect_guides(args.out_dir / 'module-off.png')
                         if report['lcd_guides_off']['visible']:
@@ -209,11 +252,60 @@ def run(args):
                         if not args.raw_only:
                             expected[f'DCIM/100MSDCF/DSC{args.shots + 1:05}.JPG'] = False
                     report['module_log'] = session.sh('cat /tmp_bt/mods/photo_scope_239.log')
+                    if args.cold_boot_check and args.off_check:
+                        toggle_menu('on-before-cold-boot')
+                        report['before_cold_boot_log'] = session.sh('cat /tmp_bt/mods/photo_scope_239.log')
+                        if report['before_cold_boot_log'].rfind('enabled') < report['before_cold_boot_log'].rfind('disabled'):
+                            raise RuntimeError('Module did not return ON before the cold boot')
                     session.eject_sd()
                     wait_guest(3)
-            finally:
                 if serial and serial.exists():
                     shutil.copyfile(serial, args.out_dir / 'serial.log')
+                if args.cold_boot_check:
+                    with packaged.PackagedSession(scratch / 'cold-boot', args.data_dir, sd_image=sd,
+                                                   loader=args.build_dir / 'loader', mod=module,
+                                                   timeout_s=120) as session:
+                        serial = scratch / 'cold-boot' / 'serial.log'
+                        report['cold_boot'] = {'boot': session.wait_liveview(120)}
+                        if not session.insert_sd():
+                            raise RuntimeError('Virtual SD did not mount after the cold boot')
+                        session.sh('dmesg -n 1')
+                        wait_guest(12)
+                        rear, moddev = packaged.load_frontends()
+                        dev = moddev.ModDev(session.console, session.loader, [module],
+                                           nudge=lambda: rear.press_control(session.qmp, 'menu'),
+                                           staged=session.staged)
+                        dev.wait_menu(240)
+                        dev.install()
+                        session.press('menu', settle=0)
+                        wait_guest(5)
+                        loader_log = session.sh('cat /tmp_bt/mods/mod_loader.log')
+                        report['cold_boot']['loader_log'] = loader_log
+                        if 'core_load' not in loader_log or 'mod_on' in loader_log or 'auto_on' in loader_log:
+                            raise RuntimeError('Cold-boot delivery module did not remain OFF')
+                        session.press('menu', settle=0)
+                        wait_guest(3)
+                        screenshot('cold-boot-default-off')
+                        report['cold_boot']['guides'] = inspect_guides(args.out_dir / 'cold-boot-default-off.png')
+                        if report['cold_boot']['guides']['visible']:
+                            raise RuntimeError('Cold boot retained scope guides')
+                        # Camera Backup may reset photo quality in this model. Verify
+                        # a stock JPEG independently of the first boot's RAW selection.
+                        hold_guest_shutter(session.qmp, wait_guest)
+                        wait_guest(20)
+                        screenshot('cold-boot-stock-shot')
+                        report['cold_boot']['module_log'] = session.sh('cat /tmp_bt/mods/photo_scope_239.log 2>/dev/null')
+                        if 'jpeg-cropped' in report['cold_boot']['module_log']:
+                            raise RuntimeError('Cold boot unexpectedly cropped a new photo')
+                        if not args.raw_only:
+                            number = args.shots + int(args.off_check) + 1
+                            expected[f'DCIM/100MSDCF/DSC{number:05}.JPG'] = False
+                        session.eject_sd()
+                        wait_guest(3)
+            finally:
+                if serial and serial.exists():
+                    target = 'cold-boot-serial.log' if serial.parent.name == 'cold-boot' else 'serial.log'
+                    shutil.copyfile(serial, args.out_dir / target)
                 report['files'] = packaged.export_sd_tree(sd, exported)
             report['jpegs'] = {str(path.relative_to(exported)): inspect_jpeg(path)
                                for path in exported.rglob('*.JPG')}
@@ -270,8 +362,15 @@ def main():
     mode.add_argument('--raw-only', action='store_true')
     parser.add_argument('--off-check', action='store_true')
     parser.add_argument('--evf-check', action='store_true')
+    parser.add_argument('--menu-check', action='store_true',
+                        help='Keep the exact delivery SMOD and enable it through MENU from default OFF')
+    parser.add_argument('--cold-boot-check', action='store_true',
+                        help='After ending ON, cold boot a fresh guest and verify default OFF plus a stock photo')
     parser.add_argument('--timeout', type=float, default=300)
-    return run(parser.parse_args())
+    args = parser.parse_args()
+    if args.cold_boot_check and (not args.menu_check or args.raw_only):
+        parser.error('--cold-boot-check requires --menu-check and JPEG output')
+    return run(args)
 
 
 if __name__ == '__main__':
