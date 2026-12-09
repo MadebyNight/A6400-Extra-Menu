@@ -411,6 +411,8 @@ python3 v5-tab7/tools/build_v5_packages.py \
 
 `raw-wake-20261210-131` 在长等待后先半按唤醒，菜单关闭成功，但最终仍只有一张 ARW。随后夹具将固定等待改为虚拟卡 ARW 的完整检查及连续两次摘要稳定，再允许发出下一次快门。`raw-complete-20261210-132` 首版临时目录缺少验证器要求的 DCIM 层级，已中止并保留。修正后的 `raw-complete-20261210-134` 确认第一张 `24,546,048` 字节 ARW 完整，第二次快门后第二张没有生成，最终明确报告 `RAW file DSC00002.ARW did not complete on the virtual card`。这轮没有修改相机模块二进制，后续原厂对照独立记录。夹具改动的相关 `14` 项测试通过。
 
+`raw-stock-20261210-135` 在完全不装载 Mod Loader 或 SMOD 的原厂 guest 中执行相同文件完成检查，第一张完整保存，第二张出现相同超时，`stock_control=true`、`loader=null`。因此这一失败在原厂仿真条件下也存在，不能据此归因于照片模组。原片 EXIF 的曝光时间为 `30/1` 秒，进一步确认原来固定等待 20 秒不足以代表拍摄完成。单张纯 RAW 和连续 JPEG/RAW+JPEG 的已通过结论保持各自范围，长曝光及连续纯 RAW 仍待后续验证。
+
 ### 原厂回放与 QEMU 缩放契约修正（2026-12-10）
 
 在无 Mod Loader、无 SMOD 的新 guest 中，`photo-playback-stock-20261210-118` 能正常回放原厂 JPEG，`photo-playback-crop-20261210-118` 对宽幅 JPEG 出现黑屏。后者模型日志为 `jpeg_decode bad dims full=0 w=6000 h=2512 pitch=3008`。该错误来自 SA 模型将源尺寸当成输出尺寸，忽略已经请求的半尺寸解码。
