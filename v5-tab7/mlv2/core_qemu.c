@@ -1260,7 +1260,6 @@ static int start_lifecycle(Mod *m, int on_arg) {
     m->enabled = 1;
     m->off_called = 0;
     if (m->kind == KIND_V2 && m->on_off) call_entry(m->addr + m->on_off, on_arg);
-    if (m->kind == KIND_V1 && (m->flags & SMOD_V1_FLAG_LIFECYCLE)) call_entry(m->addr, 1);
     /* PhotoScope239 publishes its verified enabled state in the first bss word.
      * Keep an unsupported library in passthrough and show ERR in the menu.
      */
@@ -1293,6 +1292,7 @@ static void enable_loaded(Mod *m, int on_arg) {
         ml_patch_code(hk->target, bytes, hk->size);
     }
     if (!start_lifecycle(m, on_arg)) return;
+    if (m->kind == KIND_V1 && (m->flags & SMOD_V1_FLAG_LIFECYCLE)) call_entry(m->addr, 1);
     /* Allow SMOD v2 submenu/popup mods to restore saved user preferences during boot auto-on (on_arg==3). */
     if (m->kind == KIND_V2 && m->sub_count && m->addr) {
         const volatile uint8_t *src = (const volatile uint8_t *)(m->addr + m->code_size + m->sub_bss_off);

@@ -489,7 +489,8 @@ class LosslessCropTests(unittest.TestCase):
                            '    Mod mod;\n'
                            '    volatile unsigned char *zero = (volatile unsigned char *)&mod;\n'
                            '    for (unsigned i = 0; i < sizeof(mod); ++i) zero[i] = 0;\n'
-                           '    mod.kind = KIND_V2; mod.addr = 0x400000;\n'
+                           '    mod.kind = label == 3 ? KIND_V1 : KIND_V2; mod.addr = 0x400000;\n'
+                           '    if (label == 3) mod.flags = SMOD_V1_FLAG_LIFECYCLE;\n'
                            '    mod.code_size = 0x1000; mod.map_size = 0x2000;\n'
                            '    const char *name = label == 0 ? "超宽幅" :\n'
                            '                       label == 1 ? "照片 2.39:1" : "OtherMod";\n'
@@ -508,7 +509,8 @@ class LosslessCropTests(unittest.TestCase):
                         '-c', str(wrapper), '-o', str(object_file)],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(compilation.returncode, 0, compilation.stderr.decode())
-        subprocess.run(['zig', 'ld.lld', '--build-id=none', '-T', str(ROOT / 'v5-tab7/mlv2/core.ld'),
+        subprocess.run(['zig', 'ld.lld', '--build-id=none', '-e', 'check_photo_lifecycle',
+                        '-T', str(ROOT / 'v5-tab7/mlv2/core.ld'),
                         str(object_file), '-o', str(output)], check=True)
         with output.open('rb') as stream:
             elf = ELFFile(stream)
@@ -530,7 +532,7 @@ class LosslessCropTests(unittest.TestCase):
             vm.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFFE)
 
         machine.hook_add(unicorn.UC_HOOK_INTR, syscall)
-        for label, enabled, expected in ((0, 0, 12), (1, 0, 12), (0, 1, 3), (1, 1, 3), (2, 0, 3)):
+        for label, enabled, expected in ((0, 0, 12), (1, 0, 12), (0, 1, 3), (1, 1, 3), (2, 0, 3), (3, 0, 3)):
             with self.subTest(label=label, enabled=enabled):
                 machine.mem_write(0x401000, struct.pack('<I', enabled))
                 machine.reg_write(arm.UC_ARM_REG_R0, label)
