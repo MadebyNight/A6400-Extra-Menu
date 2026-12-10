@@ -552,6 +552,27 @@ Fork 照片源码 `0e74b1a` 的非 root 全量回归为 337 项，332 通过、5
 
 Fork 视频/组合源码 `b2c89fb` 的完整重建报告为 `fork-scope-safety-build-20261210-211`，照片、视频、core、请求、guard 和 SD helper 均与交付逐字节相同。非 root 全量回归 `fork-scope-safety-regression-20261210-212.log` 为 343 项，338 通过、5 项缺历史归档跳过，407.820 秒。Fork 已有 A6100 兼容分支继续保留，以上产物针对本任务 A6400 构建。
 
+## 真机身份与升级前备份（2026-12-10）
+
+相机连接后完成 USB 服务模式只读检查，报告为 `artifacts/test-reports/photo-hardware-session-20261210-2158/camera-preflight.json`。系统版本为 `38111_03.2019052701`，`im.elf`、`libtestcmd.so`、`viewUnified2.so`、`libObj.so`、`CautionConfig.so`、`libmpr.so` 和 `libInfraFsys.so` 的完整长度及 SHA-256 均匹配 ILCE-6400 FW 2.00 / 2019 / 8.2.5.7 适配输入。本次 `camera_accessed=true`，照片功能的 `hardware_verified=false`，尚未安装或加载 PhotoScope239，也尚未拍摄其真实裁切样本。
+
+机身原有 v5.4.2 的 package ID 为 `f69d9122ba282cf7`，运行中的旧 core 为 `23,568` 字节。`/tmp_bt` 已挂载为 4 MiB tmpfs，`/etc` 与 `/tmp` 实测映射到同一 `/dev/nflasha10` VFAT 分区。实验 `--ram-once` 会拒绝覆盖当前已有 core，应通过正常升级入口使用配套的新 core 与 guard。
+
+启动文件备份位于 `artifacts/test-reports/photo-hardware-backup-20261210-2217/startup-files`。使用已有分块读取接口，以每块 3,072 字节经服务终端读取，并用机身 OpenSSL SHA-256 校验。随后在主机独立重算四个文件的长度及 SHA-256，全部一致。
+
+| 机身文件 | 备份字节数 | SHA-256 |
+| --- | --- | --- |
+| `/etc/ld.so.preload` | 23 | `3becbd70d52ad929f52c3f2a191f1d1bdf9c823a6b8e6ea73ca430eb5fc98005` |
+| `/etc/a6400-autoexec.so` | 45,428 | `f2fd27f77916933778f0358233d69abac5bcae696a734b2b242e80c255c00fc7` |
+| `/tmp/autoexec.sh` | 11,464 | `bdfe61bff62dae977cb625d2aa5d6e3053d0ad07e79833c6a218aca4af32226a` |
+| `/tmp/a6400-film-boot-v15.tar` | 143,722 | `f69d9122ba282cf723e56b3da3a45e22c20bfe3fa5315472f689744c598eccdf` |
+
+早一轮 `photo-hardware-backup-20261210-2207` 在直接读取较大文件时 USB bulk 超时，仅备份 preload。该失败报告保留，最终完整备份以 2217 为准。两轮均已退出服务模式并恢复电脑端 USBSTOR，最终备份的 `status.json` 为 `finished`、`restored=true`、`error=null`。本次只读检查没有持久写入机身，原有卡上照片保留。
+
+照片 r4 中的启动 Hook 与上述机身 Hook 逐字节相同。将机身旧 bundle 与 r4 比较，新增 `PhotoScope239.mod`，更新 `core.bin`、`freekb.elf`、`mlv2.req` 和 `mlv2_guard_compact.elf`，其余 20 个文件逐字节相同。r4 ZIP 长度及 SHA-256 已再次匹配当前交付身份。
+
+下一阶段是经用户确认后持久升级照片 r4，再验收默认关闭、菜单开启、L 24M / 3:2 普通单张 JPEG、RAW+JPEG、LCD/EVF、回放、关闭恢复和冷启动。正常 USB 回滚需要机身服务模式仍可达，现有备份可用于文件恢复核对，机身无法启动时的恢复能力仍未验证。Issue #2 继续开放，PR #4 继续草稿，当前记录只支持身份与备份结论。
+
 ## 复现
 
 在已有 `a6400-analysis:ubuntu24.04` 镜像中，以只读方式挂载工作区和已有固件缓存。以下 PowerShell 从仓库根目录执行，不构建镜像、不注入相机，临时编译文件置于退出即回收的 `/tmp`：
