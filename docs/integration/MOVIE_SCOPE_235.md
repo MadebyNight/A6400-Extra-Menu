@@ -50,6 +50,8 @@ ARM 回放覆盖三态、重复启停、颜色恢复、非视频上下文、未�
 
 组合 r2 ZIP 为 `A6400-PhotoMovieScope-2019-20261210-r2.zip`，`17,767,477` 字节，SHA-256 `c29beadf1d39aa8515fdc89bc9a5d0c2e001ca36ab7dd350a30f6f93fd5dc802`。独立校验通过 61 个文件校验和与 26 个 bundle 成员，Windows exe 与已核验嵌入源码的版本相同。本地位于 `artifacts/test-reports/scope-safety-release-20261210-204/`。
 
+Fork 组合源码 `b2c89fb` 的完整重建与最终包六项产物逐字节相同，身份报告为 `fork-scope-safety-build-20261210-211/identity.json`。相同源码非 root 全量回归为 343 项，338 通过、5 项缺历史真机归档跳过，407.820 秒，日志为 `fork-scope-safety-regression-20261210-212.log`。
+
 组合包基于既有 v5.4.2 Windows NoWSL 安装包，提供照片和视频两个模块，配套更新 core、安装请求、guard、SD helper 和 Windows 安装器。照片模块默认关闭，视频首次关闭并记忆后续选择。照片 r4 包用于先完成照片首测，组合 r2 包用于之后的视频与组合测试。
 
 ### 组合 r1 历史身份
