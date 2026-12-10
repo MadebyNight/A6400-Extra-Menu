@@ -522,7 +522,7 @@ PR #4 跟踪照片 2.39:1，包括 `PhotoScope239.mod`、菜单、默认关闭�
 | `scope-safety-tools-final-20261210-207.log` | 命令入口补齐 `--windows-installer` 后，17 项相关测试通过，包含实际 CLI 打包和前述恢复用例 |
 | `scope-safety-exe-20261210-208.json` | 从新 exe 提取安装器字节码，与当前打包适配源码编译结果一致，`WIN_ONECLICK_RECOVERY_OK` 和 `WIN_ONECLICK_SMOKE_OK` 通过 |
 
-199 启动时使用候选 195 的 bundle。最终 r4/r2 与该候选的照片、视频、core、请求、guard 逐字节相同，新增 GPT 检查只改变 SD helper。最终 helper 与新包的持久启动由 205 验证。不会把不同组件的报告扩大成未经执行的单次组合运行。
+199 启动时使用候选 195 的照片 bundle。最终 r4/r2 与该候选的照片模块、core、请求、guard 逐字节相同，新增 GPT 检查只改变 SD helper。视频模块与此前视频功能验收产物相同。最终 helper 与新包的持久启动由 205 验证，各组件按实际执行的报告记录。
 
 初版内核夹具在 libc 路径遇到非法指令，180 保留为失败，随后改为 freestanding 进程。179 的设置文件分隔符、181 的过早日志读取、191/192 的 ARM 夹具字段与 syscall 均已修正，失败报告原样保留。198 是前一版 helper 的七次通过，最终以 205 为准。
 
@@ -549,6 +549,8 @@ boot.guard 的存活观察持续约三秒，之后启用照片、拍摄和断电
 包内文档是封包时的快照。Fork 照片分支的安全修复提交为 `0e74b1a`，其 CLI 保持照片单功能，交付包的共享 core 则来自包含视频支持的主工作区 `c2b6e77`。两种 core 的照片模块格式和正常菜单入口相同，照片 r4 的 bundle 仅新增照片构图模块。Fork 的后续重建与回归作为追加证据保留。
 
 Fork 照片源码 `0e74b1a` 的非 root 全量回归为 337 项，332 通过、5 项缺历史真机归档跳过，412.469 秒。日志为 `photo-fork-safety-regression-20261210-210.log`，包含移植后实际 CLI、安装恢复、SD 失败和 ARM 加载器校验。
+
+Fork 视频/组合源码 `b2c89fb` 的完整重建报告为 `fork-scope-safety-build-20261210-211`，照片、视频、core、请求、guard 和 SD helper 均与交付逐字节相同。非 root 全量回归 `fork-scope-safety-regression-20261210-212.log` 为 343 项，338 通过、5 项缺历史归档跳过，407.820 秒。Fork 已有 A6100 兼容分支继续保留，以上产物针对本任务 A6400 构建。
 
 ## 复现
 
