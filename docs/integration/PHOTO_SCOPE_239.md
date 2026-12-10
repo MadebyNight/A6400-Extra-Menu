@@ -573,6 +573,25 @@ Fork 视频/组合源码 `b2c89fb` 的完整重建报告为 `fork-scope-safety-b
 
 下一阶段是经用户确认后持久升级照片 r4，再验收默认关闭、菜单开启、L 24M / 3:2 普通单张 JPEG、RAW+JPEG、LCD/EVF、回放、关闭恢复和冷启动。正常 USB 回滚需要机身服务模式仍可达，现有备份可用于文件恢复核对，机身无法启动时的恢复能力仍未验证。Issue #2 继续开放，PR #4 继续草稿，当前记录只支持身份与备份结论。
 
+### 照片 r4 真机安装与回读（2026-12-10）
+
+用户确认持久升级后，使用已交付的 Windows 安装器执行照片 r4 安装，保留原交付 ZIP。安装前复核四个现有启动文件与主机备份一致，确认 `/tmp_bt` 为 tmpfs。机身 BusyBox 缺少 `df`，改用当前 bundle 内的 `freekb.elf`，在 RAM 提取并核对 SHA-256 后通过 `statvfs` 读取 flash 空间，安装前为 `6,688 KiB`。
+
+最终安装器上传 `172,291` 字节、`3,590` 个 base64 分块，完成上传完整性、包内成员和最终持久文件校验，输出 `V3_CLITE_DEPLOY_OK package=7a5ea2d9468138d3`，退出码为 `0`。随后重新进入服务模式独立读取四个持久文件的长度及 SHA-256，均与照片 r4 匹配。
+
+| 文件 | 安装后字节数 | SHA-256 |
+| --- | --- | --- |
+| `/etc/ld.so.preload` | 23 | `3becbd70d52ad929f52c3f2a191f1d1bdf9c823a6b8e6ea73ca430eb5fc98005` |
+| `/etc/a6400-autoexec.so` | 45,428 | `f2fd27f77916933778f0358233d69abac5bcae696a734b2b242e80c255c00fc7` |
+| `/tmp/autoexec.sh` | 10,948 | `2691cf096923bed63d34c0221b4d0ec57d7eade49a0afff25b37e347d45fed2b` |
+| `/tmp/a6400-film-boot-v15.tar` | 154,178 | `7a5ea2d9468138d3f2e081fb3f09d621df6c14041722900eda488e984a35b6e9` |
+
+报告目录为 `artifacts/test-reports/photo-hardware-install-20261210-r4`，包含 `before-install.json`、`after-install.json`、`summary.json`、安装器输出和状态日志。最终 `status.json` 的 `install_succeeded`、`postcheck_passed`、`restored` 均为 `true`，`error=null`。机身剩余 flash 为 `6,640 KiB`，安装禁用文件已移除，服务模式已退出，临时诊断驱动已清理，电脑端已恢复 `USBSTOR / usbstor.inf`。
+
+此前三次尝试分别遇到本机包装脚本的 USB 设备正则转义错误、空间检查所用 `df` 缺失，以及预检服务会话复用后的重新认证失败。对应日志保存在该目录的 `attempt-1-wrapper-error`、`attempt-2-missing-df` 和 `attempt-3-authentication`。三次均未进入持久安装步骤，最终通过结束预检服务会话、让安装器从正常模式重新认证完成安装。
+
+安装后的 RAM 仍显示旧 core 为 `23,568` 字节。照片 r4 的新 core 与模块需要用户断开 USB、正常关机并冷启动后加载。当前仅确认真机安装与持久文件回读通过，`camera_accessed=true`、`camera_persistent_writes=true`、`photo_feature_hardware_verified=false`、`cold_start_pending=true`。首测前已保存卡上 16 个既有 JPEG/ARW 文件的路径、长度和摘要，供后续识别新拍摄文件。默认关闭、菜单启停及真实裁切拍摄仍待用户配合验收。
+
 ## 复现
 
 在已有 `a6400-analysis:ubuntu24.04` 镜像中，以只读方式挂载工作区和已有固件缓存。以下 PowerShell 从仓库根目录执行，不构建镜像、不注入相机，临时编译文件置于退出即回收的 `/tmp`：
