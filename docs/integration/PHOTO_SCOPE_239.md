@@ -492,7 +492,7 @@ ninja -C /opt/qemu/build -j 2 qemu-system-arm
 - Sony 官方存储卡说明提到反复拍摄、删除造成碎片可能中断视频，以及访问指示灯亮时断电、拔卡等可能损坏数据。当前检索没有找到官方将正常录制后的 `0` 字节文件列为 ILCE-6400 固有行为的说明。[Sony 存储卡说明](https://helpguide.sony.net/ilc/1810/v1/en/contents/TP0002264742.html)
 - 社区的视频修复项目中有明确标注 A6400 的报告，涉及有大量数据的截断文件，回复者提到录到电池耗尽。该公开记录可供查询，但未建立本地原厂 QEMU 的 `0` 字节 MP4 的相同原因。当前检索没有取得 A6400 在正常条件下必现纯 RAW 第二张超时的社区证据。[A6400 视频修复报告](https://github.com/anthwlock/untrunc/issues/235#issuecomment-3091288242)
 
-PR #4 当前的新增功能是照片 2.39:1，包括 `PhotoScope239.mod`、菜单、默认关闭、裁切和离线测试。视频 2.35:1 的 `MovieScope235.mod` 原型仍在本地开发，由 Issue #3 跟踪。交付 ZIP 包含基础 v5.4.2 已有的 Cine422，包内视频功能的具体含义应以这一区别核对。[PR #4](https://github.com/MadebyNight/A6400-Extra-Menu/pull/4) · [Issue #3](https://github.com/MadebyNight/A6400-Extra-Menu/issues/3)
+PR #4 跟踪照片 2.39:1，包括 `PhotoScope239.mod`、菜单、默认关闭、裁切和离线测试。视频 2.35:1 的 `MovieScope235.mod` 已提交至依赖照片分支的草稿 PR #5，三态菜单及短片离线对照通过。照片 r3 包用于先行照片首测，后续组合包同时提供两个构图模块及基础 v5.4.2 已有的 Cine422。真实机身照片和视频验收分别由 Issue #2 和 #3 跟踪。[PR #4](https://github.com/MadebyNight/A6400-Extra-Menu/pull/4) · [PR #5](https://github.com/MadebyNight/A6400-Extra-Menu/pull/5) · [Issue #3](https://github.com/MadebyNight/A6400-Extra-Menu/issues/3)
 
 ## 复现
 
