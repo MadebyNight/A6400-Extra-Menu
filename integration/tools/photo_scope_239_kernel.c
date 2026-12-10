@@ -1,0 +1,89 @@
+/* Isolated ARM Linux validation process. Never attaches to im.elf. */
+#include "../../v5-tab7/mods/photo_scope_239.c"
+
+uint8_t __smod_bss[8192] __attribute__((aligned(16)));
+static uint8_t data[65536];
+static uint8_t originals[3][65536];
+void photo_scope_239_guides_enable(int enabled) { (void)enabled; }
+void photo_scope_239_original_header(void) {}
+
+static void require(int ok, const char *message, uint32_t bytes) {
+    if (!ok) {
+        syscall3(4, 1, (long)"KERNEL_FAIL ", 12);
+        syscall3(4, 1, (long)message, bytes);
+        syscall3(1, 1, 0, 0);
+    }
+}
+#define REQUIRE(ok, text) require((ok), text "\n", sizeof(text))
+
+static uint32_t decimal(const char *text) {
+    uint32_t value = 0;
+    while (*text >= '0' && *text <= '9') value = value * 10u + (uint32_t)(*text++ - '0');
+    return value;
+}
+
+static uint32_t mapped_pages(void) {
+    long fd = syscall3(5, (long)"/proc/self/statm", 0, 0);
+    REQUIRE(fd >= 0, "statm open");
+    char text[128];
+    long count = syscall3(3, fd, (long)text, sizeof(text) - 1);
+    syscall3(6, fd, 0, 0);
+    REQUIRE(count > 0, "statm read");
+    text[count] = 0;
+    return decimal(text);
+}
+
+void kernel_main(uint32_t *stack) {
+    REQUIRE(stack[0] == 3, "arguments");
+    long fd = syscall3(5, stack[2], 0, 0);
+    REQUIRE(fd >= 0, "input");
+    long length = syscall3(3, fd, (long)data, sizeof(data));
+    syscall3(6, fd, 0, 0);
+    REQUIRE(length > 16 && length < sizeof(data), "jpeg size");
+    uint32_t *info = allocate(0, 0x2000);
+    REQUIRE(info != 0, "info mmap");
+    uint32_t *exif = info + 0x400;
+    info[0] = (uint32_t)exif;
+    exif[0x5C / 4] = exif[0x64 / 4] = 160;
+    exif[0x60 / 4] = exif[0x68 / 4] = 120;
+    uint32_t sizes[3] = {(uint32_t)length, (uint32_t)length, (uint32_t)length + 164u};
+    for (unsigned i = 0; i < 3; ++i) {
+        uint8_t *address = allocate(0, 0x10000);
+        REQUIRE(address != 0 && (uint32_t)address < 0x60000000u, "source mmap");
+        for (unsigned j = 0; j < 0x10000; ++j) address[j] = 0x5A;
+        copy_bytes(address + (i == 2 ? 164 : 0), data, (uint32_t)length);
+        info[(0x90 + i * 16) / 4] = (uint32_t)address;
+        info[(0x94 + i * 16) / 4] = sizes[i];
+        copy_bytes(originals[i], address, 0x10000);
+    }
+    uint8_t *pressure = allocate(0, 8u << 20);
+    REQUIRE(pressure != 0, "pressure mmap");
+    for (unsigned i = 0; i < (8u << 20); ++i) pressure[i] = 0xA5;
+    unsigned budget = decimal((const char *)stack[3]);
+    uint32_t before_pages = mapped_pages();
+    if (budget != 999) {
+        uint32_t limit[2] = {before_pages * 4096u + budget * 65536u, 0xffffffffu};
+        REQUIRE(syscall3(75, 9, (long)limit, 0) == 0, "rlimit");
+    }
+    ST->enabled = 1;
+    photo_scope_239_before_header(info);
+    if (budget == 999) {
+        REQUIRE(ST->completed == 1 && ST->errors == 0, "crop success");
+        REQUIRE(exif[0x60 / 4] == 64, "cropped height");
+    } else {
+        REQUIRE(ST->completed == 0 && ST->errors == 1, "failure returned");
+        REQUIRE(exif[0x60 / 4] == 120, "exif restored");
+        for (unsigned i = 0; i < 3; ++i) {
+            REQUIRE(info[(0x94 + i * 16) / 4] == sizes[i], "size restored");
+            const uint8_t *address = (const uint8_t *)info[(0x90 + i * 16) / 4];
+            for (unsigned j = 0; j < 0x10000; ++j)
+                REQUIRE(address[j] == originals[i][j], "payload and padding restored");
+        }
+    }
+    REQUIRE(mapped_pages() == before_pages, "temporary mapping leak");
+    REQUIRE(pressure[0] == 0xA5 && pressure[(8u << 20) - 1] == 0xA5, "pressure intact");
+    syscall3(4, 1, (long)"KERNEL_OK\n", 10);
+    syscall3(1, 0, 0, 0);
+}
+
+__asm__(".global _start\n_start:\nmov r0, sp\nb kernel_main\n");

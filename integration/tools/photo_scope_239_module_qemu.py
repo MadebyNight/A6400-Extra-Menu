@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -213,7 +214,31 @@ def run(args):
                                            nudge=lambda: rear.press_control(session.qmp, 'menu'),
                                            staged=session.staged)
                         dev.wait_menu(240)
-                        dev.install()
+                        if args.ram_package:
+                            spec = importlib.util.spec_from_file_location(
+                                'ram_deployer', Path(__file__).resolve().parents[2] / 'tools/pmca_deploy_v3_clite.py')
+                            deployer = importlib.util.module_from_spec(spec)
+                            spec.loader.exec_module(deployer)
+                            _, _, bundle, entries, _ = deployer.read_package(args.ram_package / 'local-boot-package')
+                            if dict(entries).get('PhotoScope239.mod') != original:
+                                raise ValueError('RAM package and build contain different photo modules')
+                            session.sh('busybox mount -t tmpfs -o size=8192k tmpfs /tmp_bt')
+                            session.sh('busybox mkdir -p /tmp_bt/v3c_up')
+                            dev.place(moddev.GUEST_GUARD, session.loader / 'mlv2_guard_arm')
+                            session.sh('busybox chmod 700 /tmp_bt/mlv2_guard')
+                            dev.push('/tmp_bt/v3c_up/new-boot.tar', bundle.read_bytes())
+                            report['ram_load_steps'] = []
+                            for step in deployer.build_ram_load_steps():
+                                output = session.sh(step + '; echo __RAM_RC=$?')
+                                if '__RAM_RC=0' not in output:
+                                    raise RuntimeError('RAM load failed: ' + output)
+                                report['ram_load_steps'].append({'command': step, 'output': output})
+                            output = session.sh('test ! -e /etc/ld.so.preload && test ! -e /tmp/autoexec.sh; echo __RAM_RC=$?')
+                            if '__RAM_RC=0' not in output:
+                                raise RuntimeError('RAM load unexpectedly installed startup files')
+                            report['ram_startup_files_absent'] = True
+                        else:
+                            dev.install()
                         session.press('menu', settle=0)
                         wait_guest(5)
                         screenshot('default-off-menu')
@@ -341,6 +366,13 @@ def run(args):
                             raise RuntimeError('Virtual SD did not mount after the cold boot')
                         session.sh('dmesg -n 1')
                         wait_guest(12)
+                        if args.ram_package:
+                            output = session.sh('test ! -e /tmp_bt/mods/PhotoScope239.mod && '
+                                                'test ! -e /etc/ld.so.preload && test ! -e /tmp/autoexec.sh; '
+                                                'echo __RAM_CLEARED=$?')
+                            if '__RAM_CLEARED=0' not in output:
+                                raise RuntimeError('Cold boot retained RAM module or persistent startup files')
+                            report['cold_boot']['ram_cleared_before_reload'] = True
                         rear, moddev = packaged.load_frontends()
                         dev = moddev.ModDev(session.console, session.loader, modules,
                                            nudge=lambda: rear.press_control(session.qmp, 'menu'),
@@ -432,7 +464,7 @@ def main():
     parser.add_argument('--build-dir', type=Path, required=True)
     parser.add_argument('--out-dir', type=Path, required=True)
     parser.add_argument('--bionz-root', type=Path, default=Path('/opt/bionz'))
-    parser.add_argument('--shots', type=int, choices=range(1, 9), default=2)
+    parser.add_argument('--shots', type=int, choices=range(1, 17), default=2)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--raw-jpeg', action='store_true')
     mode.add_argument('--raw-only', action='store_true')
@@ -444,6 +476,8 @@ def main():
                         help='Keep the exact delivery SMOD and enable it through MENU from default OFF')
     parser.add_argument('--with-movie', action='store_true',
                         help='Load MovieScope235 alongside the default-OFF photo module')
+    parser.add_argument('--ram-package', type=Path,
+                        help='Execute the installer RAM-only steps with this validated package')
     parser.add_argument('--cold-boot-check', action='store_true',
                         help='After ending ON, cold boot a fresh guest and verify default OFF plus a stock photo')
     parser.add_argument('--timeout', type=float, default=300)
@@ -452,6 +486,8 @@ def main():
         parser.error('--cold-boot-check requires --menu-check and JPEG output')
     if args.with_movie and not args.menu_check:
         parser.error('--with-movie requires --menu-check')
+    if args.ram_package and (not args.menu_check or args.with_movie):
+        parser.error('--ram-package requires --menu-check and loads only PhotoScope239')
     return run(args)
 
 
