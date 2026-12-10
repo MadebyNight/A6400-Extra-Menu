@@ -13,7 +13,7 @@
 - 已具备受控真机首测所需的离线构建与验证记录，真实机身验收待完成。首测范围为 L 24M、3:2、普通单张 JPEG / RAW+JPEG 和单张纯 RAW。M/S、特殊拍摄模式、高速连拍、真实像素与 LUT 画质、性能、AF/触控需另行实测。完整安装持久写入启动文件，安装器回滚依赖服务模式和 USB 通信可达。PR 保持草稿，Issue #2 保持开放。[PR #4](https://github.com/MadebyNight/A6400-Extra-Menu/pull/4)
 - **纯 RAW 第二次拍摄的仿真限制**。`raw-complete-20261210-134` 与完全未加载 Mod Loader / SMOD 的 `raw-stock-20261210-135` 均在第一张完整 ARW 保存后，第二次快门未在超时前生成 `DSC00002.ARW`。这是两次先后单张拍摄，驱动模式为普通单张，未测试高速连拍。首张 EXIF 曝光为 30 秒。Sony 说明开启长曝光降噪时，拍摄后还需与曝光等长的处理时间，期间无法再拍。本次完整文件等待仍超时的具体原因待定位。该项按原厂仿真限制记录，照片首测按上述已验证范围开展。[官方长曝光说明](https://helpguide.sony.net/ilc/1810/v1/en/contents/TP0002241265.html)
 - **较长录制后空 MP4 的仿真限制**。完全无模组的 `movie-stock-long-20261210-129` 在约 15 guest 秒录制条件下产生 `0` 字节 MP4，短录制原厂对照可正常保存和完整解码。黑幕原型的短片与原厂短片均为 `1920×1080 / 60000÷1001 fps / 60 帧`，FFmpeg 解码后逐帧摘要相同。此项按原厂仿真限制保留，当前没有相同条件下的真实机身故障证据。上游 E0827 在另一机型的 QEMU 中记录了缺少 PL330 时的空 MP4 和停录链未完成，本地已启用 PL330，根因仍需分别核实。[上游 E0827](https://github.com/AlphaPrism-dev/prism-research/blob/37b4f88d06a17d3f583dfb46e1655aa6e1107cfa/docs/evidence/0827-ilce-7rm4a-movie-needs-pl330-audio-io-and-a-lens.md)
-- PR #4 跟踪照片 2.39:1 功能，照片 r3 包用于先行首测。视频 2.35:1 增量通过独立 PR 提交，组合包沿用照片 r3 的相同模块并新增视频三态。基础 v5.4.2 的 Cine422 继续随包提供，视频真机验收由 Issue #3 跟踪。[Issue #3](https://github.com/MadebyNight/A6400-Extra-Menu/issues/3)
+- PR #4 跟踪照片 2.39:1 功能，照片 r3 包用于先行首测。视频 2.35:1 增量通过依赖照片分支的草稿 PR #5 提交，组合包沿用照片 r3 的相同模块并新增视频三态。组合 ZIP 为 `A6400-PhotoMovieScope-2019-20261210-r1.zip`，package ID 为 `e6293a0543279799`，完整摘要见视频验证文档。基础 v5.4.2 的 Cine422 继续随包提供，视频真机验收由 Issue #3 跟踪。[PR #5](https://github.com/MadebyNight/A6400-Extra-Menu/pull/5) · [Issue #3](https://github.com/MadebyNight/A6400-Extra-Menu/issues/3)
 
 ---
 

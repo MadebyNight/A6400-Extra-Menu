@@ -48,6 +48,10 @@ ARM 回放覆盖三态、重复启停、颜色恢复、非视频上下文、未�
 
 组合包的 package ID 为 `e6293a0543279799`。照片模块 SHA-256 为 `4989d842ba67d824319eaa3c7142d6a27263bdb05c9641365433a1c0cf2fb1e2`，与照片 r3 包相同。视频模块为 `1,944` 字节，SHA-256 为 `59bbfb5ff6c7c88cab5606a5c63b944395c43ad791047843d905845f534ac6ea`。包内 core 为 `25,144` 字节，SHA-256 为 `bc6263e7951cf708b27563a5b6dda2aec3848e4b3b9f6dd0f80148f6a8dbd611`。
 
+最终 ZIP 为 `A6400-PhotoMovieScope-2019-20261210-r1.zip`，`24,760,128` 字节，SHA-256 为 `72c291a250952bc665a933f18aa7c77267973da405670ac4ab28c27d83b5df9d`。本地位于 `artifacts/test-reports/scope-combined-delivery-20261210-142/`，随包附中文操作说明、照片和视频通过报告、143/144 失败报告、逐项 ARM 故障证据、截图、回滚命令检查和全量测试日志。ZIP 完整性、包内文件校验与 26 个 bundle 产物摘要均通过。基础包其余 21 个 archive 文件和 20 个外层文件的摘要一致。
+
+视频增量通过依赖照片分支的草稿 PR #5 提交。照片 PR #4 继续独立跟踪照片功能与先行 r3 安装包。[视频 PR #5](https://github.com/MadebyNight/A6400-Extra-Menu/pull/5) · [照片 PR #4](https://github.com/MadebyNight/A6400-Extra-Menu/pull/4)
+
 当前仅有离线仿真证据。LCD/EVF 的真实视野、视频待机模式、4K、多种 HD 规格、Fn、对焦放大、回放、LUT 编辑页、触控和 Cine422 联用等仍需逐项确认。HDMI/USB 外部输出和 S&Q 尚未列为支持。照片/视频组合包作为待真机验收的实验包，Issue 保持开放。
 
 较长录制后空 MP4 已在完全无 Mod Loader / SMOD 的原厂仿真中复现。`movie-stock-long-20261210-129` 的约 15 guest 秒条件下编码 420 帧后导出零字节文件，短录制原厂可正常完成。此项保留为仿真限制，真实机身结果另行记录。[限制与公开资料](PHOTO_SCOPE_239.md#原厂对照结论与公开资料复核2026-12-10)
