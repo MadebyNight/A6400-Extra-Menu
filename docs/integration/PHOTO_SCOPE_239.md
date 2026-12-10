@@ -8,7 +8,7 @@
 
 架构沿用 Mod Loader v2、SMOD v2 和 Sony 原厂 JPEG 编码、封装及写入链。2026-12-09 增加编码后、写入前的 JPEG MCU 行无损裁切路径，保留量化系数，不进行像素解码后有损压缩。工具沿用现有 Docker Linux 环境、Zig 0.13.0、Unicorn 2.1.4 与 pyelftools。
 
-**`PhotoScope239.mod` 已接入正常 Mod Loader v2，中文菜单名称为「超宽幅」，默认关闭。固定 QEMU 中的单 JPEG、RAW+JPEG 连续拍摄、纯 RAW、菜单关闭后的原厂恢复，以及 LCD/EVF 参考线切换已通过离线验收。L 24M 主图/EXIF 为 `6000×2512`，screennail 为 `1616×676`，小缩略图为 `160×67`，RAW 保留 `6048×4024` 及 `1616×1080` 全幅预览。支持身份限定为 2019 / 8.2.5.7。真机像素、性能、回放、连拍、对焦/触控与 LUT 效果仍待实测，因此 Issue 的真机验收仍未完成。**
+**`PhotoScope239.mod` 已接入正常 Mod Loader v2，中文菜单名称为「超宽幅」，默认关闭。固定 QEMU 中的单 JPEG、RAW+JPEG 两次先后单张拍摄、纯 RAW 单张、菜单关闭后的原厂恢复，以及 LCD/EVF 参考线切换已通过离线验收。L 24M 主图/EXIF 为 `6000×2512`，screennail 为 `1616×676`，小缩略图为 `160×67`，RAW 保留 `6048×4024` 及 `1616×1080` 全幅预览。支持身份限定为 2019 / 8.2.5.7。真机像素、性能、回放、连拍、对焦/触控与 LUT 效果仍待实测，因此 Issue 的真机验收仍未完成。**
 
 前期原厂 YC 自定义裁切入口的连续拍摄实验出现斜向色条，错误文件头声明 `6000` 宽，码流却对应 `5920` 宽。该入口的时序原因仍未修复。2026-12-09 已实现编码后、写入前的 MCU 行无损裁切，使用原厂完整尺寸 JPEG 作为输入，在相机进程内完成裁切，再由原厂封装器写卡。该模块已取得连续出片通过记录，见下方最新验收表。
 
@@ -448,6 +448,33 @@ ninja -C /opt/qemu/build -j 2 qemu-system-arm
 `movie-stock-short-20261210-126` 用现有 PackagedSession 夹具对齐无镜头和短录制条件后，得到 `8,392,145` 字节、`60` 帧 MP4，FFmpeg 完整解码通过。`movie-stock-caif-20261210-128` 恢复 CAIF 选项的短录制仍通过。`movie-stock-long-20261210-129` 在无模组、无镜头和关闭 CAIF 条件下，延长到约 15 guest 秒，编码 `420` 帧后又导出 `0` 字节 MP4，持续录制或停录事件链仍待定位。
 
 `movie-mask-short-20261210-130` 在黑幕原型中得到同样的 `60` 帧、`1920×1080`、`60000/1001 fps` 短片，录制截图的上下黑幕与 HUD 可见。与原厂短片经 FFmpeg 解码后逐帧摘要完全一致，`video-comparison.json` 保存双份摘要及流信息。这只支持短录制对照，视频模块、菜单三态、持续录制和全部模式切换仍待验收。照片交付包沿用基础包中的既有视频功能。
+
+### 原厂对照结论与公开资料复核（2026-12-10）
+
+照片当前具备受控真机首测所需的离线产物与验证记录。首测使用已识别的 2019 / 8.2.5.7 库身份、L 24M、3:2 和普通单张 JPEG / RAW+JPEG，纯 RAW 从单张开始。菜单默认关闭、菜单启停和冷启动默认关闭均有最终安装包内原始模块的正常加载证据。真实机身视野、RAW 样本、LUT 画质、性能、AF/触控及回滚可达性还需要硬件确认。
+
+之前记录中的“连续纯 RAW”表示选择纯 RAW 文件格式后，在普通单张驱动模式下，先后按两次完整快门。夹具等第一张 ARW 的结构、预览和文件摘要稳定后再发第二次快门。未测试按住快门的高速连拍，因此后续记录采用“两次先后单张拍摄”表述。
+
+| 条件与报告 | 实际结果 | 当前处理 |
+| --- | --- | --- |
+| 照片模组开启，`raw-complete-20261210-134` | 第一张完整 `24,546,048` 字节 ARW，第二张文件超时 | 保留失败报告 |
+| 完全无 Mod Loader / SMOD，`raw-stock-20261210-135` | 同样只有第一张完整 ARW，第二张文件超时，`stock_control=true`、`loader=null` | 记为原厂仿真同样复现，纯 RAW 离线通过范围为单张 |
+| 完全无模组，`movie-stock-short-20261210-126` | `8,392,145` 字节 MP4，60 帧，FFmpeg 完整解码通过 | 原厂短录制对照 |
+| 完全无模组，`movie-stock-long-20261210-129` | 约 15 guest 秒条件下编码 420 帧，导出的 MP4 为 `0` 字节 | 记为原厂仿真限制，停录链具体原因待定位 |
+| 黑幕原型，`movie-mask-short-20261210-130` | 60 帧 MP4，规格与原厂短片相同，解码后逐帧摘要相同 | 支持短片的显示隔离结论，视频三态仍需完成其余验收 |
+
+两项失败均已在完全原厂仿真中复现，失败发生不依赖本功能模块。按当前交付决定，将其保留为可查询的仿真限制，照片真机首测按已验证范围开展。这些记录无法确定真实机身在同样场景下的结果，也无法排除模块在尚未覆盖的其他条件中产生问题。所有原始失败报告保留，已通过的 RAW+JPEG 两次拍摄和纯 RAW 单张结论各自按对应条件使用。
+
+公开资料复核于 2026-12-10，阅读上游固定为 `AlphaPrism-dev/prism-research@37b4f88d06a17d3f583dfb46e1655aa6e1107cfa`。本地仿真输入与可执行文件继续使用报告中的身份。检索上游 Issue 的 `RAW second`、`MP4 empty` 组合未取得额外条目，相关证据来自研究文档。
+
+- Sony 的 ILCE-6400 帮助指南说明，曝光为 1 秒或更长且开启 Long Exposure NR 时，拍摄后降噪还需与曝光等长的时间，期间无法再拍。首张 ARW 的 EXIF 为 `30/1` 秒，因此最初固定等 20 秒不足以判定完成。后来等完整 ARW 仍未获得第二张，当前没有运行状态证据足以把整个超时归因为降噪。[Sony 长曝光降噪说明](https://helpguide.sony.net/ilc/1810/v1/en/contents/TP0002241265.html)
+- 上游 E0823 在 ILCE-7RM4A 原厂 QEMU 中也观察到首张 30 秒曝光，15 轮两次 JPEG 拍摄中一轮在第二次拍摄附近出现 IRQ36 空指针。最终构建的四轮都保存两张。文档未给出本地 ILCE-6400 纯 RAW 第二张超时的修复，适用机型和文件格式需保留区别。[上游 E0823](https://github.com/AlphaPrism-dev/prism-research/blob/37b4f88d06a17d3f583dfb46e1655aa6e1107cfa/docs/evidence/0823-ilce-7rm4a-second-press-cold-card-playback-and-movie.md)
+- 上游 E0821 已将旧版 ILCE-6400 拍摄卡死和 `osal_uipc` Oops 归因于 CAIF 模型帧长度越界，并默认补齐到 24 字节。本地模型已经包含该修复和 NFC idle 设置，当前报告没有据此建立相同故障链，不能继续沿用早期 SMP 根因说法。[上游 E0821](https://github.com/AlphaPrism-dev/prism-research/blob/37b4f88d06a17d3f583dfb46e1655aa6e1107cfa/docs/evidence/0821-ilce-6400-f01-osal-uipc-oops-from-caif-frame-lengths.md)
+- 上游 E0827 在 ILCE-7RM4A 仿真中缺少 PL330 时得到 `0` 字节 MP4 与缩略图，日志对照显示停录链未完成。本地空 MP4 运行已启用 PL330 和音频 I/O，ILCE-6400 的短录制也能完成，因此这一资料只提供相关停录链线索。[上游 E0827](https://github.com/AlphaPrism-dev/prism-research/blob/37b4f88d06a17d3f583dfb46e1655aa6e1107cfa/docs/evidence/0827-ilce-7rm4a-movie-needs-pl330-audio-io-and-a-lens.md)
+- Sony 官方存储卡说明提到反复拍摄、删除造成碎片可能中断视频，以及访问指示灯亮时断电、拔卡等可能损坏数据。当前检索没有找到官方将正常录制后的 `0` 字节文件列为 ILCE-6400 固有行为的说明。[Sony 存储卡说明](https://helpguide.sony.net/ilc/1810/v1/en/contents/TP0002264742.html)
+- 社区的视频修复项目中有明确标注 A6400 的报告，涉及有大量数据的截断文件，回复者提到录到电池耗尽。该公开记录可供查询，但未建立本地原厂 QEMU 的 `0` 字节 MP4 的相同原因。当前检索没有取得 A6400 在正常条件下必现纯 RAW 第二张超时的社区证据。[A6400 视频修复报告](https://github.com/anthwlock/untrunc/issues/235#issuecomment-3091288242)
+
+PR #4 当前的新增功能是照片 2.39:1，包括 `PhotoScope239.mod`、菜单、默认关闭、裁切和离线测试。视频 2.35:1 的 `MovieScope235.mod` 原型仍在本地开发，由 Issue #3 跟踪。交付 ZIP 包含基础 v5.4.2 已有的 Cine422，包内视频功能的具体含义应以这一区别核对。[PR #4](https://github.com/MadebyNight/A6400-Extra-Menu/pull/4) · [Issue #3](https://github.com/MadebyNight/A6400-Extra-Menu/issues/3)
 
 ## 复现
 
