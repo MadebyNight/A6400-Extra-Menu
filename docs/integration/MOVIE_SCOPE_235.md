@@ -37,6 +37,8 @@ LCD 的逻辑像素显示在 16:9 面板上，直接按 QEMU 的 640×480 截图
 | `scope-rebuild-20261210-148` | 重新完整构建，照片、视频、core、请求和 guard 与 136 的产物逐字节相同 |
 | `scope-final-regression-20261210-149.log` | 当前工作区 326 项非 root 回归，321 通过，5 项缺历史归档跳过，381.754 秒 |
 | `scope-package-rollback-20261210-151.json` | 包内所附回滚源码的命令在隔离目录连续执行两次通过，保留其他 preload 条目 |
+| `scope-fork-build-20261210-155` | 已推送的 Fork 源码 `82741f2` 完整重建，照片、视频、core、请求及 guard 与最终组合包逐字节相同 |
+| `scope-fork-regression-20261210-156.log` | 相同 Fork 分支非 root 全量回归 326 项，321 通过，5 项缺历史归档跳过，371.827 秒 |
 
 黑幕和参考线短片均为 `1920×1080`、`60000/1001 fps`、60 帧，FFmpeg 解码的逐帧摘要与已有原厂短片相同。`framemd5` 输出的 SHA-256 为 `21a7fd6b2e3c03d709733009a4cc383e752cd64dbfe1bba49696e3e31ce7a75e`。此结论适用于该仿真短片，真实场景上下边缘内容仍需真机对照。
 
@@ -49,6 +51,8 @@ ARM 回放覆盖三态、重复启停、颜色恢复、非视频上下文、未�
 组合包的 package ID 为 `e6293a0543279799`。照片模块 SHA-256 为 `4989d842ba67d824319eaa3c7142d6a27263bdb05c9641365433a1c0cf2fb1e2`，与照片 r3 包相同。视频模块为 `1,944` 字节，SHA-256 为 `59bbfb5ff6c7c88cab5606a5c63b944395c43ad791047843d905845f534ac6ea`。包内 core 为 `25,144` 字节，SHA-256 为 `bc6263e7951cf708b27563a5b6dda2aec3848e4b3b9f6dd0f80148f6a8dbd611`。
 
 最终 ZIP 为 `A6400-PhotoMovieScope-2019-20261210-r1.zip`，`24,760,128` 字节，SHA-256 为 `72c291a250952bc665a933f18aa7c77267973da405670ac4ab28c27d83b5df9d`。本地位于 `artifacts/test-reports/scope-combined-delivery-20261210-142/`，随包附中文操作说明、照片和视频通过报告、143/144 失败报告、逐项 ARM 故障证据、截图、回滚命令检查和全量测试日志。ZIP 完整性、包内文件校验与 26 个 bundle 产物摘要均通过。基础包其余 21 个 archive 文件和 20 个外层文件的摘要一致。
+
+ZIP 固定后，Windows 主机再次独立复核完整性、63 个文件校验和及 26 个 bundle 产物摘要，结果为同目录下 `independent-verification-20261210-157.json`。上述 Fork 重建与回归报告作为追加本地证据保存。`scope-fork-build-20261210-154` 的首次构建尝试在读取 Git 身份时遇到 worktree 的 Windows 绝对路径，尚未执行构建，155 改为由主机传入实际 commit 后完成构建。所有测试容器退出即回收，未新建分析镜像。
 
 视频增量通过依赖照片分支的草稿 PR #5 提交。照片 PR #4 继续独立跟踪照片功能与先行 r3 安装包。[视频 PR #5](https://github.com/MadebyNight/A6400-Extra-Menu/pull/5) · [照片 PR #4](https://github.com/MadebyNight/A6400-Extra-Menu/pull/4)
 
