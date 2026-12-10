@@ -37,10 +37,13 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def build_photo_scope_update(base: Path, build: Path, destination: Path, *, include_movie: bool = False) -> Path:
+def build_photo_scope_update(base: Path, build: Path, destination: Path, *, include_movie: bool = False,
+                             installer: Path | None = None) -> Path:
     """Update an existing installer while preserving its other modules and tools."""
     if destination.exists():
         raise ValueError("Choose a new delivery directory")
+    if (base / "a6400_win_deploy.exe").exists() and (installer is None or not installer.is_file()):
+        raise ValueError("Windows delivery requires the rebuilt recovery-checked installer")
     package = base / "local-boot-package"
     manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
     original_tar = (package / "persistent/a6400-film-boot-v15.tar").read_bytes()
@@ -55,6 +58,8 @@ def build_photo_scope_update(base: Path, build: Path, destination: Path, *, incl
         "mlv2_guard_compact.elf": (build / "loader/mlv2_guard_arm").read_bytes(),
         "PhotoScope239.mod": (build / "PhotoScope239.mod").read_bytes(),
     }
+    if "freekb.elf" in {entry["dest"] for entry in manifest["artifacts"]}:
+        replacements["freekb.elf"] = (build / "freekb.elf").read_bytes()
     module = replacements["PhotoScope239.mod"]
     if (len(module) < 68 or struct.unpack_from("<2I", module) != (0x444F4D53, 2) or
             struct.unpack_from("<I", module, 8)[0] & 8 or
@@ -101,7 +106,7 @@ def build_photo_scope_update(base: Path, build: Path, destination: Path, *, incl
                               "role": "mod_2019", "sha256": sha256_bytes(payload)})
     data = output.getvalue()
     tar_hash = sha256_bytes(data)
-    text = bootstrap.decode("utf-8")
+    text = harden_bootstrap(bootstrap.decode("utf-8"))
     for field, value in (("BUNDLE_SHA", tar_hash), ("BUNDLE_BYTES", str(len(data)))):
         text, count = re.subn(rf"^{field}=[^\n]+$", f"{field}={value}", text, flags=re.MULTILINE)
         if count != 1:
@@ -120,6 +125,13 @@ def build_photo_scope_update(base: Path, build: Path, destination: Path, *, incl
                     boot_tar_sha256=tar_hash, boot_tar_bytes=len(data),
                     bootstrap_sha256=sha256_bytes(text.encode("utf-8")), artifacts=artifacts)
     shutil.copytree(base, destination)
+    if installer is not None:
+        shutil.copyfile(installer, destination / "a6400_win_deploy.exe")
+    tools = destination / "tools"
+    tools.mkdir(exist_ok=True)
+    (tools / "pmca_deploy_v3_clite.py").write_text(
+        patch_pmca_deployer((REPO_ROOT / "tools/pmca_deploy_v3_clite.py").read_text(encoding="utf-8")),
+        encoding="utf-8")
     package = destination / "local-boot-package"
     (package / "persistent/a6400-film-boot-v15.tar").write_bytes(data)
     (package / "bootstrap-local.sh").write_bytes(text.encode("utf-8"))
@@ -184,8 +196,66 @@ def build_boot_tar_gz() -> tuple[bytes, list[dict]]:
     return buf.getvalue(), artifacts
 
 
+def harden_bootstrap(text: str) -> str:
+    """Apply the same startup safety checks to the template and preserved installers."""
+    extract = '"$BB" tar -xzf "$SOURCE" -C "$STAGE" || fail tar_extract\n'
+    staging = '# Stage core.bin + universal mods'
+    if text.count(extract) != 1 or text.count(staging) != 1:
+        raise ValueError("Unrecognized bootstrap staging boundaries")
+    begin = text.index(extract) + len(extract)
+    end = text.index(staging, begin)
+    text = text[:begin] + '''
+# A failed or unavailable SD reader must never enable injection.
+"$BB" chmod 700 "$STAGE/freekb.elf" || fail sd_guard_permissions
+_sdg_out=$("$STAGE/freekb.elf" --sd-guard 2>&1)
+_sdg_rc=$?
+log "TAB7_MLV2_SD_GUARD rc=$_sdg_rc out=$_sdg_out"
+case "$_sdg_rc" in
+    0) ;;
+    10|11)
+        log "TAB7_MLV2_SKIP reason=sd_guard code=$_sdg_rc"
+        "$BB" rm -rf "$STAGE" 2>/dev/null || true
+        exit 0 ;;
+    *) fail sd_guard_error ;;
+esac
+if disabled; then exit 0; fi
+
+''' + text[end:]
+    marker = '# Persist the attempt before injection.'
+    begin = text.index(marker if marker in text else '# V5.1 Boot Guard')
+    end = text.index('# Run guarded ptrace install', begin)
+    text = text[:begin] + '''# Persist the attempt before injection. Two incomplete attempts disable loading.
+_gc=0
+if test -e "$GUARD"; then
+    test -f "$GUARD" && test ! -L "$GUARD" || fail boot_guard_type
+    _raw=$("$BB" cat "$GUARD") || fail boot_guard_read
+    case "$_raw" in
+        [0-9]|[0-9][0-9]) _gc=$_raw ;;
+        *) fail boot_guard_invalid ;;
+    esac
+fi
+if test "$_gc" -ge 2; then
+    log "TAB7_MLV2_BOOT_GUARD_TRIPPED fails=$_gc"
+    "$BB" rm -rf "$STAGE" 2>/dev/null || true
+    exit 0
+fi
+test ! -L "$GUARD.new" || fail boot_guard_type
+echo $((_gc + 1)) > "$GUARD.new" || fail boot_guard_write
+"$BB" sync || fail boot_guard_sync
+test "$("$BB" cat "$GUARD.new")" = "$((_gc + 1))" || fail boot_guard_verify
+"$BB" mv "$GUARD.new" "$GUARD" || fail boot_guard_commit
+"$BB" sync || fail boot_guard_sync
+test "$("$BB" cat "$GUARD")" = "$((_gc + 1))" || fail boot_guard_verify
+_guard_armed=1
+log "TAB7_MLV2_BOOT_GUARD_ARMED try=$((_gc + 1))"
+if disabled; then exit 0; fi
+
+''' + text[end:]
+    return text
+
+
 def make_bootstrap_sh(pkg_id: str, tar_sha256: str, tar_bytes: int) -> str:
-    return f"""#!/bin/sh
+    return harden_bootstrap(f"""#!/bin/sh
 # Sony A6400 Tab 7 (mlv2) + Native Transparent ViewCreativeStyle LUT + V4.3 3-Sound Shutter
 # Universal for BOTH ILCE-6400 FW 2.00 (2019 early rev & 2021 factory rev)!
 # Persistent RAM boot script installed as /tmp/autoexec.sh (invoked by /etc/a6400-autoexec.so).
@@ -473,7 +543,7 @@ fi
 
 log "TAB7_MLV2_BOOT_OK package={pkg_id} rev=$LIBOBJ_REV"
 exit 0
-"""
+""")
 
 
 def patch_pmca_deployer(src_text: str) -> str:
@@ -510,7 +580,6 @@ def patch_pmca_deployer(src_text: str) -> str:
         "/bin/busybox rm -f /etc/a6400-autoexec.so.new /etc/ld.so.preload.new /tmp/autoexec.sh.new /tmp/a6400-film-boot-v15.tar.new",
         "/bin/busybox rm -f /etc/a6400-autoexec.so.pre-* /etc/ld.so.preload.pre-* /tmp/autoexec.sh.pre-* /tmp/a6400-film-boot-v15.tar.pre-*",
         "/bin/busybox rm -f /tmp/a6400-charo-*.pcm /tmp/a6400-hook-err.log /tmp/a6400-film-boot.log /tmp/a6400-boot.guard /tmp/a6400-mtf.cfg",
-        "/bin/busybox rm -f /tmp/a6400-film-boot-v15.tar",
         "/bin/busybox sync",
     ]'''
     assert old_backup in src_text, "missing build_backup_steps"
@@ -1006,8 +1075,10 @@ if __name__ == "__main__":
         parser.add_argument("--photo-scope-build", type=Path, required=True)
         parser.add_argument("--photo-scope-out", type=Path, required=True)
         parser.add_argument("--include-movie-scope", action="store_true")
+        parser.add_argument("--windows-installer", type=Path,
+                            help="Rebuilt recovery-checked a6400_win_deploy.exe for a Windows base package")
         args = parser.parse_args()
         print(build_photo_scope_update(args.photo_scope_base, args.photo_scope_build, args.photo_scope_out,
-                                       include_movie=args.include_movie_scope))
+                                       include_movie=args.include_movie_scope, installer=args.windows_installer))
     else:
         main()

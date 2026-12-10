@@ -7,7 +7,8 @@
  *     Exit codes:
  *       0  = Valid SD card present and NO killswitch file -> proceed with Tab 7 boot
  *       10 = Killswitch file found in SD root (A6400_OFF / A6400_OFF.txt / A6400OFF / DISABLE_HOOK)
- *       11 = No readable SD card detected (Option A: pull SD card -> boot 100% pure Sony stock)
+ *       11 = No readable SD card detected
+ *       12 = Filesystem read/format/scan-limit error; skip injection
  */
 #define _FILE_OFFSET_BITS 64
 #include <dirent.h>
@@ -19,7 +20,8 @@
 #include <unistd.h>
 
 static void write_str(const char *s) {
-    (void)write(1, s, strlen(s));
+    ssize_t written = write(1, s, strlen(s));
+    (void)written;
 }
 
 static void write_u64(uint64_t v) {
@@ -34,7 +36,8 @@ static void write_u64(uint64_t v) {
             v /= 10u;
         }
     }
-    (void)write(1, buf + i, (size_t)(24 - i));
+    ssize_t written = write(1, buf + i, (size_t)(24 - i));
+    (void)written;
 }
 
 /* ---------------- Strictly Read-Only Raw Block-Device SD Guard ---------------- */
@@ -108,21 +111,22 @@ static int raw_read_exact(int fd, uint64_t off, uint8_t *dst, uint32_t len) {
 
 static uint32_t exfat_next_clus(int fd, uint64_t fat_off, uint32_t clus_cnt, uint32_t cur) {
     uint8_t b4[4];
-    if (!raw_read_exact(fd, fat_off + (uint64_t)cur * 4ULL, b4, 4u)) return 0u;
+    if (!raw_read_exact(fd, fat_off + (uint64_t)cur * 4ULL, b4, 4u)) return UINT32_MAX;
     uint32_t nxt = rd32_le(b4);
-    return (nxt >= 2u && nxt < clus_cnt + 2u) ? nxt : 0u;
+    if (nxt >= 0xfffffff8u) return 0u;
+    return (nxt >= 2u && (uint64_t)nxt < (uint64_t)clus_cnt + 2u) ? nxt : UINT32_MAX;
 }
 
 static int scan_exfat_root_kill(int fd, uint64_t part_off, const uint8_t *vbr) {
     uint8_t sec_sh = vbr[108], spc_sh = vbr[109];
-    if (sec_sh < 9u || sec_sh > 12u || (uint32_t)sec_sh + spc_sh > 25u) return 0;
+    if (sec_sh < 9u || sec_sh > 12u || (uint32_t)sec_sh + spc_sh > 25u) return -1;
     uint32_t clus_shift = (uint32_t)sec_sh + (uint32_t)spc_sh;
     uint32_t clus_bytes = 1u << clus_shift;
     uint64_t fat_off  = part_off + ((uint64_t)rd32_le(vbr + 80) << sec_sh);
     uint64_t heap_off = part_off + ((uint64_t)rd32_le(vbr + 88) << sec_sh);
     uint32_t clus_cnt = rd32_le(vbr + 92);
     uint32_t cl = rd32_le(vbr + 96);
-    if (cl < 2u || clus_cnt == 0u) return 0;
+    if (cl < 2u || clus_cnt == 0u || clus_cnt > 0xfffffff5u || cl >= clus_cnt + 2u) return -1;
 
     uint8_t io[4096];
     uint32_t rem_sec = 0u, nlen = 0u;
@@ -136,7 +140,7 @@ static int scan_exfat_root_kill(int fd, uint64_t part_off, const uint8_t *vbr) {
         for (uint32_t off = 0; off < max_bytes; off += 4096u) {
             uint32_t chunk = max_bytes - off;
             if (chunk > 4096u) chunk = 4096u;
-            if (!raw_read_exact(fd, cl_off + off, io, chunk)) return 0;
+            if (!raw_read_exact(fd, cl_off + off, io, chunk)) return -1;
             for (uint32_t pos = 0; pos + 32u <= chunk; pos += 32u) {
                 const uint8_t *e = io + pos;
                 uint8_t etype = e[0];
@@ -167,9 +171,10 @@ static int scan_exfat_root_kill(int fd, uint64_t part_off, const uint8_t *vbr) {
                 }
             }
         }
+        if (max_bytes < clus_bytes) return -1;
         cl = exfat_next_clus(fd, fat_off, clus_cnt, cl);
     }
-    return 0;
+    return cl == 0u ? 0 : -1;
 }
 
 static void fat_extract_lfn(const uint8_t *e, char *out13) {
@@ -223,9 +228,10 @@ static int fat_scan_entries(const uint8_t *io, uint32_t chunk, char lfn[66], int
 
 static uint32_t fat32_next_clus(int fd, uint64_t fat_off, uint32_t cur) {
     uint8_t b4[4];
-    if (!raw_read_exact(fd, fat_off + (uint64_t)cur * 4ULL, b4, 4u)) return 0u;
+    if (!raw_read_exact(fd, fat_off + (uint64_t)cur * 4ULL, b4, 4u)) return UINT32_MAX;
     uint32_t nxt = rd32_le(b4) & 0x0fffffffu;
-    return (nxt >= 2u && nxt < 0x0ffffff8u) ? nxt : 0u;
+    if (nxt >= 0x0ffffff8u) return 0u;
+    return nxt >= 2u && nxt < 0x0ffffff0u ? nxt : UINT32_MAX;
 }
 
 static int scan_fat_root_kill(int fd, uint64_t part_off, const uint8_t *vbr) {
@@ -238,7 +244,8 @@ static int scan_fat_root_kill(int fd, uint64_t part_off, const uint8_t *vbr) {
     uint32_t fatsz32 = rd32_le(vbr + 36);
     uint32_t root_clus = rd32_le(vbr + 44);
     if ((bps != 512u && bps != 1024u && bps != 2048u && bps != 4096u) ||
-        spc == 0u || spc > 128u || nfats == 0u || nfats > 4u) return 0;
+        spc == 0u || spc > 128u || (spc & (spc - 1u)) || rsvd == 0u ||
+        nfats == 0u || nfats > 4u) return -1;
 
     uint8_t io[4096];
     char lfn[66];
@@ -250,18 +257,20 @@ static int scan_fat_root_kill(int fd, uint64_t part_off, const uint8_t *vbr) {
         uint64_t data_off = fat_off + (uint64_t)nfats * (uint64_t)fatsz32 * (uint64_t)bps;
         uint32_t clus_bytes = (uint32_t)bps * (uint32_t)spc;
         uint32_t cl = root_clus;
-        for (uint32_t ci = 0; ci < 16u && cl >= 2u; ci++) {
+        for (uint32_t ci = 0; ci < 16u && cl >= 2u && cl < 0x0ffffff0u; ci++) {
             uint64_t cl_off = data_off + (uint64_t)(cl - 2u) * (uint64_t)clus_bytes;
             uint32_t max_bytes = clus_bytes > 65536u ? 65536u : clus_bytes;
             for (uint32_t off = 0; off < max_bytes; off += 4096u) {
                 uint32_t chunk = max_bytes - off;
                 if (chunk > 4096u) chunk = 4096u;
-                if (!raw_read_exact(fd, cl_off + off, io, chunk)) return 0;
+                if (!raw_read_exact(fd, cl_off + off, io, chunk)) return -1;
                 int rc = fat_scan_entries(io, chunk, lfn, &lfn_valid);
                 if (rc != 0) return rc > 0 ? 1 : 0;
             }
+            if (max_bytes < clus_bytes) return -1;
             cl = fat32_next_clus(fd, fat_off, cl);
         }
+        return cl == 0u ? 0 : -1;
     } else if (fatsz16 != 0u && root_ent != 0u) {
         /* FAT16 / FAT12 fixed root directory */
         uint64_t root_off = part_off + ((uint64_t)rsvd + (uint64_t)nfats * (uint64_t)fatsz16) * (uint64_t)bps;
@@ -270,17 +279,18 @@ static int scan_fat_root_kill(int fd, uint64_t part_off, const uint8_t *vbr) {
         for (uint32_t off = 0; off < root_bytes; off += 4096u) {
             uint32_t chunk = root_bytes - off;
             if (chunk > 4096u) chunk = 4096u;
-            if (!raw_read_exact(fd, root_off + off, io, chunk)) return 0;
+            if (!raw_read_exact(fd, root_off + off, io, chunk)) return -1;
             int rc = fat_scan_entries(io, chunk, lfn, &lfn_valid);
             if (rc != 0) return rc > 0 ? 1 : 0;
         }
+        return (uint32_t)root_ent * 32u <= 65536u ? 0 : -1;
     }
-    return 0;
+    return -1;
 }
 
 static int probe_part_kill(int fd, uint64_t part_off) {
     uint8_t vbr[512];
-    if (!raw_read_exact(fd, part_off, vbr, 512u)) return 0;
+    if (!raw_read_exact(fd, part_off, vbr, 512u)) return -1;
     if (memcmp(vbr + 3, "EXFAT   ", 8) == 0) {
         return scan_exfat_root_kill(fd, part_off, vbr);
     }
@@ -290,10 +300,10 @@ static int probe_part_kill(int fd, uint64_t part_off) {
         (vbr[510] == 0x55u && vbr[511] == 0xaau)) {
         return scan_fat_root_kill(fd, part_off, vbr);
     }
-    return 0;
+    return -1;
 }
 
-/* Returns: 0 = unreadable/no card, 1 = valid card (no kill), 2 = kill file found */
+/* Returns: -1 = incomplete/invalid scan, 0 = no card, 1 = clear, 2 = kill. */
 static int probe_raw_dev(const char *dev) {
     int fd = open(dev, O_RDONLY);
     if (fd < 0) return 0;
@@ -306,17 +316,17 @@ static int probe_raw_dev(const char *dev) {
     if (memcmp(lba0 + 3, "EXFAT   ", 8) == 0) {
         int k = scan_exfat_root_kill(fd, 0ULL, lba0);
         close(fd);
-        return k ? 2 : 1;
+        return k < 0 ? -1 : k ? 2 : 1;
     }
     if (memcmp(lba0 + 82, "FAT32   ", 8) == 0 ||
         memcmp(lba0 + 54, "FAT16   ", 8) == 0 ||
         memcmp(lba0 + 54, "FAT12   ", 8) == 0) {
         int k = scan_fat_root_kill(fd, 0ULL, lba0);
         close(fd);
-        return k ? 2 : 1;
+        return k < 0 ? -1 : k ? 2 : 1;
     }
     if (lba0[510] == 0x55u && lba0[511] == 0xaau) {
-        is_valid = 1;
+        is_valid = -1;
         int has_gpt = 0;
         for (int p = 0; p < 4; p++) {
             if (lba0[446 + p * 16 + 4] == 0xeeu) { has_gpt = 1; break; }
@@ -327,16 +337,25 @@ static int probe_raw_dev(const char *dev) {
                 uint64_t ent_lba = rd64_le(gpt + 72);
                 uint32_t n_ent = rd32_le(gpt + 80);
                 uint32_t ent_sz = rd32_le(gpt + 84);
-                if (n_ent > 8u) n_ent = 8u;
-                if (ent_sz >= 128u && ent_sz <= 512u) {
+                if (n_ent >= 1u && n_ent <= 128u && ent_sz >= 128u && ent_sz <= 512u &&
+                    ent_lba >= 2u && ent_lba <= (UINT64_MAX - (uint64_t)n_ent * ent_sz) / 512ULL) {
                     for (uint32_t i = 0; i < n_ent; i++) {
                         uint8_t pe[128];
-                        if (!raw_read_exact(fd, ent_lba * 512ULL + (uint64_t)i * ent_sz, pe, 128u)) break;
-                        uint64_t first_lba = rd64_le(pe + 32);
-                        if (first_lba > 0ULL && probe_part_kill(fd, first_lba * 512ULL)) {
+                        if (!raw_read_exact(fd, ent_lba * 512ULL + (uint64_t)i * ent_sz, pe, 128u)) {
                             close(fd);
-                            return 2;
+                            return -1;
                         }
+                        int used = 0;
+                        for (uint32_t j = 0; j < 16u; j++) used |= pe[j];
+                        if (!used) continue;
+                        uint64_t first_lba = rd64_le(pe + 32);
+                        if (first_lba == 0ULL || first_lba > UINT64_MAX / 512ULL) {
+                            close(fd);
+                            return -1;
+                        }
+                        int result = probe_part_kill(fd, first_lba * 512ULL);
+                        if (result != 0) { close(fd); return result < 0 ? -1 : 2; }
+                        is_valid = 1;
                     }
                 }
             }
@@ -348,20 +367,20 @@ static int probe_raw_dev(const char *dev) {
                 uint32_t lba = rd32_le(pe + 8);
                 if (ptype != 0u && lba > 0u) {
                     any_part = 1;
-                    if (probe_part_kill(fd, (uint64_t)lba * 512ULL)) {
-                        close(fd);
-                        return 2;
-                    }
+                    int result = probe_part_kill(fd, (uint64_t)lba * 512ULL);
+                    if (result != 0) { close(fd); return result < 0 ? -1 : 2; }
+                    is_valid = 1;
                 }
             }
-            if (!any_part && scan_fat_root_kill(fd, 0ULL, lba0)) {
+            if (!any_part) {
+                int result = scan_fat_root_kill(fd, 0ULL, lba0);
                 close(fd);
-                return 2;
+                return result < 0 ? -1 : result ? 2 : 1;
             }
         }
     }
     close(fd);
-    return is_valid ? 1 : 0;
+    return is_valid;
 }
 
 static int probe_vfs_dir_kill(const char *path) {
@@ -387,6 +406,7 @@ static int run_sd_guard(const char *explicit_dev) {
         int r = probe_raw_dev(explicit_dev);
         if (r == 2) { write_str("SD_GUARD_KILL\n"); return 10; }
         if (r == 1) { write_str("SD_GUARD_OK\n"); return 0; }
+        if (r < 0) { write_str("SD_GUARD_ERROR\n"); return 12; }
         write_str("SD_GUARD_NO_CARD\n");
         return 11;
     }
@@ -405,11 +425,11 @@ static int run_sd_guard(const char *explicit_dev) {
         for (size_t i = 0; i < sizeof(vfs_dirs) / sizeof(vfs_dirs[0]); i++) {
             int r = probe_vfs_dir_kill(vfs_dirs[i]);
             if (r == 2) { write_str("SD_GUARD_KILL\n"); return 10; }
-            if (r == 1) saw_card = 1;
         }
         for (size_t i = 0; i < sizeof(raw_devs) / sizeof(raw_devs[0]); i++) {
             int r = probe_raw_dev(raw_devs[i]);
             if (r == 2) { write_str("SD_GUARD_KILL\n"); return 10; }
+            if (r < 0) { write_str("SD_GUARD_ERROR\n"); return 12; }
             if (r == 1) saw_card = 1;
         }
         if (saw_card) {
