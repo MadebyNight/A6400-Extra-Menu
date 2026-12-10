@@ -144,7 +144,10 @@ def build_backup_steps():
 
 def build_install_steps(has_hook, extra_entries):
     d = "/tmp_bt/v3c_up"
-    steps = []
+    steps = [
+        ": > /tmp/disable_hook && /bin/busybox sync",
+        "test -f /tmp/disable_hook",
+    ]
     if has_hook:
         steps.extend(atomic_copy_steps(f"{d}/new-autoexec.so", HOOK_CAMERA_PATH, "755"))
     for item in extra_entries:
@@ -154,11 +157,33 @@ def build_install_steps(has_hook, extra_entries):
     steps.extend(atomic_copy_steps(f"{d}/new-autoexec.sh", "/tmp/autoexec.sh", "755"))
     if has_hook:
         steps.extend([
-            f"echo {HOOK_CAMERA_PATH} > /etc/ld.so.preload.new",
+            "test ! -e /etc/ld.so.preload || test -f /etc/ld.so.preload",
+            "if test -e /etc/ld.so.preload; then /bin/busybox grep -v a6400-autoexec /etc/ld.so.preload || test $? = 1; fi > /etc/ld.so.preload.new",
+            f"echo {HOOK_CAMERA_PATH} >> /etc/ld.so.preload.new",
             "/bin/busybox chmod 644 /etc/ld.so.preload.new && /bin/busybox sync",
             "/bin/busybox mv /etc/ld.so.preload.new /etc/ld.so.preload && /bin/busybox sync",
         ])
-    steps.append("/bin/busybox rm -f /tmp/disable_hook && /bin/busybox sync")
+    return steps
+
+
+def finish_install(cam):
+    """Call only after every installed file and preload entry has been verified."""
+    must_cmd(cam, "/bin/busybox rm -f /tmp/disable_hook && /bin/busybox sync", "ENABLE_VERIFIED_INSTALL")
+    must_cmd(cam, "test ! -e /tmp/disable_hook", "VERIFY_INSTALL_ENABLED")
+
+
+def build_ram_load_steps():
+    """Load only the default-OFF photo module without installing startup files."""
+    stage = "/tmp_bt/v3c_up/once"
+    steps = ["test ! -e /tmp_bt/mlv2/core.bin && test ! -e /tmp_bt/mods/PhotoScope239.mod",
+             f"/bin/busybox mkdir -p {stage} /tmp_bt/mlv2 /tmp_bt/mods",
+             f"/bin/busybox tar -xzf /tmp_bt/v3c_up/new-boot.tar -C {stage}"]
+    for src, dst in (("core.bin", "mlv2/core.bin"), ("mlv2.req", "mlv2/mlv2.req"),
+                     ("mlv2_guard_compact.elf", "mlv2/guard"), ("PhotoScope239.mod", "mods/PhotoScope239.mod")):
+        steps.append(f"/bin/busybox cp {stage}/{src} /tmp_bt/{dst}")
+    steps.extend(["/bin/busybox chmod 700 /tmp_bt/mlv2/guard",
+                  "/tmp_bt/mlv2/guard check /tmp_bt/mlv2/mlv2.req",
+                  "/tmp_bt/mlv2/guard install /tmp_bt/mlv2/mlv2.req"])
     return steps
 
 
@@ -167,8 +192,11 @@ def build_rollback_steps():
     # (removing the file if empty, matching stock Sony) and remove all mod files
     # plus any .pre-v3c-backup copies created by previous upgrades (e.g. V3.9 -> V4.1).
     steps = [
-        "/bin/busybox grep -v a6400-autoexec /etc/ld.so.preload > /etc/ld.so.preload.tmp 2>/dev/null || true",
-        "test -s /etc/ld.so.preload.tmp && /bin/busybox mv /etc/ld.so.preload.tmp /etc/ld.so.preload || /bin/busybox rm -f /etc/ld.so.preload /etc/ld.so.preload.tmp",
+        ": > /tmp/disable_hook && /bin/busybox sync",
+        "test ! -e /etc/ld.so.preload || test -f /etc/ld.so.preload",
+        "if test -f /etc/ld.so.preload; then /bin/busybox grep -v a6400-autoexec /etc/ld.so.preload || test $? = 1; fi > /etc/ld.so.preload.tmp",
+        "if test -s /etc/ld.so.preload.tmp; then /bin/busybox mv /etc/ld.so.preload.tmp /etc/ld.so.preload; else /bin/busybox rm -f /etc/ld.so.preload /etc/ld.so.preload.tmp; fi",
+        "/bin/busybox sync",
         "/bin/busybox rm -f /etc/ld.so.preload.pre-v3c-backup",
     ]
     for path in (
@@ -489,6 +517,56 @@ def build_deploy_tgz(boot_sh, boot_tar, hook_bytes, extra_items):
     return tgz_bytes, hashlib.sha256(tgz_bytes).hexdigest()
 
 
+def read_package(pkg):
+    """Validate the local package before opening a camera connection."""
+    manifest = json.loads((pkg / "manifest.json").read_text(encoding="utf-8"))
+    boot_sh = pkg / "bootstrap-local.sh"
+    boot_tar = pkg / "persistent/a6400-film-boot-v15.tar"
+    script, bundle = boot_sh.read_bytes(), boot_tar.read_bytes()
+    if (hashlib.sha256(script).hexdigest() != manifest["bootstrap_sha256"] or
+            hashlib.sha256(bundle).hexdigest() != manifest["boot_tar_sha256"] or
+            len(bundle) != manifest["boot_tar_bytes"]):
+        raise ValueError("Local bootstrap or bundle integrity check failed")
+    known = {row["dest"]: row for row in manifest["artifacts"]}
+    if len(known) != len(manifest["artifacts"]):
+        raise ValueError("Duplicate artifact in package manifest")
+    entries = []
+    with tarfile.open(fileobj=io.BytesIO(bundle), mode="r:*") as archive:
+        for member in archive.getmembers():
+            if (not member.isfile() or member.name not in known or
+                    not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", member.name) or
+                    any(part in (".", "..") for part in member.name.split("/"))):
+                raise ValueError("Invalid bundle member")
+            row = known.pop(member.name)
+            if member.size != row["size"] or member.size > 16 * 1024 * 1024:
+                raise ValueError("Invalid bundle member size")
+            data = archive.extractfile(member).read()
+            if hashlib.sha256(data).hexdigest() != row["sha256"]:
+                raise ValueError("Bundle artifact integrity check failed")
+            entries.append((member.name, data))
+    if known or not entries:
+        raise ValueError("Bundle differs from its manifest")
+    extras = []
+    for row in manifest.get("extra_persistent_files", []):
+        name = row["camera_path"]
+        if (not re.fullmatch(r"/tmp/[A-Za-z0-9_.-]+", name) or
+                posixpath.basename(name) in (".", "..", "disable_hook", "autoexec.sh",
+                                             "a6400-film-boot-v15.tar")):
+            raise ValueError("Invalid extra persistent destination")
+        path = (pkg / row["local_path"]).resolve()
+        if not path.is_relative_to(pkg.resolve()) or path.is_symlink():
+            raise ValueError("Extra file escapes the package")
+        mode = str(row.get("mode", "644"))
+        data = path.read_bytes()
+        sha = hashlib.sha256(data).hexdigest()
+        if sha != row["sha256"] or mode not in ("644", "700", "755"):
+            raise ValueError("Invalid extra persistent file")
+        extras.append((path, posixpath.basename(name), sha, mode))
+    if len({row[1] for row in extras}) != len(extras):
+        raise ValueError("Duplicate persistent destination")
+    return manifest, boot_sh, boot_tar, entries, extras
+
+
 def detect_windows_usb_driver_hint():
     if sys.platform != "win32":
         return ""
@@ -545,9 +623,10 @@ def main():
         default="",
         help="Optional assembled ARM hook stub (.bin) to auto-patch camera /usr/lib/libAK8975.so on blank cameras",
     )
-    parser.add_argument("--rollback", action="store_true", help="Restore .pre-v3c-backup files or remove hook cleanly")
+    parser.add_argument("--rollback", action="store_true", help="Remove the A6400 startup hook and installed bundle")
     parser.add_argument("--diag", action="store_true", help="Collect camera diagnostics without modifying flash")
     parser.add_argument("--diag-out", default="", help="Optional output path for --diag report")
+    parser.add_argument("--ram-once", action="store_true", help="Experimental photo-only RAM load for this power session")
     parser.add_argument("-y", "--yes", action="store_true", help="Skip interactive confirmation prompts")
     serial_group = parser.add_mutually_exclusive_group()
     serial_group.add_argument(
@@ -570,6 +649,8 @@ def main():
 
     if args.rollback and args.diag:
         parser.error("Cannot combine --rollback and --diag")
+    if args.ram_once and (args.rollback or args.diag or args.install_hook or args.auto_hook_stub):
+        parser.error("--ram-once cannot install a startup hook or run rollback/diagnostics")
     if not args.rollback and not args.diag and not args.package_dir:
         parser.error("package_dir is required unless --rollback or --diag is specified")
 
@@ -654,9 +735,11 @@ def main():
         return
 
     pkg = Path(args.package_dir).resolve()
-    manifest = json.loads((pkg / "manifest.json").read_text())
-    boot_sh = pkg / "bootstrap-local.sh"
-    boot_tar = pkg / "persistent/a6400-film-boot-v15.tar"
+    manifest, boot_sh, boot_tar, entry_items, extra_items = read_package(pkg)
+    if args.ram_once:
+        photo = dict(entry_items).get("PhotoScope239.mod", b"")
+        if (len(photo) < 68 or photo[:8] != b"SMOD\x02\x00\x00\x00" or photo[8] & 8):
+            raise ValueError("RAM loading requires a default-OFF PhotoScope239 module")
     boot_sh_bytes = boot_sh.read_bytes()
     boot_tar_bytes = boot_tar.read_bytes()
     hook_path = Path(args.install_hook).resolve() if args.install_hook else None
@@ -664,24 +747,7 @@ def main():
     init_hook_sha = hashlib.sha256(init_hook_bytes).hexdigest() if init_hook_bytes is not None else ""
     stub_bytes = Path(args.auto_hook_stub).resolve().read_bytes() if args.auto_hook_stub else None
 
-    extra_items = []
-    extra_bytes_map = {}
-    for row in manifest.get("extra_persistent_files", []):
-        ep = pkg / row["local_path"]
-        data = ep.read_bytes()
-        sha = hashlib.sha256(data).hexdigest()
-        if sha != row["sha256"]:
-            raise RuntimeError(f"local extra file SHA mismatch: {ep}")
-        ename = posixpath.basename(row["camera_path"])
-        extra_items.append((ep, ename, sha, row.get("mode", "644")))
-        extra_bytes_map[ename] = data
-
-    entry_items = []
-    with tarfile.open(boot_tar, "r") as tf:
-        for m in tf.getmembers():
-            if m.isfile():
-                data = tf.extractfile(m).read()
-                entry_items.append((m.name, data))
+    extra_bytes_map = {name: path.read_bytes() for path, name, _, _ in extra_items}
 
     if not check_package_charo_notice(extra_items, assume_yes=args.yes):
         return
@@ -707,7 +773,7 @@ def main():
                 print(f"[*] 相機 busybox 未內建 base64，已自動切換為 {b64_mode} 編解碼模式", flush=True)
             hook_bytes = init_hook_bytes
             hook_sha = init_hook_sha
-            if hook_bytes is None:
+            if hook_bytes is None and not args.ram_once:
                 pre = must_cmd(cam, "/bin/busybox cat /etc/ld.so.preload 2>/dev/null || true", "CHECK_PRELOAD")
                 if HOOK_CAMERA_PATH in pre:
                     must_cmd(cam, f'/bin/busybox ls -la "{HOOK_CAMERA_PATH}"', "CHECK_HOOK_FILE")
@@ -724,10 +790,14 @@ def main():
 
             tgz_bytes, tgz_sha = build_deploy_tgz(boot_sh, boot_tar, hook_bytes, extra_items)
 
-            for idx, step in enumerate(build_backup_steps()):
-                must_cmd(cam, step, f"BACKUP_{idx}")
-
             b64 = base64.b64encode(tgz_bytes).decode("ascii")
+            if args.ram_once:
+                mounted = must_cmd(cam, "/bin/busybox cat /proc/mounts", "CHECK_RAM_MOUNT")
+                if not re.search(r"^\S+ /tmp_bt tmpfs ", mounted, re.MULTILINE):
+                    must_cmd(cam, "/bin/busybox mount -t tmpfs -o size=8192k tmpfs /tmp_bt", "MOUNT_RAM_ONLY")
+                mounted = must_cmd(cam, "/bin/busybox cat /proc/mounts", "VERIFY_RAM_MOUNT")
+                if not re.search(r"^\S+ /tmp_bt tmpfs ", mounted, re.MULTILINE):
+                    raise RuntimeError("RAM load requires a confirmed /tmp_bt tmpfs")
             must_cmd(cam, "/bin/busybox umount /tmp_bt/v3c_up 2>/dev/null || true", "UMOUNT_UP_DIR")
             must_cmd(cam, "/bin/busybox rm -rf /tmp_bt/v3c_up 2>/dev/null || true", "CLEAN_UP_DIR")
             _, mk_rc = run_cmd(cam, "/bin/busybox mkdir -p /tmp_bt/v3c_up 2>/dev/null")
@@ -785,7 +855,19 @@ def main():
                 verify_camera_file(cam, f"/tmp_bt/v3c_up/ex/{name}", exp_bytes, f"VERIFY_{name}", hash_algo)
                 must_cmd(cam, "/bin/busybox rm -rf /tmp_bt/v3c_up/ex", f"RMEX_{name}")
 
+            if args.ram_once:
+                for idx, step in enumerate(build_ram_load_steps()):
+                    must_cmd(cam, step, f"RAM_LOAD_{idx}", timeout=30.0)
+                print("V3_CLITE_RAM_ONCE_OK default_off=1 startup_files_installed=0", flush=True)
+                print("PhotoScope239 is available for this power session. A restart clears the RAM load.", flush=True)
+                deploy_ok = True
+                return
+
             extra_entries = [(ename, emode) for _, ename, _, emode in extra_items]
+            must_cmd(cam, ": > /tmp/disable_hook && /bin/busybox sync", "DISABLE_DURING_INSTALL")
+            must_cmd(cam, "test -f /tmp/disable_hook", "VERIFY_INSTALL_DISABLED")
+            for idx, step in enumerate(build_backup_steps()):
+                must_cmd(cam, step, f"BACKUP_{idx}")
             for idx, step in enumerate(build_install_steps(install_hook, extra_entries)):
                 must_cmd(cam, step, f"INSTALL_{idx}", timeout=20.0)
 
@@ -807,6 +889,7 @@ def main():
 
             must_cmd(cam, "/bin/busybox umount /tmp_bt/v3c_up 2>/dev/null || true", "UMOUNT_UP_STAGE")
             must_cmd(cam, "/bin/busybox rm -rf /tmp_bt/v3c_up && /bin/busybox sync", "CLEAN_UP_STAGE")
+            finish_install(cam)
             print(f"V3_CLITE_DEPLOY_OK package={manifest['package_id']} version=V4.1-SLEM-hany", flush=True)
             deploy_ok = True
         finally:

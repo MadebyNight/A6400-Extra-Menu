@@ -23,6 +23,15 @@ def run_smoke_test(root, meipass):
         raise RuntimeError("Missing bundled hook-stub.bin")
     if b0.get_backend() is None:
         raise RuntimeError("libusb0 backend (libusb0.dll) could not load")
+    install = deployer.build_install_steps(True, [])
+    if (not install[0].startswith(": > /tmp/disable_hook") or
+            any("rm -f /tmp/disable_hook" in step for step in install) or
+            any(step == "/bin/busybox rm -f /tmp/a6400-film-boot-v15.tar"
+                for step in deployer.build_backup_steps())):
+        raise RuntimeError("Bundled installer recovery checks failed")
+    if not callable(deployer.read_package) or not callable(deployer.finish_install):
+        raise RuntimeError("Bundled installer is missing package validation")
+    print("WIN_ONECLICK_RECOVERY_OK", flush=True)
     print("WIN_ONECLICK_SMOKE_OK", flush=True)
 
 
@@ -202,7 +211,9 @@ def main():
         sys.exit(1)
 
     argv = ["pmca_deploy_v3_clite.py", str(pkg_dir), "--safe-serial", "--yes"]
-    if hook_file.is_file():
+    if "--ram-once" in passthrough:
+        pass
+    elif hook_file.is_file():
         argv.extend(["--install-hook", str(hook_file)])
     elif stub_file is not None:
         argv.extend(["--auto-hook-stub", str(stub_file)])
@@ -217,7 +228,10 @@ def main():
         if windrv.ensure_service_driver(wdi_exe):
             time.sleep(2.0)
             rc = run_deployer_argv(argv)
-    if rc == 0:
+    if rc == 0 and "--ram-once" in passthrough:
+        print("照片模块已临时加载，默认关闭。保持本次供电，通过模组菜单开启“超宽幅”。重启会清除加载。", flush=True)
+        print("退出 USB 服务模式后的连续使用仍需真机确认。", flush=True)
+    elif rc == 0:
         print_bt_red_warning()
         print(
             "========================================================\n"

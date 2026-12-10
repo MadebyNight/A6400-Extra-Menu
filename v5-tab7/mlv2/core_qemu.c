@@ -630,7 +630,8 @@ static int parse_mod(const char *path, Mod *m) {
         }
         m->data_off = 68u + m->hook_count * 40u;
     } else if (ok && h2->magic == SMOD_MAGIC && h2->version == 2u && h2->hook_count <= SMOD_MAX_HOOKS &&
-               h2->code_size && !(h2->code_size & 3u) && h2->code_size + h2->bss_size <= 1024u * 1024u &&
+               h2->code_size && !(h2->code_size & 3u) && h2->code_size <= 1024u * 1024u &&
+               h2->bss_size <= 1024u * 1024u - h2->code_size &&
                (!h2->on_off || ((h2->on_off & 1u) && h2->on_off < h2->code_size)) &&
                (!h2->off_off || ((h2->off_off & 1u) && h2->off_off < h2->code_size))) {
         m->kind = KIND_V2;
@@ -646,7 +647,9 @@ static int parse_mod(const char *path, Mod *m) {
             SmodV2Hook hk;
             ok = ml_read(fd, &hk, sizeof(hk)) == (int)sizeof(hk) && hk.patch_size >= 1u &&
                  hk.patch_size <= SMOD_MAX_PATCH && hk.target_addr >= 0x00100000u &&
-                 (hk.fixup_off == SMOD_V2_NO_FIXUP || hk.fixup_off + 4u <= hk.patch_size);
+                 hk.target_addr <= 0xffffffffu - hk.patch_size &&
+                 (hk.fixup_off == SMOD_V2_NO_FIXUP ||
+                  (hk.patch_size >= 4u && hk.fixup_off <= hk.patch_size - 4u));
             if (!ok) break;
             m->hooks[i].target = hk.target_addr;
             m->hooks[i].size = hk.patch_size;

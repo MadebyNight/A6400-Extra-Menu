@@ -8,6 +8,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -127,8 +128,10 @@ class V5Tab7Tests(unittest.TestCase):
                     archive.addfile(entry, io.BytesIO(data))
                     artifacts.append({"dest": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
             tar_data = buffer.getvalue()
-            bootstrap = ('#!/bin/sh\nBUNDLE_SHA=old\nBUNDLE_BYTES=1\n'
-                         'if test "$LIBOBJ_REV" = "2019" || test "$LIBOBJ_REV" = "2021"; then\ntrue\nfi\n').encode()
+            bootstrap = packages.make_bootstrap_sh('old', hashlib.sha256(tar_data).hexdigest(),
+                                                    len(tar_data)).encode()
+            bootstrap = re.sub(rb'if test "\$LIBOBJ_REV" = "2019" && test -f "\$STAGE/(?:Photo|Movie)Scope.*?\nfi\n',
+                               b'', bootstrap, flags=re.DOTALL)
             (package / "persistent/a6400-film-boot-v15.tar").write_bytes(tar_data)
             (package / "bootstrap-local.sh").write_bytes(bootstrap)
             manifest = {"package_id": "old", "edition": "fixture", "artifacts": artifacts,
@@ -150,6 +153,17 @@ class V5Tab7Tests(unittest.TestCase):
                 self.assertEqual(archive.extractfile("FilmSimLUT.mod").read(), originals["FilmSimLUT.mod"])
                 self.assertEqual(archive.extractfile("PhotoScope239.mod").read(), module)
                 self.assertEqual(archive.extractfile("core.bin").read(), b"new core.bin")
+            (base / "a6400_win_deploy.exe").write_bytes(b"old installer")
+            with self.assertRaisesRegex(ValueError, "rebuilt recovery-checked installer"):
+                packages.build_photo_scope_update(base, build, root / "missing-installer")
+            installer = root / "a6400_win_deploy.exe"
+            installer.write_bytes(b"rebuilt installer")
+            cli = subprocess.run([sys.executable, str(V5_ROOT / "tools/build_v5_packages.py"),
+                                  "--photo-scope-base", str(base), "--photo-scope-build", str(build),
+                                  "--photo-scope-out", str(root / "cli-delivery"),
+                                  "--windows-installer", str(installer)], capture_output=True, text=True)
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            self.assertEqual((root / "cli-delivery/a6400_win_deploy.exe").read_bytes(), installer.read_bytes())
             self.assertEqual((package / "bootstrap-local.sh").read_bytes(), bootstrap)
             with self.assertRaises(ValueError):
                 packages.build_photo_scope_update(base, build, destination)
@@ -157,12 +171,12 @@ class V5Tab7Tests(unittest.TestCase):
             struct.pack_into("<I", auto_on, 8, struct.unpack_from("<I", auto_on, 8)[0] | 8)
             (build / "PhotoScope239.mod").write_bytes(auto_on)
             with self.assertRaisesRegex(ValueError, "default-OFF"):
-                packages.build_photo_scope_update(base, build, root / "auto-on")
+                packages.build_photo_scope_update(base, build, root / "auto-on", installer=installer)
             self.assertFalse((root / "auto-on").exists())
             (build / "PhotoScope239.mod").write_bytes(module)
             (package / "bootstrap-local.sh").write_bytes(bootstrap + b"# corrupted\n")
             with self.assertRaisesRegex(ValueError, "integrity"):
-                packages.build_photo_scope_update(base, build, root / "corrupt")
+                packages.build_photo_scope_update(base, build, root / "corrupt", installer=installer)
             self.assertFalse((root / "corrupt").exists())
 
     @unittest.skipUnless(shutil.which("sh"), "POSIX shell unavailable")

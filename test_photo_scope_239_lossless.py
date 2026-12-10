@@ -622,6 +622,99 @@ class LosslessCropTests(unittest.TestCase):
                 self.assertEqual(machine.reg_read(arm.UC_ARM_REG_SP), 0x50F000)
                 self.assertEqual(machine.reg_read(arm.UC_ARM_REG_R0), expected)
 
+    def test_loader_rejects_overflowing_headers_and_corrupted_code(self):
+        if not shutil.which('zig'):
+            self.skipTest('ARM compiler unavailable')
+        import importlib.util
+        import unicorn
+        from unicorn import arm_const as arm
+        from elftools.elf.elffile import ELFFile
+
+        spec = importlib.util.spec_from_file_location('scope_packer_bad', ROOT / 'v5-tab7/tools/pack_mod_v2.py')
+        packer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(packer)
+        root = Path(self.temporary.name)
+        wrapper = root / 'bad-module.c'
+        wrapper.write_text('#include "core_qemu.c"\n'
+                           'int validate_module(int load) { Mod m;\n'
+                           'if (!parse_mod("/module", &m)) return 1;\n'
+                           'return load ? load_code(&m) : 0; }\n')
+        output, object_file = root / 'bad-module.elf', root / 'bad-module.o'
+        subprocess.run(['zig', 'cc', '-target', 'thumb-linux-gnueabi', '-mcpu=cortex_a5-neon',
+                        '-mfloat-abi=softfp', '-mfpu=vfpv3-d16', '-Os', '-ffreestanding', '-fpie',
+                        '-fvisibility=hidden', '-Xclang', '-target-feature', '-Xclang', '+no-movt',
+                        '-fno-builtin', '-nostdlib', '-fno-stack-protector', '-fno-unwind-tables',
+                        '-fno-asynchronous-unwind-tables', '-I', str(ROOT / 'v5-tab7/mlv2'),
+                        '-I', str(ROOT / 'v5-tab7/mods'), '-c', str(wrapper), '-o', str(object_file)], check=True)
+        subprocess.run(['zig', 'ld.lld', '--build-id=none', '-e', 'validate_module',
+                        '-T', str(ROOT / 'v5-tab7/mlv2/core.ld'), str(object_file), '-o', str(output)], check=True)
+        with output.open('rb') as stream:
+            elf = ELFFile(stream)
+            code = elf.get_section_by_name('.text').data()
+            entry = next(s['st_value'] for s in elf.get_section_by_name('.symtab').iter_symbols()
+                         if s.name == 'validate_module')
+        valid = packer.pack_smod_v2('超宽幅', b'\x00\xbf' * 8, on_off=1, bss_size=8192)
+        variants = [('valid', valid, 0)]
+        for label, offset, value in (('huge-code', 44, 0xfffffffc), ('huge-bss', 52, 0xfffffff0)):
+            data = bytearray(valid)
+            struct.pack_into('<I', data, offset, value)
+            variants.append((label, bytes(data), 1))
+        variants.extend([('short-header', valid[:60], 1), ('short-code', valid[:-4], 5),
+                         ('bad-hash', valid[:-1] + bytes((valid[-1] ^ 1,)), 6)])
+        hook_module = packer.pack_smod_v2('超宽幅', b'\x00\xbf' * 8, on_off=1, bss_size=8192,
+                                         hooks=[(0x100000, bytes(16), bytes(16), 8)])
+        for label, offset, fmt, value in (('wrapping-hook', 68, '<I', 0xfffffffc),
+                                         ('oversized-fixup', 73, '<B', 14),
+                                         ('empty-hook', 72, '<B', 0),
+                                         ('outside-entry', 56, '<I', 17)):
+            data = bytearray(hook_module)
+            struct.pack_into(fmt, data, offset, value)
+            variants.append((label, bytes(data), 1))
+        variants.append(('short-hook', hook_module[:90], 1))
+        for label, payload, expected in variants:
+            with self.subTest(label=label):
+                machine = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_THUMB)
+                machine.mem_map(0x10000, 0x20000)
+                machine.mem_write(0x10000, code)
+                machine.mem_map(0x400000, 0x10000)
+                machine.mem_map(0x500000, 0x10000)
+                machine.mem_map(0x600000, 0x1000)
+                cursor = 0
+
+                def syscall(vm, _number, _data):
+                    nonlocal cursor
+                    number = vm.reg_read(arm.UC_ARM_REG_R7)
+                    registers = [vm.reg_read(getattr(arm, f'UC_ARM_REG_R{i}')) for i in range(3)]
+                    if number == 5:
+                        path = bytes(vm.mem_read(registers[0], 32)).split(b'\0')[0]
+                        cursor = 0
+                        result = 9 if path == b'/module' else 0xfffffffe
+                    elif number == 3:
+                        chunk = payload[cursor:cursor + registers[2]]
+                        if chunk:
+                            vm.mem_write(registers[1], chunk)
+                        cursor += len(chunk)
+                        result = len(chunk)
+                    elif number == 19:
+                        cursor = registers[1]
+                        result = cursor
+                    elif number == 192:
+                        self.assertLessEqual(registers[1], 1024 * 1024)
+                        result = 0x400000
+                    elif number in (6, 241, 242, 0xF0002):
+                        result = 0
+                    else:
+                        raise AssertionError(f'Unexpected syscall {number}')
+                    vm.reg_write(arm.UC_ARM_REG_R0, result)
+
+                machine.hook_add(unicorn.UC_HOOK_INTR, syscall)
+                machine.reg_write(arm.UC_ARM_REG_R0, 1)
+                machine.reg_write(arm.UC_ARM_REG_SP, 0x50F000)
+                machine.reg_write(arm.UC_ARM_REG_LR, 0x600001)
+                machine.emu_start(0x10000 + entry, 0x600000, count=2000000)
+                self.assertEqual(machine.reg_read(arm.UC_ARM_REG_PC), 0x600000)
+                self.assertEqual(machine.reg_read(arm.UC_ARM_REG_R0), expected)
+
 
 if __name__ == '__main__':
     unittest.main()
