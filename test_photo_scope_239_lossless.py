@@ -86,6 +86,27 @@ class LosslessCropTests(unittest.TestCase):
         self.assertTrue(inspect_guides(path, (106, 373), (10, 630))['visible'])
         self.assertFalse(inspect_guides(path)['visible'])
 
+    def test_capture_receipt_requires_every_file_and_matching_preview_geometry(self):
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from photo_scope_239_module_qemu import verify_outputs
+        finally:
+            sys.path.pop(0)
+        cropped = {'width': 6000, 'height': 2512, 'exif_size': [6000, 2512],
+                   'frame_sizes': [[6000, 2512], [1616, 676]], 'thumbnail_size': [160, 67],
+                   'preview_rgb_mae': [[1, 2, 3]]}
+        stock = {'width': 6000, 'height': 4000, 'exif_size': [6000, 4000],
+                 'frame_sizes': [[6000, 4000], [1616, 1080]], 'thumbnail_size': [160, 120],
+                 'preview_rgb_mae': [[1, 2, 3]]}
+        verify_outputs({'one': cropped, 'two': stock}, {'one': True, 'two': False})
+        with self.assertRaises(ValueError):
+            verify_outputs({'one': cropped}, {'one': True, 'two': False})
+        for change in ({'frame_sizes': [[6000, 2512], [1616, 1080]]},
+                       {'thumbnail_size': [160, 120]}, {'exif_size': [6000, 4000]},
+                       {'preview_rgb_mae': []}, {'preview_rgb_mae': [[1, 9, 3]]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify_outputs({'one': {**cropped, **change}}, {'one': True})
+
     def assert_pixels(self, source, output, result):
         from PIL import ImageChops
 
@@ -267,12 +288,17 @@ class LosslessCropTests(unittest.TestCase):
         source_addresses = (0x400000, 0x500000, 0x600000)
         expected_crop = self.crop(main)[2].crop
         scenarios = [('success', None, None), ('default-off', None, None),
+                     ('default-off-invalid-info', None, None),
                      ('raw-alias', None, None), ('jpeg-alias', None, None),
                      ('short-vma', None, None), ('readonly-vma', None, None),
+                     ('executable-vma', None, None),
                      ('malformed', None, None), ('null-info', None, None),
                      ('unmapped-info', None, None), ('unaligned-info', None, None),
                      ('short-info', None, None), ('unmapped-exif', None, None),
+                     ('unaligned-exif', None, None), ('exif-dimension-mismatch', None, None),
                      ('readonly-exif', None, None), ('unmapped-main', None, None),
+                     ('unaligned-main', None, None), ('wrapping-main', None, None),
+                     ('zero-main-size', None, None), ('oversized-main', None, None),
                      ('metadata-alias', None, None), ('raw-exif-alias', None, None),
                      ('maps-open-failure', None, None), ('maps-read-failure', None, None),
                      ('unsupported-library', None, None)]
@@ -289,7 +315,7 @@ class LosslessCropTests(unittest.TestCase):
                 machine.reg_write(arm.UC_ARM_REG_C1_C0_2, 0xF00000)
                 machine.reg_write(arm.UC_ARM_REG_FPEXC, 0x40000000)
                 bss = 0x10000 + symbols['__smod_bss']
-                machine.mem_write(bss, struct.pack('<I', scenario != 'default-off'))
+                machine.mem_write(bss, struct.pack('<I', not scenario.startswith('default-off')))
                 info_address, exif_address = 0x200000, 0x202000
                 info = bytearray(0xD48)
                 struct.pack_into('<I', info, 0, exif_address)
@@ -312,31 +338,47 @@ class LosslessCropTests(unittest.TestCase):
                     machine.mem_write(source_addresses[2] + 164, b'\xff\xc2')
                 elif scenario == 'unmapped-exif':
                     struct.pack_into('<I', info, 0, 0x300000)
+                elif scenario == 'unaligned-exif':
+                    struct.pack_into('<I', info, 0, exif_address + 1)
+                elif scenario == 'exif-dimension-mismatch':
+                    machine.mem_write(exif_address + 0x5C, struct.pack('<I', 161))
                 elif scenario == 'unmapped-main':
                     struct.pack_into('<I', info, 0x90, 0x300000)
+                elif scenario == 'unaligned-main':
+                    struct.pack_into('<I', info, 0x90, source_addresses[0] + 1)
+                elif scenario == 'wrapping-main':
+                    struct.pack_into('<I', info, 0x90, 0xFFFFF000)
+                elif scenario == 'zero-main-size':
+                    struct.pack_into('<I', info, 0x94, 0)
+                elif scenario == 'oversized-main':
+                    struct.pack_into('<I', info, 0x94, 0x2000001)
                 elif scenario == 'metadata-alias':
                     struct.pack_into('<I', info, 0xB0, exif_address)
                 elif scenario == 'raw-exif-alias':
                     struct.pack_into('<I', info, 0xC08, source_addresses[2])
                 machine.mem_write(info_address, bytes(info))
                 originals = [bytes(machine.mem_read(address, 0x20000)) for address in source_addresses]
+                original_exif = bytes(machine.mem_read(exif_address, 0x6C))
                 info_end = info_address + (0xC00 if scenario == 'short-info' else 0x20000)
                 if scenario == 'readonly-exif':
                     info_maps = (f'{info_address:08x}-{exif_address:08x} rw-p 00000000 00:00 0\n'
                                  f'{exif_address:08x}-{info_end:08x} r--p 00000000 00:00 0\n')
                 else:
                     info_maps = f'{info_address:08x}-{info_end:08x} rw-p 00000000 00:00 0\n'
+                permissions = {'readonly-vma': 'r--p', 'executable-vma': 'rwxp'}.get(scenario, 'rw-s')
                 maps = (info_maps + ''.join(f'{address:08x}-{address + (4096 if scenario == "short-vma" else 0x20000):08x} '
-                               f'{"r--p" if scenario == "readonly-vma" else "rw-s"} 00000000 00:00 0\n'
+                               f'{permissions} 00000000 00:00 0\n'
                                for address in source_addresses)).encode()
                 maps_cursor = 0
                 allocations = []
                 fixed = []
                 allocation_calls = []
+                syscalls = []
 
                 def syscall(vm, _number, _data):
                     nonlocal maps_cursor
                     number = vm.reg_read(arm.UC_ARM_REG_R7)
+                    syscalls.append(number)
                     registers = [vm.reg_read(getattr(arm, f'UC_ARM_REG_R{i}')) for i in range(6)]
                     if number == 192:
                         address, size = registers[:2]
@@ -393,7 +435,8 @@ class LosslessCropTests(unittest.TestCase):
                         machine.mem_write(info_address, bytes(info))
                         # OFF must finish an already-cropped file's second header pass.
                         machine.mem_write(bss, struct.pack('<I', 0))
-                    argument = {'null-info': 0, 'unmapped-info': 0x300000,
+                    argument = {'null-info': 0, 'default-off-invalid-info': 0,
+                                'unmapped-info': 0x300000,
                                 'unaligned-info': info_address + 1}.get(scenario, info_address)
                     machine.reg_write(arm.UC_ARM_REG_R0, argument)
                     machine.reg_write(arm.UC_ARM_REG_SP, 0x21F000)
@@ -420,11 +463,13 @@ class LosslessCropTests(unittest.TestCase):
                             self.assertEqual(cropped, expected)
                     else:
                         self.assertEqual(actual, bytes(info))
-                        self.assertEqual(struct.unpack('<I', machine.mem_read(exif_address + 0x60, 4))[0], 120)
+                        self.assertEqual(bytes(machine.mem_read(exif_address, 0x6C)), original_exif)
                         for address, data in zip(source_addresses, originals):
                             self.assertEqual(bytes(machine.mem_read(address, len(data))), data)
                         if scenario != 'mmap-failure':
                             self.assertEqual(fixed, [])
+                        if scenario.startswith('default-off'):
+                            self.assertEqual(syscalls, [])
 
         # Run the actual LCD worker against a captured native viewport layout.
         machine = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_THUMB)
