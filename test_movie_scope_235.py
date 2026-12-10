@@ -1,0 +1,357 @@
+"""Run the compiled movie marker extension on ARM with bounded native UI calls."""
+
+from pathlib import Path
+import os
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parent
+
+
+class MovieScopeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which('zig'):
+            raise unittest.SkipTest('ARM compiler unavailable')
+        from elftools.elf.elffile import ELFFile
+
+        cls.temporary = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.temporary.cleanup)
+        objects = []
+        for name in ('movie_scope_235.c', 'movie_scope_235_trampoline.S'):
+            output = Path(cls.temporary.name) / (name + '.o')
+            subprocess.run(['zig', 'cc', '-target', 'thumb-linux-gnueabi', '-mcpu=cortex_a5-neon',
+                            '-mfloat-abi=softfp', '-mfpu=vfpv3-d16', '-Os', '-ffreestanding',
+                            '-fno-builtin', '-nostdlib', '-fno-stack-protector', '-fno-unwind-tables',
+                            '-fno-asynchronous-unwind-tables', '-fpie', '-fvisibility=hidden',
+                            '-Wall', '-Wextra', '-Werror', '-c',
+                            str(ROOT / 'v5-tab7/mods' / name), '-o', str(output)], check=True)
+            objects.append(str(output))
+        elf_path = Path(cls.temporary.name) / 'movie.elf'
+        subprocess.run(['zig', 'ld.lld', '--build-id=none', '-T', str(ROOT / 'v5-tab7/mlv2/mod_v2.ld'),
+                        *objects, '-o', str(elf_path)], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        with elf_path.open('rb') as stream:
+            elf = ELFFile(stream)
+            cls.symbols = {s.name: s['st_value'] for s in elf.get_section_by_name('.symtab').iter_symbols()}
+            cls.code = elf.get_section_by_name('.text').data()
+
+    def machine(self):
+        import unicorn
+        from unicorn import arm_const as arm
+
+        vm = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_THUMB)
+        for address, size in ((0x10000, 0x10000), (0x200000, 0x20000), (0x300000, 0x30000),
+                              (0x400000, 0x10000), (0x800000, 0x10000), (0x631E000, 0x1000)):
+            vm.mem_map(address, size)
+        vm.mem_write(0x10000, self.code)
+        vm.reg_write(arm.UC_ARM_REG_C1_C0_2, 0xF00000)
+        vm.reg_write(arm.UC_ARM_REG_FPEXC, 0x40000000)
+        return vm
+
+    def call(self, vm, name, arguments=(), stack=b''):
+        from unicorn import arm_const as arm
+
+        for index, value in enumerate(arguments):
+            vm.reg_write(getattr(arm, f'UC_ARM_REG_R{index}'), value)
+        vm.mem_write(0x21F000, stack or bytes(16))
+        for index in range(4, 12):
+            vm.reg_write(getattr(arm, f'UC_ARM_REG_R{index}'), 0x70000000 + index)
+        vm.reg_write(arm.UC_ARM_REG_SP, 0x21F000)
+        vm.reg_write(arm.UC_ARM_REG_LR, 0x800001)
+        vm.emu_start((0x10000 + self.symbols[name]) | 1, 0x800000, count=5000000)
+        self.assertEqual(vm.reg_read(arm.UC_ARM_REG_PC), 0x800000)
+        self.assertEqual(vm.reg_read(arm.UC_ARM_REG_SP), 0x21F000)
+        self.assertEqual([vm.reg_read(getattr(arm, f'UC_ARM_REG_R{i}')) for i in range(4, 12)],
+                         [0x70000000 + i for i in range(4, 12)])
+
+    def test_three_states_preserve_native_inner_edges_and_restore_colors(self):
+        import unicorn
+        from unicorn import arm_const as arm
+
+        vm = self.machine()
+        bss = 0x10000 + self.symbols['__smod_bss']
+        widget, frame = 0x300000, 0x310000
+        lines = widget + 0xFB8
+        records = 0x400000
+        vm.mem_write(lines, struct.pack('<I', 0x320000))
+        vm.mem_write(0x320028, struct.pack('<I', 0x800101))
+        vm.mem_write(lines + 0x1E4, struct.pack('<I', records))
+        vm.mem_write(lines + 0x1EC, b'\x02')
+        colors = (b'\x11\x22\x33\x88', b'\x66\x77\x88\x99')
+        for index, color in enumerate(colors):
+            vm.mem_write(records + index * 44 + 34, color)
+        drawn, colored = [], []
+
+        def native(machine, address, _size, _data):
+            r = [machine.reg_read(getattr(arm, f'UC_ARM_REG_R{i}')) for i in range(4)]
+            if address == 0x631E054:
+                self.assertEqual(r[0], lines + 0x15C)
+                color = bytes(machine.mem_read(r[2], 4))
+                colored.append((r[1], color))
+                machine.mem_write(records + r[1] * 44 + 34, color)
+            elif address == (0x10000 + self.symbols['movie_scope_235_original_line']) & ~1:
+                width, height = struct.unpack('<2f', machine.mem_read(machine.reg_read(arm.UC_ARM_REG_SP), 8))
+                drawn.append((r[0], r[1], *struct.unpack('<2f', struct.pack('<2I', r[2], r[3])), width, height))
+            elif address == 0x800100:
+                machine.reg_write(arm.UC_ARM_REG_R0, struct.unpack('<I', struct.pack('<f', 480.0))[0])
+            else:
+                return
+            machine.reg_write(arm.UC_ARM_REG_PC, machine.reg_read(arm.UC_ARM_REG_LR))
+
+        vm.hook_add(unicorn.UC_HOOK_CODE, native)
+
+        def syscall(machine, _number, _data):
+            self.assertEqual(machine.reg_read(arm.UC_ARM_REG_R7), 5)
+            machine.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFFE)
+
+        vm.hook_add(unicorn.UC_HOOK_INTR, syscall)
+        for mode in (1, 0, 2, 1):
+            vm.mem_write(bss, bytes([mode, 0, 0, 0]) + struct.pack('<I', 1))
+            vm.mem_write(frame, b'\xA5' * 128)
+            self.call(vm, 'movie_scope_235_adjust', (widget, frame, 1))
+            locals_after = bytes(vm.mem_read(frame, 128))
+            expected = bytearray(b'\xA5' * 128)
+            if mode < 2:
+                expected[0x47], expected[0x45] = 1, 7
+            self.assertEqual(locals_after, bytes(expected))
+            for index, y in enumerate((110.0, 366.0)):
+                coords = struct.unpack('<2I', struct.pack('<2f', 32.0, y))
+                self.call(vm, 'movie_scope_235_line', (lines, index, *coords), struct.pack('<2f', 576.0, 4.0))
+                expected_y = 0.0 if mode == 1 and index == 0 else y
+                expected_height = (y + 4 if index == 0 else 480 - y) if mode == 1 else 4.0
+                self.assertEqual(drawn[-1], (lines, index, 32.0, expected_y, 576.0, expected_height))
+            if mode != 1:
+                self.assertEqual([bytes(vm.mem_read(records + i * 44 + 34, 4)) for i in range(2)], list(colors))
+            else:
+                self.assertEqual([bytes(vm.mem_read(records + i * 44 + 34, 4)) for i in range(2)], [b'\0\0\0\xff'] * 2)
+            self.call(vm, 'movie_scope_235_finished')
+            self.assertEqual(struct.unpack('<I', vm.mem_read(bss + 8, 4))[0], 0)
+        # Photo/overlay contexts retain every original setting and line size.
+        vm.mem_write(frame, b'\xA5' * 128)
+        self.call(vm, 'movie_scope_235_adjust', (widget, frame, 0))
+        self.assertEqual(bytes(vm.mem_read(frame, 128)), b'\xA5' * 128)
+
+    def test_unknown_libraries_stay_in_passthrough(self):
+        import unicorn
+        from unicorn import arm_const as arm
+
+        vm = self.machine()
+        bss = 0x10000 + self.symbols['__smod_bss']
+        vm.mem_write(bss, bytes([1, 0, 0, 0]))
+
+        def syscall(machine, _number, _data):
+            self.assertEqual(machine.reg_read(arm.UC_ARM_REG_R7), 5)
+            machine.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFFE)
+
+        vm.hook_add(unicorn.UC_HOOK_INTR, syscall)
+        self.call(vm, 'movie_scope_235_life', (3,))
+        self.assertEqual(bytes(vm.mem_read(bss, 8)), bytes([2]) + bytes(7))
+        # Unsupported builds must return without reading an unknown widget.
+        vm.mem_write(0x310000, b'\xA5' * 128)
+        self.call(vm, 'movie_scope_235_adjust', (0x90000000, 0x310000, 1))
+        self.assertEqual(bytes(vm.mem_read(0x310000, 128)), b'\xA5' * 128)
+
+    def test_saved_modes_and_invalid_configs_use_the_real_lifecycle(self):
+        root = os.environ.get('A6400_SCOPE_FIRMWARE_ROOT')
+        if not root:
+            self.skipTest('Original firmware unavailable')
+        import unicorn
+        from unicorn import arm_const as arm
+
+        libdir = Path(root) / '0700_part_image/dev/nflasha15_unpacked/lib'
+        libraries = {f'/usr/lib/{name}': (libdir / name).read_bytes()
+                     for name in ('libObj.so', 'viewUnified2.so')}
+        for saved, expected in ((None, 2), (b'', 2), (b'MS23', 2), (b'BAD!\x01', 2),
+                                (b'MS23\xff', 2), (b'MS23\x01extra', 2),
+                                (b'MS23\x00', 0), (b'MS23\x01', 1), (b'MS23\x02', 2)):
+            with self.subTest(saved=saved):
+                vm = self.machine()
+                opened, written = {}, {}
+
+                def syscall(machine, _number, _data):
+                    number = machine.reg_read(arm.UC_ARM_REG_R7)
+                    r = [machine.reg_read(getattr(arm, f'UC_ARM_REG_R{i}')) for i in range(3)]
+                    result = 0
+                    if number == 5:
+                        path = bytes(machine.mem_read(r[0], 128)).split(b'\0')[0].decode()
+                        data = saved if path.endswith('.cfg') else libraries.get(path)
+                        if r[1] & 1:
+                            result = 30 + len(opened)
+                            opened[result] = [path, b'', 0]
+                            written[path] = bytearray()
+                        elif data is None:
+                            result = -2
+                        else:
+                            result = 3 + len(opened)
+                            opened[result] = [path, data, 0]
+                    elif number == 19:
+                        entry = opened[r[0]]
+                        entry[2] = len(entry[1]) if r[2] == 2 else r[1]
+                        result = entry[2]
+                    elif number == 3:
+                        entry = opened[r[0]]
+                        chunk = entry[1][entry[2]:entry[2] + r[2]]
+                        machine.mem_write(r[1], chunk)
+                        entry[2] += len(chunk)
+                        result = len(chunk)
+                    elif number == 4:
+                        written[opened[r[0]][0]].extend(machine.mem_read(r[1], r[2]))
+                        result = r[2]
+                    elif number != 6:
+                        raise AssertionError(number)
+                    machine.reg_write(arm.UC_ARM_REG_R0, result & 0xFFFFFFFF)
+
+                vm.hook_add(unicorn.UC_HOOK_INTR, syscall)
+                bss = 0x10000 + self.symbols['__smod_bss']
+                self.call(vm, 'movie_scope_235_life', (3,))
+                self.assertEqual(bytes(vm.mem_read(bss, 8)), bytes([expected, 0, 0, 0, 1, 0, 0, 0]))
+                self.assertNotIn('/tmp/a6400-movie-scope.cfg', written)
+                for mode in (0, 1, 2):
+                    vm.mem_write(bss, bytes([mode]))
+                    self.call(vm, 'movie_scope_235_life', (2,))
+                    self.assertEqual(written['/tmp/a6400-movie-scope.cfg'], b'MS23' + bytes([mode]))
+                vm.mem_write(bss, b'\x01')
+                self.call(vm, 'movie_scope_235_life', (0,))
+                self.assertEqual(written['/tmp/a6400-movie-scope.cfg'], b'MS23\x02')
+
+    def test_native_hook_windows_and_update_trampoline_preserve_the_call(self):
+        root = os.environ.get('A6400_SCOPE_FIRMWARE_ROOT')
+        if not root:
+            self.skipTest('Original firmware unavailable')
+        import unicorn
+        from unicorn import arm_const as arm
+
+        libdir = Path(root) / '0700_part_image/dev/nflasha15_unpacked/lib'
+        view = (libdir / 'viewUnified2.so').read_bytes()
+        obj = (libdir / 'libObj.so').read_bytes()
+        self.assertEqual(view[0x53A4B4:0x53A4C0].hex(), '2de9f04395b002af05460e46')
+        self.assertEqual(view[0x53A648:0x53A654].hex(), '05f5445393f858002bf05cff')
+        self.assertEqual(obj[0x41B1E4:0x41B1F0].hex(), 'f0b52ded028b83b000af0446')
+        vm = self.machine()
+        vm.mem_map(0x15B20000, 0x1000)
+        reached = []
+
+        def native(machine, address, _size, _data):
+            if address != 0x15B204C0:
+                return
+            # Execute the actual trampoline prologue before replacing the
+            # remainder of the stock update with its ABI-equivalent return.
+            reached.append(address)
+            sp = machine.reg_read(arm.UC_ARM_REG_SP)
+            self.assertEqual(sp & 7, 0)
+            self.assertEqual(machine.reg_read(arm.UC_ARM_REG_R5), 0x300000)
+            self.assertEqual(machine.reg_read(arm.UC_ARM_REG_R6), 0x310000)
+            saved = struct.unpack('<7I', machine.mem_read(sp + 0x54, 28))
+            for index, value in zip(range(4, 10), saved):
+                machine.reg_write(getattr(arm, f'UC_ARM_REG_R{index}'), value)
+            machine.reg_write(arm.UC_ARM_REG_SP, sp + 0x54 + 28)
+            machine.reg_write(arm.UC_ARM_REG_R0, 0x12345678)
+            machine.reg_write(arm.UC_ARM_REG_PC, saved[-1])
+
+        vm.hook_add(unicorn.UC_HOOK_CODE, native)
+        self.call(vm, 'movie_scope_235_update', (0x300000, 0x310000))
+        self.assertEqual(reached, [0x15B204C0])
+        self.assertEqual(vm.reg_read(arm.UC_ARM_REG_R0), 0x12345678)
+
+    def test_native_235_marker_uses_the_original_horizontal_bounds(self):
+        root = os.environ.get('A6400_SCOPE_FIRMWARE_ROOT')
+        if not root:
+            self.skipTest('Original firmware unavailable')
+        import unicorn
+        from unicorn import arm_const as arm
+
+        data = (Path(root) / '0700_part_image/dev/nflasha15_unpacked/lib/viewUnified2.so').read_bytes()
+        # The original horizontal marker drawer publishes y=110 and y=366 for
+        # a 480-high canvas retaining 260 lines. Its lower edge is y+4.
+        self.assertEqual(data[0x565E60:0x565E6A].hex(), 'f0b52ded048b85b002af')
+        vm = self.machine()
+        # Use the original virtual addresses because literal data are PC relative.
+        vm.mem_map(0x560000, 0x10000)
+        vm.mem_write(0x565E60, data[0x565E60:0x565F54])
+        vm.mem_map(0x150000, 0x6000)
+        widget, table = 0x300000, 0x320000
+        vm.mem_write(widget, struct.pack('<I', table))
+        vm.mem_write(table + 0x24, struct.pack('<2I', 0x800101, 0x800105))
+        native_lines = []
+
+        def native(machine, address, _size, _data):
+            if address in (0x800100, 0x800104):
+                value = 640.0 if address == 0x800100 else 480.0
+                machine.reg_write(arm.UC_ARM_REG_R0, struct.unpack('<I', struct.pack('<f', value))[0])
+            elif address == 0x153A80:
+                machine.mem_write(machine.reg_read(arm.UC_ARM_REG_R0), bytes(8))
+            elif address == 0x565C00:
+                machine.reg_write(arm.UC_ARM_REG_R0, 1)
+            elif address == 0x155CC4:
+                r = [machine.reg_read(getattr(arm, f'UC_ARM_REG_R{i}')) for i in range(4)]
+                xy = struct.unpack('<2f', struct.pack('<2I', *r[2:]))
+                wh = struct.unpack('<2f', machine.mem_read(machine.reg_read(arm.UC_ARM_REG_SP), 8))
+                native_lines.append((r[1], *xy, *wh))
+            else:
+                return
+            machine.reg_write(arm.UC_ARM_REG_PC, machine.reg_read(arm.UC_ARM_REG_LR))
+
+        vm.hook_add(unicorn.UC_HOOK_CODE, native)
+        # The rear LCD's logical pixels are displayed on a 16:9 panel.
+        # Native 364-high LCD and 260-high EVF bounds therefore differ.
+        for height, top, bottom in ((260.0, 110.0, 366.0), (364.0, 58.0, 418.0)):
+            with self.subTest(height=height):
+                native_lines.clear()
+                vm.mem_write(widget + 0x1E4, struct.pack('<3f', 4.0, 640.0, height))
+                vm.reg_write(arm.UC_ARM_REG_R0, widget)
+                vm.reg_write(arm.UC_ARM_REG_SP, 0x21F000)
+                vm.reg_write(arm.UC_ARM_REG_LR, 0x800001)
+                vm.emu_start(0x565E61, 0x800000, count=10000)
+                self.assertEqual(vm.reg_read(arm.UC_ARM_REG_PC), 0x800000)
+                self.assertEqual(native_lines, [(0, 0.0, top, 640.0, 4.0),
+                                                (1, 0.0, bottom, 640.0, 4.0)])
+
+    def test_native_aspect_seven_selects_lcd_and_evf_dimensions(self):
+        root = os.environ.get('A6400_SCOPE_FIRMWARE_ROOT')
+        if not root:
+            self.skipTest('Original firmware unavailable')
+        import unicorn
+        from unicorn import arm_const as arm
+
+        data = (Path(root) / '0700_part_image/dev/nflasha15_unpacked/lib/viewUnified2.so').read_bytes()
+        for panel_169, widget_169, expected_height in ((0, 0, 260.0), (1, 0, 260.0), (1, 1, 364.0)):
+            with self.subTest(panel_169=panel_169, widget_169=widget_169):
+                vm = self.machine()
+                vm.mem_map(0x15B20000, 0x1000)
+                vm.mem_write(0x15B2079E, data[0x53A79E:0x53AA90])
+                vm.mem_map(0x15738000, 0x1000)
+                vm.mem_map(0x15B4C000, 0x1000)
+                vm.mem_write(0x303158, bytes([widget_169]))
+                vm.mem_write(0x310045, b'\x07')
+                bounds = []
+
+                def native(machine, address, _size, _data):
+                    if address == 0x157387EC:
+                        machine.reg_write(arm.UC_ARM_REG_R0, panel_169)
+                    elif address == 0x15B4C356:
+                        self.assertEqual(machine.reg_read(arm.UC_ARM_REG_R0), 0x300DB8)
+                        bits = [machine.reg_read(getattr(arm, f'UC_ARM_REG_R{i}')) for i in (1, 2)]
+                        bounds.append(struct.unpack('<2f', struct.pack('<2I', *bits)))
+                    elif address == 0x15B4C254:
+                        self.assertEqual(machine.reg_read(arm.UC_ARM_REG_R1), 3)
+                        machine.emu_stop()
+                        return
+                    else:
+                        return
+                    machine.reg_write(arm.UC_ARM_REG_PC, machine.reg_read(arm.UC_ARM_REG_LR))
+
+                vm.hook_add(unicorn.UC_HOOK_CODE, native)
+                vm.reg_write(arm.UC_ARM_REG_R5, 0x300000)
+                vm.reg_write(arm.UC_ARM_REG_R7, 0x310000)
+                vm.reg_write(arm.UC_ARM_REG_SP, 0x21F000)
+                vm.emu_start(0x15B2079F, 0x800000, count=10000)
+                self.assertEqual(bounds, [(640.0, expected_height)])
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -95,6 +95,10 @@ def run(args):
             if not args.menu_check:
                 struct.pack_into('<I', fixture, 8, flags | 8)
             module.write_bytes(fixture)
+            modules = [module]
+            if args.with_movie:
+                modules.append(args.build_dir / 'MovieScope235.mod')
+                report['movie_module_sha256'] = hashlib.sha256(modules[-1].read_bytes()).hexdigest()
             report['module_sha256'] = hashlib.sha256(original).hexdigest()
             report['fixture_sha256'] = hashlib.sha256(fixture).hexdigest()
             report['fixture_auto_on'] = not args.menu_check
@@ -172,9 +176,11 @@ def run(args):
                     def toggle_menu(tag):
                         nonlocal menu_visited
                         rear, _ = packaged.load_frontends()
-                        # Sony remembers the selected tab after the first menu toggle.
+                        # Sony remembers the tab, while core rebuilds its rows at index 1.
                         keys = ('menu', 'center') if menu_visited else (
                             'menu', 'disp', 'drive', 'exposure', 'center')
+                        if args.with_movie:
+                            keys = (*keys[:-1], 'exposure', keys[-1])
                         for index, name in enumerate(keys):
                             session.qmp.command('send-key', keys=[{'type': 'qcode', 'data': rear.KEYS[name]}],
                                                 **{'hold-time': 120})
@@ -203,7 +209,7 @@ def run(args):
                             screenshot(f'raw-menu-{index}')
                     if args.menu_check:
                         rear, moddev = packaged.load_frontends()
-                        dev = moddev.ModDev(session.console, session.loader, [module],
+                        dev = moddev.ModDev(session.console, session.loader, modules,
                                            nudge=lambda: rear.press_control(session.qmp, 'menu'),
                                            staged=session.staged)
                         dev.wait_menu(240)
@@ -219,8 +225,14 @@ def run(args):
                         }
                         if not report['loader']['core_load']:
                             raise RuntimeError('Mod Loader did not list the delivery module')
-                        if report['loader']['mod_on'] or report['loader']['auto_on']:
+                        if not args.with_movie and (report['loader']['mod_on'] or report['loader']['auto_on']):
                             raise RuntimeError('Delivery module unexpectedly enabled itself')
+                        if args.with_movie:
+                            report['movie_default_status'] = session.sh('cat /tmp_bt/mods/movie_scope_235.state')
+                            if [int(value, 16) for value in report['movie_default_status'].split()[:2]] != [2, 1]:
+                                raise RuntimeError('Companion movie module was not verified and OFF')
+                            if 'enabled' in session.sh('cat /tmp_bt/mods/photo_scope_239.log 2>/dev/null'):
+                                raise RuntimeError('Photo module unexpectedly enabled itself')
                         session.press('menu', settle=0)
                         wait_guest(3)
                         screenshot('default-off')
@@ -330,7 +342,7 @@ def run(args):
                         session.sh('dmesg -n 1')
                         wait_guest(12)
                         rear, moddev = packaged.load_frontends()
-                        dev = moddev.ModDev(session.console, session.loader, [module],
+                        dev = moddev.ModDev(session.console, session.loader, modules,
                                            nudge=lambda: rear.press_control(session.qmp, 'menu'),
                                            staged=session.staged)
                         dev.wait_menu(240)
@@ -339,8 +351,14 @@ def run(args):
                         wait_guest(5)
                         loader_log = session.sh('cat /tmp_bt/mods/mod_loader.log')
                         report['cold_boot']['loader_log'] = loader_log
-                        if 'core_load' not in loader_log or 'mod_on' in loader_log or 'auto_on' in loader_log:
+                        if ('core_load' not in loader_log or
+                                (not args.with_movie and ('mod_on' in loader_log or 'auto_on' in loader_log))):
                             raise RuntimeError('Cold-boot delivery module did not remain OFF')
+                        if args.with_movie:
+                            movie_status = session.sh('cat /tmp_bt/mods/movie_scope_235.state')
+                            report['cold_boot']['movie_status'] = movie_status
+                            if [int(value, 16) for value in movie_status.split()[:2]] != [2, 1]:
+                                raise RuntimeError('Cold-boot companion movie module did not remain OFF')
                         session.press('menu', settle=0)
                         wait_guest(3)
                         screenshot('cold-boot-default-off')
@@ -424,12 +442,16 @@ def main():
                         help='Inspect cropped playback, absence of guides and return to photo view')
     parser.add_argument('--menu-check', action='store_true',
                         help='Keep the exact delivery SMOD and enable it through MENU from default OFF')
+    parser.add_argument('--with-movie', action='store_true',
+                        help='Load MovieScope235 alongside the default-OFF photo module')
     parser.add_argument('--cold-boot-check', action='store_true',
                         help='After ending ON, cold boot a fresh guest and verify default OFF plus a stock photo')
     parser.add_argument('--timeout', type=float, default=300)
     args = parser.parse_args()
     if args.cold_boot_check and (not args.menu_check or args.raw_only):
         parser.error('--cold-boot-check requires --menu-check and JPEG output')
+    if args.with_movie and not args.menu_check:
+        parser.error('--with-movie requires --menu-check')
     return run(args)
 
 
