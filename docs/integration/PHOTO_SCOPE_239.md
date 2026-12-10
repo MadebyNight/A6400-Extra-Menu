@@ -10,6 +10,8 @@
 
 **`PhotoScope239.mod` 已接入正常 Mod Loader v2，中文菜单名称为「超宽幅」，默认关闭。固定 QEMU 中的单 JPEG、RAW+JPEG 两次先后单张拍摄、纯 RAW 单张、菜单关闭后的原厂恢复，以及 LCD/EVF 参考线切换已通过离线验收。L 24M 主图/EXIF 为 `6000×2512`，screennail 为 `1616×676`，小缩略图为 `160×67`，RAW 保留 `6048×4024` 及 `1616×1080` 全幅预览。支持身份限定为 2019 / 8.2.5.7。真机像素、性能、回放、连拍、对焦/触控与 LUT 效果仍待实测，因此 Issue 的真机验收仍未完成。**
 
+当前安全验证版本采用照片 r4 与照片/视频组合 r2，包含安装失败保护、新 Windows exe、SD 扫描失败拒绝和加载器输入校验。最终包的七次持久启动、RAM 加载/冷启动与实际 guest 内核内存失败已通过，详情见[安装恢复与内核内存验证](#安装恢复与内核内存验证2026-12-10)。原 r3 与组合 r1 的记录保留为历史版本。
+
 前期原厂 YC 自定义裁切入口的连续拍摄实验出现斜向色条，错误文件头声明 `6000` 宽，码流却对应 `5920` 宽。该入口的时序原因仍未修复。2026-12-09 已实现编码后、写入前的 MCU 行无损裁切，使用原厂完整尺寸 JPEG 作为输入，在相机进程内完成裁切，再由原厂封装器写卡。该模块已取得连续出片通过记录，见下方最新验收表。
 
 ## 固定输入
@@ -388,13 +390,14 @@
 
 运行时裁切与开关状态位于 RAM。完整安装器会持久写入 `/etc/a6400-autoexec.so`、`/etc/ld.so.preload`、`/tmp/autoexec.sh` 和 bundle，真实机身的 `/tmp` 是 flash 配置区。因此完整安装不能描述为仅修改 RAM。
 
-可从现有 v5.4.2 完整安装目录生成照片更新包。脚本验证原包 manifest、bootstrap 和每个 archive 文件的摘要，保留其他模块、安装器与驱动文件，替换成配套的 core、guard、请求及默认关闭的「超宽幅」。已存在的输出目录、损坏的基础包和 auto-on 照片模块均拒绝。
+可从现有 v5.4.2 完整安装目录生成照片更新包。脚本验证原包 manifest、bootstrap 和每个 archive 文件的摘要，保留其他模块和驱动文件，更新安装器、SD helper、core、guard、请求及默认关闭的「超宽幅」。Windows 基础包必须提供重新构建的安装器。已存在的输出目录、损坏的基础包和 auto-on 照片模块均拒绝。
 
 ```sh
 python3 v5-tab7/tools/build_v5_packages.py \
   --photo-scope-base /inputs/A6400-Tab7-LUT-3Sound-Win-NoWSL \
   --photo-scope-build /reports/photo-build \
-  --photo-scope-out /reports/A6400-PhotoScope239-Win-NoWSL
+  --photo-scope-out /reports/A6400-PhotoScope239-Win-NoWSL \
+  --windows-installer /inputs/rebuilt/a6400_win_deploy.exe
 ```
 
 基础包、原厂固件和缓存只作为本地输入。提交与 PR 不包含原厂固件。现有完整文件解码、合成 RAW 比对、LUT 共存及本轮安全回放，仍不能替代真实相机的回放、视野、性能、内存压力、连拍和 AF/触控验收。
@@ -492,7 +495,60 @@ ninja -C /opt/qemu/build -j 2 qemu-system-arm
 - Sony 官方存储卡说明提到反复拍摄、删除造成碎片可能中断视频，以及访问指示灯亮时断电、拔卡等可能损坏数据。当前检索没有找到官方将正常录制后的 `0` 字节文件列为 ILCE-6400 固有行为的说明。[Sony 存储卡说明](https://helpguide.sony.net/ilc/1810/v1/en/contents/TP0002264742.html)
 - 社区的视频修复项目中有明确标注 A6400 的报告，涉及有大量数据的截断文件，回复者提到录到电池耗尽。该公开记录可供查询，但未建立本地原厂 QEMU 的 `0` 字节 MP4 的相同原因。当前检索没有取得 A6400 在正常条件下必现纯 RAW 第二张超时的社区证据。[A6400 视频修复报告](https://github.com/anthwlock/untrunc/issues/235#issuecomment-3091288242)
 
-PR #4 跟踪照片 2.39:1，包括 `PhotoScope239.mod`、菜单、默认关闭、裁切和离线测试。视频 2.35:1 的 `MovieScope235.mod` 已提交至依赖照片分支的草稿 PR #5，三态菜单及短片离线对照通过。照片 r3 包用于先行照片首测，后续组合包同时提供两个构图模块及基础 v5.4.2 已有的 Cine422。真实机身照片和视频验收分别由 Issue #2 和 #3 跟踪。[PR #4](https://github.com/MadebyNight/A6400-Extra-Menu/pull/4) · [PR #5](https://github.com/MadebyNight/A6400-Extra-Menu/pull/5) · [Issue #3](https://github.com/MadebyNight/A6400-Extra-Menu/issues/3)
+PR #4 跟踪照片 2.39:1，包括 `PhotoScope239.mod`、菜单、默认关闭、裁切和离线测试。视频 2.35:1 的 `MovieScope235.mod` 已提交至依赖照片分支的草稿 PR #5，三态菜单及短片离线对照通过。当前照片 r4 包用于先行照片首测，组合 r2 包同时提供两个构图模块及基础 v5.4.2 已有的 Cine422。真实机身照片和视频验收分别由 Issue #2 和 #3 跟踪。[PR #4](https://github.com/MadebyNight/A6400-Extra-Menu/pull/4) · [PR #5](https://github.com/MadebyNight/A6400-Extra-Menu/pull/5) · [Issue #3](https://github.com/MadebyNight/A6400-Extra-Menu/issues/3)
+
+## 安装恢复与内核内存验证（2026-12-10）
+
+安全修复源码提交为主工作区 `c2b6e77`。照片算法和 `PhotoScope239.mod` 继续使用已验收的 `7,148` 字节产物，SHA-256 为 `4989d842ba67d824319eaa3c7142d6a27263bdb05c9641365433a1c0cf2fb1e2`。本轮加强安装器、启动链、SD helper 和加载器边界，并补充以下验证。
+
+| 入口 | 修复与检查 |
+| --- | --- |
+| 安装与升级 | 上传和初步校验期间保留旧 bundle。持久变更前写入并同步禁用文件，全部 FINAL 校验和清理完成后才解禁。安装中断、命令失败与 ENOSPC 保留禁用状态，重新运行可恢复 |
+| 本地包读取 | 连接前校验 bootstrap、bundle、成员长度及 SHA-256，拒绝重复、目录穿越、符号链接和非法额外持久目的地 |
+| SD 保护 | 仅完整扫描成功才注入。无卡返回 11，禁用文件返回 10，格式、读取及扫描上限错误返回 12。GPT 扫描最多 128 项，超出上限拒绝，并检查表地址回绕和后续读取失败 |
+| boot.guard | 先写入临时文件、同步、读回、rename，再同步读回。任一步失败均停止注入。连续两次未完成的注入尝试后，第三次跳过。损坏 guard 停止注入 |
+| SMOD v2 | code/bss 长度使用减法避免整数溢出，检查 Hook 目标与 fixup 边界。实际 ARM core 覆盖 11 类有效或损坏输入 |
+| 回滚 | 先禁用，移除本项目 preload 项并同步后再清理安装文件，保留其他 preload 条目。帮助文字与实际清理行为已对齐 |
+| RAM 临时加载 | `--ram-once` 确认 `/tmp_bt` 为 tmpfs，只加载默认关闭照片模块，拒绝覆盖已有 core/照片模块。冷启动清除临时文件，不创建持久启动入口 |
+
+| 报告，均位于 `artifacts/test-reports` | 实际结果 |
+| --- | --- |
+| `photo-scope-repeat-20261210-168` | 原始默认关闭模块，菜单开启后 12 张 JPEG 完整检查通过，菜单关闭后第 13 张恢复原厂。覆盖八条记录缓存回环，使用该报告记录的旧 core |
+| `scope-safety-build-20261210-201` | 完整 Tab 7 构建通过，照片、视频、core、请求与 guard 和 193/194 逐字节相同，SD helper 包含新增 GPT 检查 |
+| `photo-scope-ram-final-20261210-199` | 最终 core 与原始照片模块经真实 RAM 加载步骤通过，默认关闭、菜单启停、两张 RAW+JPEG、LCD/EVF、关闭后的原厂照片、再次开启及冷启动通过。`ram_startup_files_absent=true`、`ram_cleared_before_reload=true`，重载后仍默认关闭，三份合成 RAW 样本区摘要相同 |
+| `scope-persistent-final-20261210-205` | 组合 r2 原始包在同一持久 eMMC overlay 连续七次启动通过，依次为安装、无卡、SD 禁用文件、损坏 bundle、正常启用且照片默认关闭、持久禁用、回滚后重启 |
+| 同报告 install 阶段四个 `KERNEL_OK` | 独立 freestanding ARM 进程执行实际 guest 内核 mmap/MAP_FIXED，以 RLIMIT_AS 触发三种申请失败。正常及失败均核对 payload、padding、EXIF、压力区和临时映射释放。未附加 im.elf |
+| `scope-safety-regression-20261210-206.log` | 非 root 全量 343 项，338 通过、5 项缺历史真机归档跳过，386.842 秒。安装失败、内存失败和 SD 异常已包含 |
+| `scope-safety-tools-final-20261210-207.log` | 命令入口补齐 `--windows-installer` 后，17 项相关测试通过，包含实际 CLI 打包和前述恢复用例 |
+| `scope-safety-exe-20261210-208.json` | 从新 exe 提取安装器字节码，与当前打包适配源码编译结果一致，`WIN_ONECLICK_RECOVERY_OK` 和 `WIN_ONECLICK_SMOKE_OK` 通过 |
+
+199 启动时使用候选 195 的 bundle。最终 r4/r2 与该候选的照片、视频、core、请求、guard 逐字节相同，新增 GPT 检查只改变 SD helper。最终 helper 与新包的持久启动由 205 验证。不会把不同组件的报告扩大成未经执行的单次组合运行。
+
+初版内核夹具在 libc 路径遇到非法指令，180 保留为失败，随后改为 freestanding 进程。179 的设置文件分隔符、181 的过早日志读取、191/192 的 ARM 夹具字段与 syscall 均已修正，失败报告原样保留。198 是前一版 helper 的七次通过，最终以 205 为准。
+
+### 冷启动和恢复边界
+
+七次启动测试执行包内安装、bootstrap、Hook 和回滚命令，验证了持久文件变化。RAM 测试在新 guest 重载前检查临时照片模块及启动文件消失，随后正常重载并拍出原厂照片。全部报告继续保留 `camera_accessed=false`、`hardware_verified=false`，没有连接真实相机。
+
+完整安装持久写入 `/etc/a6400-autoexec.so`、`/etc/ld.so.preload`、`/tmp/autoexec.sh` 和 bundle。真实 `/etc` 与 `/tmp` 属于同一 VFAT flash 分区的别名。SD guard 在脚本阶段执行，预加载 SO 自身在更早阶段失败时，脚本保护尚未运行。取卡、SD 根目录空文件 `A6400_OFF.txt`、`/tmp/disable_hook` 和 USB 回滚均有对应离线记录，硬件启动时序与 USB 服务可达性仍需确认。
+
+Sony-PMCA-RE 的服务退出会发送 StopSenser。现有接口没有保证退出后临时进程持续存在或不重启，因此 `a6400_win_deploy.exe --ram-once --no-auto-driver` 是实验首测入口，退出 USB 服务模式后能否继续拍摄仍待硬件确认。此参数只临时加载照片功能，照片/视频组合包的持久安装继续沿用正常安装入口。[PMCA 服务实现](https://github.com/ma1co/Sony-PMCA-RE/blob/master/pmca/commands/usb.py)
+
+社区有 ZV-E10 用户报告坏 preload 造成启动循环及普通服务模式不可达，尚无维护者提供的恢复结论。该记录说明恢复依赖系统可达性的边界，机型与本项目不同，当前也没有 A6400 相同故障的实测证据。[PMCA Issue #768](https://github.com/ma1co/Sony-PMCA-RE/issues/768)
+
+boot.guard 的存活观察持续约三秒，之后启用照片、拍摄和断电的硬件行为仍需验证。离线全部通过只覆盖报告中的输入、状态和故障条件，无法给出百分之百真机成功保证。Issue #2 保持开放，PR #4 保持草稿。
+
+### 当前交付身份
+
+照片 r4 的 package ID 为 `7a5ea2d9468138d3`，组合 r2 为 `a697adc91743aa6b`。两包共享同一照片模块，core 为 `25,160` 字节、SHA-256 `f1fab74cefabae35e5d284144ac11152dee26446dd4a808ef84acb272153daf8`，SD helper 为 `18,872` 字节、SHA-256 `5d3ea0e44930bbfe4860af7210f8954d01cd077095621a9552e7867c28b33d86`。Windows exe 为 `13,832,489` 字节、SHA-256 `27c026086f2fe7cd2d31fd59d1caca17a4e21ba66fd1b22231ffe7176b36fb14`。
+
+照片包位于 `photo-safety-release-20261210-203`，组合包位于 `scope-safety-release-20261210-204`。每包附简体中文先读说明、通过及历史失败报告、全量回归日志、组件身份和 SHA256SUMS，ZIP 摘要及独立解包结果记录于相邻交付核验 JSON。照片先测采用 r4，视频及组合测试采用 r2。
+
+最终 ZIP 已独立检查 CRC、全部文件 SHA-256、manifest、bundle 成员和默认关闭标志。照片包 `A6400-PhotoScope239-2019-20261210-r4.zip` 为 `17,679,063` 字节，SHA-256 `0b51f6d67ded5b42f442c59f9605a0eda656de6088fa36f4debcaf4427e1cbd6`，覆盖 51 个文件校验和与 25 个 bundle 成员。组合包 `A6400-PhotoMovieScope-2019-20261210-r2.zip` 为 `17,767,477` 字节，SHA-256 `c29beadf1d39aa8515fdc89bc9a5d0c2e001ca36ab7dd350a30f6f93fd5dc802`，覆盖 61 个文件校验和与 26 个 bundle 成员。每包的 `independent-verification.json` 位于 ZIP 同目录。
+
+包内文档是封包时的快照。Fork 照片分支的安全修复提交为 `0e74b1a`，其 CLI 保持照片单功能，交付包的共享 core 则来自包含视频支持的主工作区 `c2b6e77`。两种 core 的照片模块格式和正常菜单入口相同，照片 r4 的 bundle 仅新增照片构图模块。Fork 的后续重建与回归作为追加证据保留。
+
+Fork 照片源码 `0e74b1a` 的非 root 全量回归为 337 项，332 通过、5 项缺历史真机归档跳过，412.469 秒。日志为 `photo-fork-safety-regression-20261210-210.log`，包含移植后实际 CLI、安装恢复、SD 失败和 ARM 加载器校验。
 
 ## 复现
 
