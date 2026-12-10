@@ -46,7 +46,15 @@ ARM 回放覆盖三态、重复启停、颜色恢复、非视频上下文、未�
 
 ## 交付与待验范围
 
-组合包基于既有 v5.4.2 Windows NoWSL 安装包，新增照片和视频两个模块，配套替换 core、安装请求及 guard。其余基础包内容经摘要核对。照片模块默认关闭，视频首次关闭并记忆后续选择。照片 r3 包适合先完成照片首测，组合包用于之后的视频与组合测试。
+当前交付采用照片 r4 和组合 r2，包含安装中断保护、SD 扫描失败拒绝、加载器整数溢出修复及新 Windows exe。组合 r2 的 package ID 为 `a697adc91743aa6b`，七次持久启动与回滚在同一虚拟 eMMC 中通过。照片、视频模块与此前功能验收产物逐字节相同，更新后的 core 为 `25,160` 字节、SHA-256 `f1fab74cefabae35e5d284144ac11152dee26446dd4a808ef84acb272153daf8`。当前使用范围及硬件恢复边界详见照片文档。[安全修复与最终证据](PHOTO_SCOPE_239.md#安装恢复与内核内存验证2026-12-10)
+
+组合 r2 ZIP 为 `A6400-PhotoMovieScope-2019-20261210-r2.zip`，`17,767,477` 字节，SHA-256 `c29beadf1d39aa8515fdc89bc9a5d0c2e001ca36ab7dd350a30f6f93fd5dc802`。独立校验通过 61 个文件校验和与 26 个 bundle 成员，Windows exe 与已核验嵌入源码的版本相同。本地位于 `artifacts/test-reports/scope-safety-release-20261210-204/`。
+
+Fork 组合源码 `b2c89fb` 的完整重建与最终包六项产物逐字节相同，身份报告为 `fork-scope-safety-build-20261210-211/identity.json`。相同源码非 root 全量回归为 343 项，338 通过、5 项缺历史真机归档跳过，407.820 秒，日志为 `fork-scope-safety-regression-20261210-212.log`。
+
+组合包基于既有 v5.4.2 Windows NoWSL 安装包，提供照片和视频两个模块，配套更新 core、安装请求、guard、SD helper 和 Windows 安装器。照片模块默认关闭，视频首次关闭并记忆后续选择。照片 r4 包用于先完成照片首测，组合 r2 包用于之后的视频与组合测试。
+
+### 组合 r1 历史身份
 
 组合包的 package ID 为 `e6293a0543279799`。照片模块 SHA-256 为 `4989d842ba67d824319eaa3c7142d6a27263bdb05c9641365433a1c0cf2fb1e2`，与照片 r3 包相同。视频模块为 `1,944` 字节，SHA-256 为 `59bbfb5ff6c7c88cab5606a5c63b944395c43ad791047843d905845f534ac6ea`。包内 core 为 `25,144` 字节，SHA-256 为 `bc6263e7951cf708b27563a5b6dda2aec3848e4b3b9f6dd0f80148f6a8dbd611`。
 
@@ -54,7 +62,7 @@ ARM 回放覆盖三态、重复启停、颜色恢复、非视频上下文、未�
 
 ZIP 固定后，Windows 主机再次独立复核完整性、63 个文件校验和及 26 个 bundle 产物摘要，结果为同目录下 `independent-verification-20261210-157.json`。上述 Fork 重建与回归报告作为追加本地证据保存。`scope-fork-build-20261210-154` 的首次构建尝试在读取 Git 身份时遇到 worktree 的 Windows 绝对路径，尚未执行构建，155 改为由主机传入实际 commit 后完成构建。所有测试容器退出即回收，未新建分析镜像。
 
-视频增量通过依赖照片分支的草稿 PR #5 提交。照片 PR #4 继续独立跟踪照片功能与先行 r3 安装包。[视频 PR #5](https://github.com/MadebyNight/A6400-Extra-Menu/pull/5) · [照片 PR #4](https://github.com/MadebyNight/A6400-Extra-Menu/pull/4)
+视频增量通过依赖照片分支的草稿 PR #5 提交。照片 PR #4 继续独立跟踪照片功能与先行 r4 安装包。[视频 PR #5](https://github.com/MadebyNight/A6400-Extra-Menu/pull/5) · [照片 PR #4](https://github.com/MadebyNight/A6400-Extra-Menu/pull/4)
 
 当前仅有离线仿真证据。LCD/EVF 的真实视野、视频待机模式、4K、多种 HD 规格、Fn、对焦放大、回放、LUT 编辑页、触控和 Cine422 联用等仍需逐项确认。HDMI/USB 外部输出和 S&Q 尚未列为支持。照片/视频组合包作为待真机验收的实验包，Issue 保持开放。
 
@@ -81,7 +89,8 @@ python3 v5-tab7/tools/build_v5_packages.py \
   --photo-scope-base /inputs/A6400-Tab7-LUT-3Sound-Win-NoWSL \
   --photo-scope-build /reports/build \
   --photo-scope-out /reports/A6400-PhotoMovieScope-Win-NoWSL \
-  --include-movie-scope
+  --include-movie-scope \
+  --windows-installer /inputs/rebuilt/a6400_win_deploy.exe
 ```
 
 最终包内清单和 `SHA256SUMS.txt` 记录完整产物身份，包内附照片与视频的验收记录。固件和第三方研究库作为本地输入，不进入源码提交。
