@@ -130,13 +130,14 @@ def run(args):
                         path, _ = session.screendump(tag)
                         Image.open(path).save(args.out_dir / f'{tag}.png')
 
-                    def wait_raw_file(number):
-                        stage = scratch / f'raw-completion-{number}'
+                    def wait_capture_file(number, cropped=False):
+                        stage = scratch / f'file-completion-{number}'
                         before, after = stage / 'before', stage / 'after'
                         before.mkdir(parents=True)
                         folder = after / 'DCIM/100MSDCF'
                         folder.mkdir(parents=True)
-                        name = f'DSC{number:05}.ARW'
+                        kind = 'ARW' if args.raw_only else 'JPG'
+                        name = f'DSC{number:05}.{kind}'
                         target = folder / name
                         with sd.open('rb') as stream:
                             partition = struct.unpack_from('<I', stream.read(512), 454)[0] * 512
@@ -150,17 +151,23 @@ def run(args):
                                 capture_output=True, timeout=15)
                             if copied.returncode == 0:
                                 try:
-                                    verified = verify_arw(before, after, expected_size=(6048, 4024))
+                                    if args.raw_only:
+                                        verified = verify_arw(before, after, expected_size=(6048, 4024))
+                                        if verified['preview_size'] != [1616, 1080]:
+                                            raise ValueError('RAW full-frame preview changed')
+                                    else:
+                                        verify_outputs({name: inspect_jpeg(target)}, {name: cropped})
                                     digest = hashlib.sha256(target.read_bytes()).hexdigest()
-                                    if verified['preview_size'] == [1616, 1080] and digest == previous:
-                                        report.setdefault('raw_completion', []).append({
+                                    if digest == previous:
+                                        field = 'raw_completion' if args.raw_only else 'jpeg_completion'
+                                        report.setdefault(field, []).append({
                                             'number': number, 'sha256': digest, 'bytes': target.stat().st_size})
                                         return
                                     previous = digest
                                 except (OSError, ValueError, RuntimeError):
                                     previous = None
                             wait_guest(2)
-                        raise TimeoutError(f'RAW file {name} did not complete on the virtual card')
+                        raise TimeoutError(f'{kind} file {name} did not complete on the virtual card')
 
                     def toggle_menu(tag):
                         nonlocal menu_visited
@@ -254,7 +261,7 @@ def run(args):
                         hold_guest_shutter(session.qmp, wait_guest)
                         print(f'Shutter {shot + 1} sent', flush=True)
                         if args.raw_only:
-                            wait_raw_file(shot + 1)
+                            wait_capture_file(shot + 1)
                             wait_guest(5)
                             screenshot(f'raw-shot-{shot + 1}')
                             continue
@@ -270,6 +277,7 @@ def run(args):
                             time.sleep(2)
                         else:
                             raise TimeoutError('Module did not finish the requested crop')
+                        wait_capture_file(shot + 1, cropped=True)
                         wait_guest(10)
                         screenshot(f'shot-{shot + 1}')
                         expected[f'DCIM/100MSDCF/DSC{shot + 1:05}.JPG'] = True
@@ -297,10 +305,7 @@ def run(args):
                             raise RuntimeError('LCD guides remained after switching OFF')
                         hold_guest_shutter(session.qmp, wait_guest)
                         print('Stock shutter after OFF sent', flush=True)
-                        if args.raw_only:
-                            wait_raw_file(args.shots + 1)
-                        else:
-                            wait_guest(20)
+                        wait_capture_file(args.shots + 1)
                         screenshot('stock-after-off')
                         if not args.raw_only:
                             expected[f'DCIM/100MSDCF/DSC{args.shots + 1:05}.JPG'] = False
@@ -345,13 +350,13 @@ def run(args):
                         # Camera Backup may reset photo quality in this model. Verify
                         # a stock JPEG independently of the first boot's RAW selection.
                         hold_guest_shutter(session.qmp, wait_guest)
-                        wait_guest(20)
+                        number = args.shots + int(args.off_check) + 1
+                        wait_capture_file(number)
                         screenshot('cold-boot-stock-shot')
                         report['cold_boot']['module_log'] = session.sh('cat /tmp_bt/mods/photo_scope_239.log 2>/dev/null')
                         if 'jpeg-cropped' in report['cold_boot']['module_log']:
                             raise RuntimeError('Cold boot unexpectedly cropped a new photo')
                         if not args.raw_only:
-                            number = args.shots + int(args.off_check) + 1
                             expected[f'DCIM/100MSDCF/DSC{number:05}.JPG'] = False
                         session.eject_sd()
                         wait_guest(3)
