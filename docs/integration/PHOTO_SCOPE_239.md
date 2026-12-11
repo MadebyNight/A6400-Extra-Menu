@@ -42,6 +42,15 @@ L 16:9的原厂JPEG为6000×3376，居中保留2512行，上下各去掉432行�
 - `photo-manual-wide-final-20261211-319/report.json`：四份JPEG、三份ARW及显示/冷启动完整验收；使用37628字节当前源码构建LUT。
 - `photo-manual-final-regression-20261211-326.log`：346项，341通过、5历史归档缺失跳过，409.310秒；`photo-manual-wide-targeted-20261211-323.log`：补丁与夹具变更后的12项通过。`photo-model-patch-roundtrip-20261211-327.json`确认新补丁可逆向回到旧模型摘要，再正向应用得到验收所用模型。
 - `photo-manual-package-20261211-321`：从原v5.4.2生成的本地安装候选，package ID为`40a4f7c82ce6c7f5`；保留37220字节旧LUT。其实际组合由322单独验收，不套用319结果。
+- `photo-manual-package-exact-20261211-322/report.json`：包内实际37220字节LUT、照片/core/guard组合通过两张ON RAW+JPEG、LCD/EVF、MENU/Fn、回放及OFF第三张；三份RAW采样一致。正确61/419 OFF边界的追加检查见该目录`independent-display-check.json`。
+- `photo-manual-raw-20261211-324/report.json`：单张纯RAW、MENU/Fn及LCD/EVF通过，只有完整6048×4024 ARW，无JPEG及裁切日志；采样区与既有基准相同。
+- `photo-manual-jpeg-20261211-325/report.json`：独立JPEG模式ON/OFF、MENU/Fn、LCD/EVF与回放通过，无ARW文件。
+- `photo-manual-fork-build-20261211-328/comparison.json`、`photo-manual-fork-regression-20261211-329.log`：Fork照片源码340项，335通过/5跳过；完整重建照片模块、LUT、guard、请求及SD helper与主构建逐字节相同。照片分支保留自身A6100适配和较少的视频菜单文本，core摘要为`ba84e942ec41ccfd0c2f851e6a8f8c04cef02c38c58bca7c6b7664011d705c90`，不能写成包内主构建core。
+- `photo-manual-recovery-20261211-330/report.json`：本次321实际包在同一持久虚拟eMMC完成七次启动：安装、无卡、SD急停、损坏bundle拒绝、正常启动且照片默认OFF、持久禁用和回滚后启动，`result=passed`。
+
+本轮主功能提交`8ebc24d`，移植到Fork照片分支为`0c1065e`，合入视频依赖分支为`c8d2efd`。仅推送用户`MadebyNight/A6400-Extra-Menu`，环境搭建改动保留在本地，未进入功能提交。当前候选包使用主工作区core（SHA-256 `f1fab74cefabae35e5d284144ac11152dee26446dd4a808ef84acb272153daf8`）及上方已匹配的照片/guard；其源版本和Fork重建结果分别记录。
+
+离线交付归档位于`artifacts/test-reports/photo-manual-delivery-20261211-331`：`A6400-PhotoScope239-Manual16x9-Offline-Review-20261211.zip`包含模块/guard、PSF2解析器、源码与补丁、测试及报告；`A6400-PhotoScope239-Manual16x9-Candidate-20261211.zip`是安装候选，含明确的真机未验状态及使用说明。校验以同目录`delivery-verification.json`和包内`SHA256SUMS.txt`为准。它们不包含原厂固件和用户真机原片，候选不作为稳定版发布，也未安装到机身。
 
 ### 连续拍摄色条与仿真补丁
 
