@@ -26,6 +26,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +34,7 @@
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef MLV2_TARGET_ILCE6400A
@@ -113,6 +115,37 @@ static unsigned tid_count, attached;
 static unsigned char owned[512], stopped[512];
 
 /* ---- thread freeze (same protocol as the v1 guard) ---- */
+static uint64_t monotonic_ms(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return 0;
+    return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
+}
+
+/* PTRACE_ATTACH queues SIGSTOP, but another pending signal may be reported
+ * first. Consume the attach stop before detaching, otherwise that SIGSTOP can
+ * take effect after a seemingly successful RESUME and freeze im.elf later.
+ * This is the same signal rule used by camera/native_freeze.h.
+ */
+static int wait_attach_stop(unsigned index, uint64_t timeout_ms) {
+    uint64_t start = monotonic_ms();
+    if (!start) return -1;
+    for (;;) {
+        int status;
+        pid_t got = waitpid(tids[index], &status, __WALL | WNOHANG);
+        if (got == tids[index] && WIFSTOPPED(status)) {
+            int signal = WSTOPSIG(status);
+            if (signal == SIGSTOP) { stopped[index] = 1; return 0; }
+            if (ptrace(PTRACE_CONT, tids[index], 0, (void *)(uintptr_t)signal)) return -1;
+        } else if (got == tids[index] && (WIFEXITED(status) || WIFSIGNALED(status))) {
+            owned[index] = 0;
+            return -1;
+        } else if (got < 0 && errno != EINTR) return -1;
+        uint64_t now = monotonic_ms();
+        if (!now || now - start >= timeout_ms) return -1;
+        usleep(1000);
+    }
+}
+
 static int enumerate(pid_t *out, unsigned *count) {
     DIR *dir = opendir(proc_path("task"));
     struct dirent *e;
@@ -135,13 +168,13 @@ static int resume(void) {
     unsigned resumed = 0;
     for (unsigned i = attached; i; i--) {
         unsigned n = i - 1;
-        int st;
         if (!owned[n]) continue;
         if (!stopped[n]) {
-            pid_t got = waitpid(tids[n], &st, __WALL | WNOHANG);
-            if (got == tids[n] && WIFSTOPPED(st)) stopped[n] = 1;
-            else if (got == tids[n] && (WIFEXITED(st) || WIFSIGNALED(st))) { owned[n] = 0; continue; }
-            else { result = -92; continue; }
+            if (wait_attach_stop(n, 200u)) {
+                if (!owned[n]) continue;
+                result = -92;
+                continue;
+            }
         }
         if (ptrace(PTRACE_DETACH, tids[n], 0, 0)) result = -92;
         else { owned[n] = stopped[n] = 0; resumed++; }
@@ -151,24 +184,39 @@ static int resume(void) {
 }
 
 static int freeze(void) {
+    for (unsigned i = 0; i < attached; ++i) if (owned[i]) return -96;
     memset(owned, 0, sizeof(owned));
     memset(stopped, 0, sizeof(stopped));
     tid_count = attached = 0;
     int err = enumerate(tids, &tid_count);
     if (err) return err;
+    uint64_t start = monotonic_ms();
+    if (!start || !tid_count) return -94;
+    /* Sequential attach may include about 190 threads. Polling remains bounded
+     * without assuming that a full emulated barrier completes within 2s.
+     */
+    const uint64_t deadline_ms = 10000u;
     for (unsigned i = 0; i < tid_count; i++) {
         if (ptrace(PTRACE_ATTACH, tids[i], 0, 0)) { resume(); return -93; }
         owned[i] = 1;
         attached++;
-        int st;
-        if (waitpid(tids[i], &st, __WALL) != tids[i] || !WIFSTOPPED(st)) { resume(); return -94; }
-        stopped[i] = 1;
+        uint64_t now = monotonic_ms();
+        if (!now || now - start >= deadline_ms || wait_attach_stop(i, deadline_ms - (now - start))) {
+            printf("ATTACH_STOP_FAILED tid=%d index=%u elapsed_ms=%llu\n", (int)tids[i], i,
+                   (unsigned long long)(monotonic_ms() - start));
+            resume();
+            return -94;
+        }
     }
     pid_t after[512];
     unsigned after_count = 0;
     err = enumerate(after, &after_count);
     if (err || after_count != tid_count) { resume(); return err ? err : -95; }
-    for (unsigned i = 0; i < tid_count; i++) if (after[i] != tids[i]) { resume(); return -95; }
+    for (unsigned i = 0; i < tid_count; i++) {
+        unsigned j = 0;
+        while (j < tid_count && after[i] != tids[j]) ++j;
+        if (j == tid_count) { resume(); return -95; }
+    }
     printf("FREEZE threads=%u\n", tid_count);
     return 0;
 }
