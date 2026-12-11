@@ -10,6 +10,25 @@ typedef struct {
     PhotoScope239Rect crop;
 } PhotoScope239LosslessResult;
 
+/* A small, read-only prepared transaction for a baseline scan without restart
+ * markers. The input must remain unchanged between prepare and commit.
+ * Opaque storage contains at most four entropy spans and three DC patches.
+ */
+typedef struct {
+    PhotoScope239LosslessResult result;
+    uint32_t source_bytes, scan_offset, sof_offset, operations;
+    uint32_t operation[4][8];
+} PhotoScope239LosslessPlan;
+
+int photo_scope_239_lossless_prepare(const uint8_t *source, uint32_t source_bytes,
+                                     uint32_t header_bytes, uint32_t height_alignment,
+                                     PhotoScope239LosslessPlan *plan);
+
+/* No allocation, parsing or syscall can fail after a valid preparation. The
+ * prepared output always trails unread input, including byte stuffing.
+ */
+void photo_scope_239_lossless_commit(uint8_t *source, const PhotoScope239LosslessPlan *plan);
+
 /* Baseline sequential JPEG, one interleaved scan. Buffers must be disjoint.
  * header_bytes preserves the Sony screennail's reserved prefix (0 or 0xa4).
  * Failure leaves the source and result intact. The scratch output is disposable.

@@ -47,29 +47,55 @@ void kernel_main(uint32_t *stack) {
     exif[0x5C / 4] = exif[0x64 / 4] = 160;
     exif[0x60 / 4] = exif[0x68 / 4] = 120;
     uint32_t sizes[3] = {(uint32_t)length, (uint32_t)length, (uint32_t)length + 164u};
+    unsigned budget = decimal((const char *)stack[3]);
+    long shared_fd = -1;
+    uint8_t *raw_alias = 0;
+    if (budget == 998u || budget == 997u) {
+        shared_fd = syscall3(5, (long)"/tmp_bt/photo-kernel-shared.bin", 0x242, 0600);
+        REQUIRE(shared_fd >= 0, "shared backing open");
+        REQUIRE(syscall3(93, shared_fd, 0x10000, 0) == 0, "shared backing size");
+    }
     for (unsigned i = 0; i < 3; ++i) {
-        uint8_t *address = allocate(0, 0x10000);
+        int shared = (budget == 998u && i == 1u) || (budget == 997u && i == 0u);
+        uint8_t *address = shared ? (uint8_t *)syscall6(192, 0, 0x10000, 3, 0x8001, shared_fd, 0) :
+                                   allocate(0, 0x10000);
         REQUIRE(address != 0 && (uint32_t)address < 0x60000000u, "source mmap");
         for (unsigned j = 0; j < 0x10000; ++j) address[j] = 0x5A;
         copy_bytes(address + (i == 2 ? 164 : 0), data, (uint32_t)length);
         info[(0x90 + i * 16) / 4] = (uint32_t)address;
         info[(0x94 + i * 16) / 4] = sizes[i];
         copy_bytes(originals[i], address, 0x10000);
+        if (shared) {
+            raw_alias = (uint8_t *)syscall6(192, 0, 0x10000, 3, 0x8001, shared_fd, 0);
+            REQUIRE(raw_alias != 0 && (uint32_t)raw_alias < 0x60000000u, "shared alias mmap");
+            REQUIRE(raw_alias[0] == address[0], "shared alias readable");
+            uint32_t *raw = info + 0xC08u / 4u;
+            raw[0] = (uint32_t)(info + 0x500);
+            raw[0xB0u / 4u] = (uint32_t)raw_alias;
+            raw[0xB4u / 4u] = (uint32_t)length;
+        }
     }
+    if (shared_fd >= 0) syscall3(6, shared_fd, 0, 0);
     uint8_t *pressure = allocate(0, 8u << 20);
     REQUIRE(pressure != 0, "pressure mmap");
     for (unsigned i = 0; i < (8u << 20); ++i) pressure[i] = 0xA5;
-    unsigned budget = decimal((const char *)stack[3]);
     uint32_t before_pages = mapped_pages();
-    if (budget != 999) {
+    if (budget < 997u) {
         uint32_t limit[2] = {before_pages * 4096u + budget * 65536u, 0xffffffffu};
         REQUIRE(syscall3(75, 9, (long)limit, 0) == 0, "rlimit");
     }
     ST->enabled = 1;
     photo_scope_239_before_header(info);
-    if (budget == 999) {
+    if (budget == 999u || budget == 998u || budget == 2u) {
         REQUIRE(ST->completed == 1 && ST->errors == 0, "crop success");
         REQUIRE(exif[0x60 / 4] == 64, "cropped height");
+        for (unsigned i = 0; i < 3; ++i) {
+            const uint8_t *address = (const uint8_t *)info[(0x90 + i * 16) / 4];
+            unsigned end = i == 1 ? (sizes[i] + 4095u) & ~4095u :
+                                   (sizes[i] + 0x8000u) & ~0x7fffu;
+            for (unsigned j = info[(0x94 + i * 16) / 4]; j < end; ++j)
+                REQUIRE(address[j] == 0, "discarded entropy and padding zeroed");
+        }
     } else {
         REQUIRE(ST->completed == 0 && ST->errors == 1, "failure returned");
         REQUIRE(exif[0x60 / 4] == 120, "exif restored");
@@ -79,6 +105,11 @@ void kernel_main(uint32_t *stack) {
             for (unsigned j = 0; j < 0x10000; ++j)
                 REQUIRE(address[j] == originals[i][j], "payload and padding restored");
         }
+    }
+    if (raw_alias) {
+        unsigned index = budget == 998u ? 1u : 0u;
+        for (unsigned j = 0; j < 0x10000; ++j)
+            REQUIRE(raw_alias[j] == originals[index][j], "physical RAW alias unchanged");
     }
     REQUIRE(mapped_pages() == before_pages, "temporary mapping leak");
     REQUIRE(pressure[0] == 0xA5 && pressure[(8u << 20) - 1] == 0xA5, "pressure intact");
