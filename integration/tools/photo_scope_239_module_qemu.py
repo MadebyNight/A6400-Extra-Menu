@@ -233,6 +233,7 @@ def run(args):
                             partition = struct.unpack_from('<I', stream.read(512), 454)[0] * 512
                         deadline = time.monotonic() + args.timeout
                         previous = None
+                        last_error = None
                         while time.monotonic() < deadline:
                             copied = subprocess.run(
                                 ['mcopy', '-o', '-i', f'{sd}@@{partition}',
@@ -255,10 +256,14 @@ def run(args):
                                             'number': number, 'sha256': digest, 'bytes': target.stat().st_size})
                                         return
                                     previous = digest
-                                except (OSError, ValueError, RuntimeError):
+                                except (OSError, ValueError, RuntimeError) as error:
+                                    last_error = f'{type(error).__name__}: {error}'
                                     previous = None
                             wait_guest(2)
-                        raise TimeoutError(f'{kind} file {name} did not complete on the virtual card')
+                        report['module_log'] = session.sh('cat /tmp_bt/mods/photo_scope_239.log 2>/dev/null')
+                        report['file_completion_error'] = last_error
+                        screenshot(f'incomplete-{number}')
+                        raise TimeoutError(f'{kind} file {name} did not complete on the virtual card: {last_error}')
 
                     def toggle_menu(tag):
                         nonlocal menu_visited
