@@ -250,6 +250,24 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
             with self.subTest(change=change), self.assertRaises(ValueError):
                 verify_outputs({'one': {**cropped, **change}}, {'one': True})
 
+    def test_recording_receipt_requires_red_rec_in_the_native_hud_region(self):
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from photo_scope_239_module_qemu import recording_visible
+        finally:
+            sys.path.pop(0)
+        path = Path(self.temporary.name) / 'recording.png'
+        image = self.Image.new('RGB', (640, 480), (235, 235, 235))
+        image.paste((255, 0, 0), (240, 180, 320, 260))
+        image.save(path)
+        self.assertFalse(recording_visible(path))
+        image.paste((255, 255, 255), (70, 350, 115, 375))
+        image.save(path)
+        self.assertFalse(recording_visible(path))
+        image.paste((220, 20, 20), (70, 350, 115, 375))
+        image.save(path)
+        self.assertTrue(recording_visible(path))
+
     def assert_pixels(self, source, output, result):
         from PIL import ImageChops
 
