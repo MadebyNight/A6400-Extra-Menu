@@ -204,17 +204,10 @@ static int supported_library(const char *path, uint32_t size, uint32_t expected_
     return ok && hash == expected_hash;
 }
 
-/* MAP_PRIVATE at the writer's existing JPEG virtual address breaks DMM physical
- * aliases while retaining the stock writer's address/ownership bookkeeping.
- * The stock unmap closes this private VMA through its existing lifetime.
- */
-static int prepare_segment(uint32_t *info, uint32_t offset, uint32_t prefix,
-                            PreparedSegment *prepared, uint32_t *raw) {
-    uint32_t address = info[offset / 4u], size = info[offset / 4u + 1u];
-    uint32_t map_bytes = offset == 0xA0u ? (size + 4095u) & ~4095u :
-                                         (size + 0x8000u) & ~0x7fffu;
-    if (!address || address >= 0x60000000u || size < prefix + 16u || size > 0x2000000u ||
-        (address & 4095u) || address + map_bytes > 0x60000000u) return -1;
+static int segment_mapping_error(uint32_t *info, uint32_t offset,
+                                  uint32_t map_bytes, uint32_t *raw) {
+    uint32_t address = info[offset / 4u];
+    if (address + map_bytes > 0x60000000u) return -1;
     if (overlaps(address, map_bytes, (uint32_t)info, 0xCC8u) ||
         overlaps(address, map_bytes, info[0], 0x6Cu)) return -2;
     if (raw) {
@@ -228,14 +221,30 @@ static int prepare_segment(uint32_t *info, uint32_t offset, uint32_t prefix,
         if (index != offset / 4u && info[index] && info[index + 1u] &&
             overlaps(address, map_bytes, info[index], info[index + 1u])) return -4;
     }
-    if (!mapping_contains(address, map_bytes, 1)) {
-        /* Some native buffers expose only the pages containing their payload.
-         * Keep the full 32 KiB padding when available. Otherwise replace only
-         * complete, verified pages and leave the neighbouring mapping intact.
+    return mapping_contains(address, map_bytes, 1) ? 0 : -5;
+}
+
+/* MAP_PRIVATE at the writer's existing JPEG virtual address breaks DMM physical
+ * aliases while retaining the stock writer's address/ownership bookkeeping.
+ * The stock unmap closes this private VMA through its existing lifetime.
+ */
+static int prepare_segment(uint32_t *info, uint32_t offset, uint32_t prefix,
+                            PreparedSegment *prepared, uint32_t *raw) {
+    uint32_t address = info[offset / 4u], size = info[offset / 4u + 1u];
+    if (!address || address >= 0x60000000u || size < prefix + 16u || size > 0x2000000u ||
+        (address & 4095u)) return -1;
+    uint32_t page_bytes = (size + 4095u) & ~4095u;
+    uint32_t map_bytes = offset == 0xA0u ? page_bytes : (size + 0x8000u) & ~0x7fffu;
+    int error = segment_mapping_error(info, offset, map_bytes, raw);
+    if (error && map_bytes != page_bytes) {
+        /* A real main JPEG can end on the page immediately before its preview
+         * inside one shared VMA. Optional 32 KiB padding must not claim that
+         * preview. Recheck every protected range for the smaller mapping too.
          */
-        map_bytes = (size + 4095u) & ~4095u;
-        if (!mapping_contains(address, map_bytes, 1)) return -5;
+        map_bytes = page_bytes;
+        error = segment_mapping_error(info, offset, map_bytes, raw);
     }
+    if (error) return error;
     uint8_t *scratch = allocate(0, map_bytes * 2u);
     if (!scratch) return -6;
     PhotoScope239LosslessResult result;
