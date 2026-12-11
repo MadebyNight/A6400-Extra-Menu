@@ -7,13 +7,14 @@ typedef struct {
     uint8_t symbols[256];
     uint16_t codes[256];
     uint8_t sizes[256];
+    uint16_t lookup[256];
     uint16_t count;
 } Huffman;
 
 typedef struct {
     const uint8_t *data;
     uint32_t size, position;
-    uint32_t bits, available;
+    uint32_t bits, available, consumed;
     int valid;
 } Reader;
 
@@ -48,14 +49,13 @@ static void put_byte(Writer *writer, uint32_t value) {
 }
 
 static void put_bits(Writer *writer, uint32_t value, uint32_t count) {
-    for (uint32_t index = count; index; --index) {
-        writer->bits = writer->bits << 1u | ((value >> (index - 1u)) & 1u);
-        if (++writer->used == 8u) {
-            put_byte(writer, writer->bits);
-            if ((writer->bits & 255u) == 255u) put_byte(writer, 0);
-            writer->used = 0;
-            writer->bits = 0;
-        }
+    writer->bits = writer->bits << count | (value & ((1u << count) - 1u));
+    writer->used += count;
+    while (writer->used >= 8u) {
+        writer->used -= 8u;
+        uint32_t byte = (writer->bits >> writer->used) & 255u;
+        put_byte(writer, byte);
+        if (byte == 255u) put_byte(writer, 0);
     }
 }
 
@@ -63,26 +63,42 @@ static void flush_bits(Writer *writer) {
     if (writer->used) put_bits(writer, 255u, 8u - writer->used);
 }
 
-static uint32_t get_bits(Reader *reader, uint32_t count) {
-    uint32_t result = 0;
-    for (uint32_t index = 0; index < count; ++index) {
-        if (!reader->available) {
-            if (reader->position >= reader->size) {
-                reader->valid = 0;
-                return 0;
-            }
-            reader->bits = reader->data[reader->position++];
-            if (reader->bits == 255u) {
-                if (reader->position >= reader->size || reader->data[reader->position++] != 0) {
-                    reader->valid = 0;
-                    return 0;
-                }
-            }
-            reader->available = 8;
+/* Lookahead stops before markers; a short final code must not consume EOI or
+ * a restart marker merely to fill the eight-bit lookup window.
+ */
+static inline __attribute__((always_inline)) int fill_bits(Reader *reader, uint32_t count) {
+    while (reader->available < count) {
+        if (reader->position >= reader->size) return 0;
+        uint32_t byte = reader->data[reader->position];
+        if (byte == 255u) {
+            if (reader->size - reader->position < 2u ||
+                reader->data[reader->position + 1u] != 0) return 0;
+            ++reader->position;
         }
-        result = result << 1u | ((reader->bits >> --reader->available) & 1u);
+        ++reader->position;
+        reader->bits = reader->bits << 8u | byte;
+        reader->available += 8u;
     }
-    return result;
+    return 1;
+}
+
+static inline __attribute__((always_inline)) uint32_t get_bits(Reader *reader, uint32_t count) {
+    if (!fill_bits(reader, count)) {
+        reader->valid = 0;
+        return 0;
+    }
+    reader->available -= count;
+    reader->consumed += count;
+    return (reader->bits >> reader->available) & ((1u << count) - 1u);
+}
+
+static void copy_scan_bits(Writer *writer, Reader *reader, uint32_t end) {
+    while (reader->consumed < end && reader->valid && writer->valid) {
+        uint32_t count = end - reader->consumed;
+        if (count > 16u) count = 16u;
+        uint32_t bits = get_bits(reader, count);
+        put_bits(writer, bits, count);
+    }
 }
 
 static int build_huffman(Huffman *table, const uint8_t *data, uint32_t size,
@@ -90,6 +106,7 @@ static int build_huffman(Huffman *table, const uint8_t *data, uint32_t size,
     if (size < 16u) return 0;
     uint32_t symbols = 0, code = 0;
     for (uint32_t value = 0; value < 256u; ++value) table->sizes[value] = 0;
+    for (uint32_t value = 0; value < 256u; ++value) table->lookup[value] = 0;
     for (uint32_t length = 1; length <= 16u; ++length) {
         uint32_t count = data[length - 1u];
         if (code + count > (1u << length) || symbols + count > 256u ||
@@ -101,6 +118,13 @@ static int build_huffman(Huffman *table, const uint8_t *data, uint32_t size,
             uint32_t value = data[16u + symbols];
             if (table->sizes[value]) return 0;
             table->symbols[symbols++] = (uint8_t)value;
+            if (length <= 8u) {
+                uint32_t first = code << (8u - length);
+                uint32_t entries = 1u << (8u - length);
+                for (uint32_t entry = first; entry < first + entries; ++entry) {
+                    table->lookup[entry] = (uint16_t)(length << 8u | value);
+                }
+            }
             table->codes[value] = (uint16_t)code++;
             table->sizes[value] = (uint8_t)length;
         }
@@ -111,7 +135,15 @@ static int build_huffman(Huffman *table, const uint8_t *data, uint32_t size,
     return symbols != 0;
 }
 
-static uint32_t read_symbol(Reader *reader, const Huffman *table) {
+static inline __attribute__((always_inline)) uint32_t read_symbol(Reader *reader, const Huffman *table) {
+    if (fill_bits(reader, 8u)) {
+        uint32_t entry = table->lookup[(reader->bits >> (reader->available - 8u)) & 255u];
+        if (entry) {
+            reader->available -= entry >> 8u;
+            reader->consumed += entry >> 8u;
+            return entry & 255u;
+        }
+    }
     uint32_t code = 0;
     for (uint32_t length = 1; length <= 16u; ++length) {
         code = code << 1u | get_bits(reader, 1);
@@ -137,14 +169,40 @@ static int32_t extend_value(uint32_t value, uint32_t count) {
     return (int32_t)value - (int32_t)((1u << count) - 1u);
 }
 
+/* The unmodified AC entropy is copied later. Validate its run lengths while
+ * consuming code and amplitude together, without reconstructing amplitudes.
+ */
+static void scan_ac_block(Reader *reader, const Huffman *ac) {
+    uint32_t coefficient = 1;
+    while (reader->valid && coefficient < 64u) {
+        fill_bits(reader, 16u);
+        uint32_t entry = reader->available >= 8u ?
+            ac->lookup[(reader->bits >> (reader->available - 8u)) & 255u] : 0u;
+        uint32_t symbol = entry ? entry & 255u : read_symbol(reader, ac);
+        uint32_t count = symbol & 15u;
+        if (count > 10u || (!count && symbol != 0 && symbol != 0xF0u)) {
+            reader->valid = 0;
+            return;
+        }
+        uint32_t consumed = count + (entry >> 8u);
+        (void)get_bits(reader, consumed);
+        if (!symbol) return;
+        coefficient += (symbol >> 4u) + 1u;
+        if (coefficient > 64u) reader->valid = 0;
+    }
+}
+
 static void rewrite_block(Reader *reader, Writer *writer, Component *component,
-                          const Huffman *dc, const Huffman *ac, int keep) {
+                          const Huffman *dc, const Huffman *ac, int keep,
+                          Reader *copy_start) {
+    Reader dc_start = *reader;
     uint32_t category = read_symbol(reader, dc);
     if (category > 11u) {
         reader->valid = 0;
         return;
     }
-    component->input_dc += extend_value(get_bits(reader, category), category);
+    int32_t input_difference = extend_value(get_bits(reader, category), category);
+    component->input_dc += input_difference;
     if (component->input_dc < -2047 || component->input_dc > 2047) {
         reader->valid = 0;
         return;
@@ -152,12 +210,20 @@ static void rewrite_block(Reader *reader, Writer *writer, Component *component,
     if (keep) {
         int32_t difference = component->input_dc - component->output_dc;
         component->output_dc = component->input_dc;
-        uint32_t magnitude = (uint32_t)(difference < 0 ? -difference : difference);
-        uint32_t count = 0;
-        for (uint32_t remaining = magnitude; remaining; remaining >>= 1u) ++count;
-        write_symbol(writer, dc, count);
-        uint32_t encoded = difference < 0 ? (uint32_t)(difference - 1) : magnitude;
-        put_bits(writer, encoded, count);
+        if (!copy_start || difference != input_difference) {
+            if (copy_start) copy_scan_bits(writer, copy_start, dc_start.consumed);
+            uint32_t magnitude = (uint32_t)(difference < 0 ? -difference : difference);
+            uint32_t count = 0;
+            for (uint32_t remaining = magnitude; remaining; remaining >>= 1u) ++count;
+            write_symbol(writer, dc, count);
+            uint32_t encoded = difference < 0 ? (uint32_t)(difference - 1) : magnitude;
+            put_bits(writer, encoded, count);
+            if (copy_start) *copy_start = *reader;
+        }
+    }
+    if (copy_start) {
+        scan_ac_block(reader, ac);
+        return;
     }
     uint32_t coefficient = 1;
     while (reader->valid && coefficient < 64u) {
@@ -271,7 +337,8 @@ int photo_scope_239_lossless(const uint8_t *source, uint32_t source_bytes,
     for (uint32_t index = 0; index < scan_offset; ++index) output[index] = source[index];
     output[sof_offset] = (uint8_t)(crop.height >> 8u);
     output[sof_offset + 1u] = (uint8_t)crop.height;
-    Reader reader = {source, source_bytes, scan_offset, 0, 0, 1};
+    Reader reader = {source, source_bytes, scan_offset, 0, 0, 0, 1};
+    Reader copy_start = reader;
     Writer writer = {output, capacity, scan_offset, 0, 0, 1};
     uint32_t horizontal_shift = max_h == 2u ? 4u : 3u;
     uint32_t vertical_shift = max_v == 2u ? 4u : 3u;
@@ -280,10 +347,13 @@ int photo_scope_239_lossless(const uint8_t *source, uint32_t source_bytes,
     uint32_t first_row = crop.y >> vertical_shift;
     uint32_t kept_rows = (crop.height + max_v * 8u - 1u) >> vertical_shift;
     uint32_t input_interval = 0, output_interval = 0, input_rst = 0, output_rst = 0;
+    uint32_t kept_end = 0;
     for (uint32_t row = 0; row < rows; ++row) {
         int keep = row >= first_row && row < first_row + kept_rows;
+        if (!restart && row == first_row) copy_start = reader;
         for (uint32_t column = 0; column < columns; ++column) {
             if (restart && input_interval == restart) {
+                if (reader.available >= 8u) return 0;
                 reader.available = 0;
                 if (reader.position + 2u > source_bytes || source[reader.position++] != 255u ||
                     source[reader.position++] != 0xD0u + (input_rst++ & 7u)) return 0;
@@ -302,16 +372,23 @@ int photo_scope_239_lossless(const uint8_t *source, uint32_t source_bytes,
                 uint32_t blocks = (uint32_t)component->horizontal * component->vertical;
                 for (uint32_t block = 0; block < blocks; ++block) {
                     rewrite_block(&reader, &writer, component,
-                                  &tables[0][component->dc_table], &tables[1][component->ac_table], keep);
+                                  &tables[0][component->dc_table], &tables[1][component->ac_table], keep,
+                                  restart ? (Reader *)0 : &copy_start);
                     if (!reader.valid || !writer.valid) return 0;
                 }
             }
             ++input_interval;
             if (keep) ++output_interval;
         }
+        if (keep) kept_end = reader.consumed;
     }
-    if (reader.position + 2u > source_bytes || source[reader.position] != 255u ||
+    if (reader.available >= 8u || reader.position + 2u > source_bytes || source[reader.position] != 255u ||
         source[reader.position + 1u] != 0xD9u) return 0;
+    /* Without restart markers only the first retained DC per component can
+     * change. Preserve the validated intervening entropy in batches rather
+     * than re-emitting every AC symbol and amplitude.
+     */
+    if (!restart) copy_scan_bits(&writer, &copy_start, kept_end);
     flush_bits(&writer);
     put_byte(&writer, 255u);
     put_byte(&writer, 0xD9u);

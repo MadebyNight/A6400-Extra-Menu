@@ -25,7 +25,7 @@ typedef struct {
 
 typedef struct {
     uint8_t *scratch;
-    uint32_t map_bytes;
+    uint32_t map_bytes, scratch_bytes;
     CroppedSegment segment;
 } PreparedSegment;
 
@@ -72,6 +72,29 @@ static void log_number(uint32_t value) {
         text[index] = (char)(digit < 10u ? '0' + digit : 'a' + digit - 10u);
     }
     text[8] = '\n';
+    log_event(text, sizeof(text));
+}
+
+static uint32_t monotonic_ms(void) {
+    uint32_t time[2] = {0, 0};
+    if (syscall3(263, 1, (long)time, 0)) return 0;
+    return time[0] * 1000u + time[1] / 1000000u;
+}
+
+/* One bounded log write after the transaction: segment preparation and page
+ * moves can be distinguished from the stock writer's later card I/O.
+ */
+static void log_crop_timing(uint32_t started, const uint32_t phases[4]) {
+    if (!started) return;
+    char text[44] = "crop-ms\n";
+    for (uint32_t index = 0; index < 4u; ++index) {
+        uint32_t elapsed = phases[index] ? phases[index] - started : 0xffffffffu;
+        for (uint32_t digit = 0; digit < 8u; ++digit) {
+            uint32_t value = (elapsed >> (28u - digit * 4u)) & 15u;
+            text[8u + index * 9u + digit] = (char)(value < 10u ? '0' + value : 'a' + value - 10u);
+        }
+        text[16u + index * 9u] = '\n';
+    }
     log_event(text, sizeof(text));
 }
 
@@ -261,6 +284,7 @@ static int prepare_segment(uint32_t *info, uint32_t offset, uint32_t prefix,
     if (ok && result.bytes <= size) {
         prepared->scratch = scratch;
         prepared->map_bytes = map_bytes;
+        prepared->scratch_bytes = map_bytes * 2u;
         prepared->segment = (CroppedSegment){address, size, result.bytes, prefix, result.crop};
         return 1;
     }
@@ -269,7 +293,7 @@ static int prepare_segment(uint32_t *info, uint32_t offset, uint32_t prefix,
 }
 
 static void release_prepared(PreparedSegment *prepared) {
-    if (prepared->scratch) syscall3(91, (long)prepared->scratch, prepared->map_bytes * 2u, 0);
+    if (prepared->scratch) syscall3(91, (long)prepared->scratch, prepared->scratch_bytes, 0);
 }
 
 static void apply_info(uint32_t *info, const CroppedImage *image) {
@@ -325,12 +349,14 @@ void photo_scope_239_before_header(uint32_t *info) {
     uint32_t *raw = info + (0xC10u - 8u) / 4u;
     if (!raw[0]) raw = 0;
     if (raw && raw[0] == info[0]) goto fail;
+    uint32_t started = monotonic_ms(), phases[4] = {0, 0, 0, 0};
     PreparedSegment prepared[3];
     for (uint32_t index = 0; index < 3u; ++index) prepared[index].scratch = 0;
     uint32_t prepared_count = 0;
     for (uint32_t index = 0; index < 3u; ++index) {
         int preparation = prepare_segment(info, 0x90u + index * 0x10u, index == 2u ? 0xA4u : 0u,
                                            &prepared[index], raw);
+        phases[index] = monotonic_ms();
         if (preparation != 1) {
             log_event("prepare-failed\n", 15);
             log_number(index);
@@ -351,8 +377,18 @@ void photo_scope_239_before_header(uint32_t *info) {
     uint32_t mapped_count = 0;
     if (prepared_count == 3u) {
         for (uint32_t index = 0; index < 3u; ++index) {
-            if (allocate(prepared[index].segment.source, prepared[index].map_bytes) !=
-                (void *)prepared[index].segment.source) break;
+            PreparedSegment *segment = &prepared[index];
+            /* Move the prepared private pages instead of allocating a third
+             * full image and copying it. The first scratch half remains a
+             * complete backup until every segment has moved successfully.
+             */
+            if ((uint32_t)syscall6(163, (long)(segment->scratch + segment->map_bytes),
+                          segment->map_bytes, segment->map_bytes, 3,
+                          segment->segment.source, 0) != segment->segment.source) break;
+            /* Another camera thread may immediately reuse the vacated half.
+             * Never munmap that hole when releasing the remaining backup.
+             */
+            segment->scratch_bytes = segment->map_bytes;
             ++mapped_count;
         }
     }
@@ -362,14 +398,14 @@ void photo_scope_239_before_header(uint32_t *info) {
                        prepared[index].map_bytes);
         }
         for (uint32_t index = 0; index < 3u; ++index) release_prepared(&prepared[index]);
+        phases[3] = monotonic_ms();
+        log_crop_timing(started, phases);
         goto fail;
     }
     CroppedImage *image = &state->images[state->next_image++ & 7u];
     image->source_exif = info[0];
     for (uint32_t index = 0; index < 3u; ++index) {
         PreparedSegment *segment = &prepared[index];
-        copy_bytes((uint8_t *)segment->segment.source, segment->scratch + segment->map_bytes,
-                   segment->segment.bytes);
         image->segments[index] = segment->segment;
         release_prepared(segment);
     }
@@ -377,6 +413,8 @@ void photo_scope_239_before_header(uint32_t *info) {
     exif[0x60 / 4] = image->segments[0].crop.height;
     exif[0x68 / 4] = image->segments[2].crop.height;
     ++state->completed;
+    phases[3] = monotonic_ms();
+    log_crop_timing(started, phases);
     log_event("jpeg-cropped\n", 13);
     __sync_lock_release(&state->busy);
     return;
