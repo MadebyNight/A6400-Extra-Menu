@@ -1,0 +1,45 @@
+--- a/hw/misc/cxd90014_sa.c
++++ b/hw/misc/cxd90014_sa.c
+@@ -944,6 +944,42 @@
+         if (out_w < 16u) {
+             out_w = 16u;
+         }
++        /* The HLE synthesizes a whole frame, not physical SRAM strips. Reuse
++         * the stock header's frame geometry when capture retries leave an
++         * incomplete strip accumulator (also reproducible without any mod).
++         */
++        for (unsigned i = 0; i < num_ext; ++i) {
++            uint32_t ew0 = ldl_le_p(d + 0x34 + 8 * i);
++            uint32_t epa = ldl_le_p(d + 0x38 + 8 * i);
++            uint32_t elen = ew0 & 0x0FFFFF80u;
++            if (!(ew0 & 1u) || d10 <= epa || d10 - epa > 65536u ||
++                d10 - epa >= elen) {
++                continue;
++            }
++            size_t hlen = d10 - epa;
++            g_autofree uint8_t *hdr = g_malloc(hlen);
++            if (address_space_read(&address_space_memory, epa,
++                                   MEMTXATTRS_UNSPECIFIED, hdr, hlen) != MEMTX_OK) {
++                break;
++            }
++            for (size_t pos = 0; pos + 9 <= hlen; ++pos) {
++                if (hdr[pos] != 0xff || hdr[pos + 1] != 0xc0 ||
++                    hdr[pos + 2] != 0 || hdr[pos + 4] != 8) {
++                    continue;
++                }
++                uint32_t sh = ((uint32_t)hdr[pos + 5] << 8) | hdr[pos + 6];
++                uint32_t sw = ((uint32_t)hdr[pos + 7] << 8) | hdr[pos + 8];
++                if (sh == t_height && sw && !(sw & 1u) &&
++                    sw <= SA_TANZ_SORT_MAX_DIM) {
++                    qemu_log_mask(LOG_UNIMP,
++                                  "cxd90014-sa: synthetic tanz header w=%u h=%u strips_w=%u\n",
++                                  sw, sh, t_total_width);
++                    out_w = sw;
++                }
++                break;
++            }
++            break;
++        }
+         out_pitch = out_w;
+     }
+ 

@@ -21,13 +21,14 @@ def verify_guest_log(data):
         raise RuntimeError('Guest entered exception monitor; the run cannot continue as a valid baseline')
 
 
-def verify_outputs(images, cropped_names):
+def verify_outputs(images, cropped_names, native_wide=False, stock_wide=None):
     if not images or len(images) != len(cropped_names):
         raise ValueError('The virtual card does not contain every requested shot')
     for name, cropped in cropped_names.items():
         image = images[name]
-        height = 2512 if cropped else 4000
-        preview = [1616, 676] if cropped else [1616, 1080]
+        wide = native_wide if stock_wide is None else stock_wide
+        height = 2512 if cropped else (3376 if wide else 4000)
+        preview = ([1920, 803] if native_wide else [1616, 676]) if cropped else ([1920, 1080] if wide else [1616, 1080])
         thumbnail = [160, 67] if cropped else [160, 120]
         if ([image['width'], image['height']] != [6000, height] or
                 image['exif_size'] != [6000, height] or image['frame_sizes'] != [[6000, height], preview] or
@@ -81,7 +82,10 @@ def inspect_masks(path, rows=(89, 391), span=(80, 380)):
     # the full width near the top edge, where the synthetic source is bright.
     viewport = (50, 590) if rows == (89, 391) else (0, 640)
     edge_span = range(viewport[0] + 4, viewport[1] - 4)
-    top_inside = sum(max(image.getpixel((x, rows[0] - 4))) <= 3 for x in edge_span) / len(edge_span)
+    # Native SteadyShot OFF icon appears at x=375..425 after half-press.
+    # It is a HUD layer above the LCD 16:9 mask, not a hole in the mask.
+    inside_span = [x for x in edge_span if rows != (61, 419) or not 375 <= x <= 425]
+    top_inside = sum(max(image.getpixel((x, rows[0] - 4))) <= 3 for x in inside_span) / len(inside_span)
     top_outside = sum(max(image.getpixel((x, rows[0] + 4))) > 3 for x in edge_span) / len(edge_span)
     bottom_inside = sum(max(image.getpixel((x, rows[1] + 4))) <= 3 for x in range(*span)) / (span[1] - span[0])
     bottom_outside = sum(max(image.getpixel((x, rows[1] - 4))) > 3 for x in range(*span)) / (span[1] - span[0])
@@ -93,8 +97,8 @@ def inspect_masks(path, rows=(89, 391), span=(80, 380)):
             'visible': all(value >= 0.95 for value in coverage + edges) and valid_center}
 
 
-def verify_unmasked(path):
-    receipt = inspect_masks(path)
+def verify_unmasked(path, rows=(89, 391)):
+    receipt = inspect_masks(path, rows)
     if (not receipt['valid_center'] or receipt['visible'] or
             any(value >= 0.95 for value in receipt['coverage'])):
         raise ValueError('OFF requires a visible synthetic source and no scope bands')
@@ -141,6 +145,7 @@ def run(args):
     report = {'camera_accessed': False, 'sensor_pixels': False, 'hardware_verified': False,
               'bionz_commit': commit, 'shots': args.shots, 'raw_jpeg': args.raw_jpeg,
               'raw_only': args.raw_only,
+              'native_wide': args.native_wide,
               'code_injected_by_gdb': False, 'loader': None, 'result': 'error'}
     display_failures = []
     qemu_root = Path(os.environ.get('A6400_QEMU_DIR', str(packaged.DEFAULT_QEMU_DIR)))
@@ -215,7 +220,7 @@ def run(args):
                         path, _ = session.screendump(tag)
                         Image.open(path).save(args.out_dir / f'{tag}.png')
 
-                    def wait_capture_file(number, cropped=False):
+                    def wait_capture_file(number, cropped=False, stock_wide=None):
                         stage = scratch / f'file-completion-{number}'
                         before, after = stage / 'before', stage / 'after'
                         before.mkdir(parents=True)
@@ -238,10 +243,11 @@ def run(args):
                                 try:
                                     if args.raw_only:
                                         verified = verify_arw(before, after, expected_size=(6048, 4024))
-                                        if verified['preview_size'] != [1616, 1080]:
-                                            raise ValueError('RAW full-frame preview changed')
+                                        preview = [1920, 1080] if args.native_wide else [1616, 1080]
+                                        if verified['preview_size'] != preview:
+                                            raise ValueError('Unexpected native RAW preview size')
                                     else:
-                                        verify_outputs({name: inspect_jpeg(target)}, {name: cropped})
+                                        verify_outputs({name: inspect_jpeg(target)}, {name: cropped}, args.native_wide, stock_wide)
                                     digest = hashlib.sha256(target.read_bytes()).hexdigest()
                                     if digest == previous:
                                         field = 'raw_completion' if args.raw_only else 'jpeg_completion'
@@ -298,6 +304,29 @@ def run(args):
                                                 **{'hold-time': 120})
                             wait_guest(seconds)
                             screenshot(f'raw-menu-{index}')
+                    if args.native_wide:
+                        # User-selected stock 16:9, retained through ON and OFF.
+                        # The format menu above leaves the cursor on File Format.
+                        rear, _ = packaged.load_frontends()
+                        for index, name in enumerate(('menu', 'exposure', 'exposure', 'exposure',
+                                                       'center', 'exposure', 'center', 'menu')):
+                            session.qmp.command('send-key', keys=[{'type': 'qcode', 'data': rear.KEYS[name]}],
+                                                **{'hold-time': 120})
+                            wait_guest(3)
+                            screenshot(f'native-wide-{index}-{name}')
+                        screenshot('native-wide-reference')
+                        if args.fn_check:
+                            session.press('fn', settle=0)
+                            wait_guest(3)
+                            screenshot('native-wide-fn')
+                            session.press('fn', settle=0)
+                            wait_guest(3)
+                        # Keep 16:9 selected, but restore the native menu row
+                        # used by the established Mods-tab navigation below.
+                        for name in ('menu', 'disp', 'disp', 'disp', 'menu'):
+                            session.qmp.command('send-key', keys=[{'type': 'qcode', 'data': rear.KEYS[name]}],
+                                                **{'hold-time': 120})
+                            wait_guest(2)
                     if args.menu_check:
                         rear, moddev = packaged.load_frontends()
                         dev = moddev.ModDev(session.console, session.loader, modules,
@@ -363,7 +392,8 @@ def run(args):
                                 raise RuntimeError('FilmSimLUT selection or ISP apply did not complete')
                             menu_visited = True  # Native picker returns to the remembered Mods tab.
                         screenshot('default-off')
-                        report['default_off_guides'] = verify_unmasked(args.out_dir / 'default-off.png')
+                        report['default_off_guides'] = verify_unmasked(
+                            args.out_dir / 'default-off.png', (61, 419) if args.native_wide else (89, 391))
                         if args.movie_check:
                             session.press('movie', settle=0)
                             time.sleep(3)  # Established short-clip wall-clock recipe.
@@ -388,10 +418,12 @@ def run(args):
                     print('Mod Loader enabled PhotoScope239', flush=True)
                     wait_guest(5)
                     screenshot('before_shutter')
-                    report['lcd_guides'] = inspect_masks(args.out_dir / 'before_shutter.png')
+                    lcd_rows = (61, 419) if args.native_wide else (89, 391)
+                    report['lcd_guides'] = inspect_masks(args.out_dir / 'before_shutter.png', lcd_rows)
                     if args.menu_check:
                         report['retained_scene'] = verify_center_unchanged(
-                            args.out_dir / 'default-off.png', args.out_dir / 'before_shutter.png')
+                            args.out_dir / ('native-wide-reference.png' if args.native_wide else 'default-off.png'),
+                            args.out_dir / 'before_shutter.png')
                     if not report['lcd_guides']['visible']:
                         report['module_log'] = session.sh('cat /tmp_bt/mods/photo_scope_239.log 2>/dev/null')
                         display_failures.append('LCD photo mask absent or center not visible')
@@ -406,7 +438,7 @@ def run(args):
                         session.press('movie', settle=0)
                         wait_guest(30)
                         screenshot('photo-after-movie')
-                        report['guides_after_movie'] = inspect_masks(args.out_dir / 'photo-after-movie.png')
+                        report['guides_after_movie'] = inspect_masks(args.out_dir / 'photo-after-movie.png', lcd_rows)
                         if not report['guides_after_movie']['visible']:
                             display_failures.append('Photo mask did not return after movie')
                     if args.fn_check:
@@ -414,11 +446,12 @@ def run(args):
                         wait_guest(3)
                         screenshot('enabled-fn')
                         report['fn_surface'] = verify_menu_surface(
-                            args.out_dir / 'default-off-fn.png', args.out_dir / 'enabled-fn.png')
+                            args.out_dir / ('native-wide-fn.png' if args.native_wide else 'default-off-fn.png'),
+                            args.out_dir / 'enabled-fn.png')
                         session.press('fn', settle=0)
                         wait_guest(3)
                         screenshot('photo-after-fn')
-                        report['guides_after_fn'] = inspect_masks(args.out_dir / 'photo-after-fn.png')
+                        report['guides_after_fn'] = inspect_masks(args.out_dir / 'photo-after-fn.png', lcd_rows)
                         if not report['guides_after_fn']['visible']:
                             display_failures.append('Photo mask did not return after Fn')
                     if args.evf_check:
@@ -432,7 +465,7 @@ def run(args):
                         session.press('eye-sensor', settle=0)
                         wait_guest(6)
                         screenshot('lcd-after-evf')
-                        if not inspect_masks(args.out_dir / 'lcd-after-evf.png')['visible']:
+                        if not inspect_masks(args.out_dir / 'lcd-after-evf.png', lcd_rows)['visible']:
                             display_failures.append('LCD photo mask did not return after EVF')
                     expected = {}
                     for shot in range(args.shots):
@@ -441,7 +474,7 @@ def run(args):
                         hold_guest_shutter(session.qmp, wait_guest)
                         print(f'Shutter {shot + 1} sent', flush=True)
                         if args.raw_only:
-                            wait_capture_file(shot + 1)
+                            wait_capture_file(shot + 1, cropped=True)
                             wait_guest(5)
                             screenshot(f'raw-shot-{shot + 1}')
                             continue
@@ -471,7 +504,7 @@ def run(args):
                         session.press('shutter-half', settle=0)
                         wait_guest(5)
                         screenshot('photo-after-playback')
-                        report['guides_after_playback'] = inspect_masks(args.out_dir / 'photo-after-playback.png')
+                        report['guides_after_playback'] = inspect_masks(args.out_dir / 'photo-after-playback.png', lcd_rows)
                         if not report['guides_after_playback']['visible']:
                             display_failures.append('Photo mask did not return after playback')
                     if args.off_check:
@@ -480,7 +513,7 @@ def run(args):
                         if 'disabled' not in log:
                             raise RuntimeError('MENU navigation did not switch the module OFF')
                         screenshot('module-off')
-                        report['lcd_guides_off'] = verify_unmasked(args.out_dir / 'module-off.png')
+                        report['lcd_guides_off'] = verify_unmasked(args.out_dir / 'module-off.png', lcd_rows)
                         if args.menu_check:
                             report['off_retained_scene'] = verify_center_unchanged(
                                 args.out_dir / 'default-off.png', args.out_dir / 'module-off.png')
@@ -544,7 +577,8 @@ def run(args):
                         # a stock JPEG independently of the first boot's RAW selection.
                         hold_guest_shutter(session.qmp, wait_guest)
                         number = args.shots + int(args.off_check) + 1
-                        wait_capture_file(number)
+                        # This fresh guest uses the factory 3:2 Backup input.
+                        wait_capture_file(number, stock_wide=False)
                         screenshot('cold-boot-stock-shot')
                         report['cold_boot']['module_log'] = session.sh('cat /tmp_bt/mods/photo_scope_239.log 2>/dev/null')
                         if 'jpeg-cropped' in report['cold_boot']['module_log']:
@@ -564,7 +598,12 @@ def run(args):
                 if report['jpegs'] or 'jpeg-cropped' in report['module_log']:
                     raise ValueError('RAW-only mode unexpectedly produced a cropped JPEG')
             else:
-                verify_outputs(report['jpegs'], expected)
+                cold_name = f'DCIM/100MSDCF/DSC{args.shots + int(args.off_check) + 1:05}.JPG'
+                if set(report['jpegs']) != set(expected):
+                    raise ValueError('The virtual card contains missing or unexpected JPEG files')
+                for name, cropped in expected.items():
+                    verify_outputs({name: report['jpegs'][name]}, {name: cropped}, args.native_wide,
+                                   False if args.cold_boot_check and name == cold_name else None)
             if args.raw_jpeg or args.raw_only:
                 raw_files = sorted(exported.rglob('*.ARW'))
                 if len(raw_files) != args.shots + int(args.off_check):
@@ -579,8 +618,9 @@ def run(args):
                             marker.parent.mkdir(parents=True, exist_ok=True)
                             marker.touch()
                     result = verify_arw(before, exported, expected_size=(6048, 4024))
-                    if result['preview_size'] != [1616, 1080]:
-                        raise ValueError('RAW full-frame preview changed')
+                    preview = [1920, 1080] if args.native_wide else [1616, 1080]
+                    if result['preview_size'] != preview:
+                        raise ValueError('Unexpected native RAW preview size')
                     data = raw.read_bytes()
                     offset = result['strip_offset']
                     result['raw_strip_sha256'] = hashlib.sha256(
@@ -613,6 +653,8 @@ def main():
     parser.add_argument('--out-dir', type=Path, required=True)
     parser.add_argument('--bionz-root', type=Path, default=Path('/opt/bionz'))
     parser.add_argument('--shots', type=int, choices=range(1, 17), default=2)
+    parser.add_argument('--native-wide', action='store_true',
+                        help='Select stock 16:9 before loading; verify ON/OFF keep it and RAW samples are unchanged')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--raw-jpeg', action='store_true')
     mode.add_argument('--raw-only', action='store_true')
@@ -644,6 +686,8 @@ def main():
         parser.error('--with-lut requires --menu-check')
     if args.fn_check and not args.menu_check:
         parser.error('--fn-check requires --menu-check')
+    if args.native_wide and not args.menu_check:
+        parser.error('--native-wide requires --menu-check')
     if args.movie_check and not args.menu_check:
         parser.error('--movie-check requires --menu-check')
     if args.ram_package and (not args.menu_check or args.with_movie or args.with_lut):
