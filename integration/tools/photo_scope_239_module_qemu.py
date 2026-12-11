@@ -21,6 +21,14 @@ def verify_guest_log(data):
         raise RuntimeError('Guest entered exception monitor; the run cannot continue as a valid baseline')
 
 
+def recording_visible(path):
+    from PIL import Image
+
+    with Image.open(path) as image:
+        pixels = image.convert('RGB').crop((0, 330, 130, 415)).getdata()
+        return sum(red > 150 and green < 90 and blue < 90 for red, green, blue in pixels) >= 40
+
+
 def verify_outputs(images, cropped_names, native_wide=False, stock_wide=None):
     if not images or len(images) != len(cropped_names):
         raise ValueError('The virtual card does not contain every requested shot')
@@ -396,11 +404,15 @@ def run(args):
                             args.out_dir / 'default-off.png', (61, 419) if args.native_wide else (89, 391))
                         if args.movie_check:
                             session.press('movie', settle=0)
-                            time.sleep(3)  # Established short-clip wall-clock recipe.
+                            wait_guest(3)  # Let the native start transition finish before STOP.
                             screenshot('default-off-movie')
+                            if not recording_visible(args.out_dir / 'default-off-movie.png'):
+                                raise RuntimeError('Stock recording did not reach the visible REC state')
                             session.press('movie', settle=0)
                             wait_guest(30)
                             screenshot('default-off-movie-return')
+                            if recording_visible(args.out_dir / 'default-off-movie-return.png'):
+                                raise RuntimeError('Stock recording did not stop; photo toggle was not attempted')
                         if args.fn_check:
                             session.press('fn', settle=0)
                             wait_guest(3)
@@ -429,8 +441,10 @@ def run(args):
                         display_failures.append('LCD photo mask absent or center not visible')
                     if args.movie_check:
                         session.press('movie', settle=0)
-                        time.sleep(3)
+                        wait_guest(3)
                         screenshot('enabled-movie')
+                        if not recording_visible(args.out_dir / 'enabled-movie.png'):
+                            raise RuntimeError('Recording with photo ON did not reach the visible REC state')
                         report['movie_surface'] = verify_menu_surface(
                             args.out_dir / 'default-off-movie.png', args.out_dir / 'enabled-movie.png')
                         report['movie_retained_scene'] = verify_center_unchanged(
@@ -438,6 +452,8 @@ def run(args):
                         session.press('movie', settle=0)
                         wait_guest(30)
                         screenshot('photo-after-movie')
+                        if recording_visible(args.out_dir / 'photo-after-movie.png'):
+                            raise RuntimeError('Recording with photo ON did not stop')
                         report['guides_after_movie'] = inspect_masks(args.out_dir / 'photo-after-movie.png', lcd_rows)
                         if not report['guides_after_movie']['visible']:
                             display_failures.append('Photo mask did not return after movie')
