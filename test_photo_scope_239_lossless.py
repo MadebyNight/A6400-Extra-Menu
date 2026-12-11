@@ -64,6 +64,69 @@ class LosslessCropTests(unittest.TestCase):
         self.assertEqual(source.raw[:len(data)], data)
         return status, output.raw[:result.bytes], result
 
+    def test_qemu_synthetic_header_geometry_and_extent_boundaries(self):
+        # Compile the added model block itself, so checks exercise the shipped
+        # patch rather than a second Python implementation of its conditions.
+        patch = (ROOT / 'integration/patches/qemu_tanz_header_geometry.patch').read_text()
+        block = '\n'.join(line[1:] for line in patch.splitlines()
+                          if line.startswith('+') and not line.startswith('+++'))
+        source = Path(self.temporary.name) / 'qemu-header.c'
+        library = source.with_suffix('.so')
+        source.write_text('''#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stddef.h>
+#define SA_TANZ_SORT_MAX_DIM 16384u
+#define MEMTX_OK 0
+#define MEMTXATTRS_UNSPECIFIED 0
+#define LOG_UNIMP 0
+#define g_autofree __attribute__((cleanup(free_buffer)))
+#define g_malloc malloc
+#define qemu_log_mask(...) ((void)0)
+static void free_buffer(void *p) { free(*(void **)p); }
+static int address_space_memory;
+static const uint8_t *header;
+static size_t header_bytes;
+static uint32_t ldl_le_p(const uint8_t *p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+static int address_space_read(void *space, uint32_t pa, int attrs, void *out, size_t bytes) {
+    (void)space; (void)pa; (void)attrs;
+    if (bytes > header_bytes) return 1;
+    memcpy(out, header, bytes);
+    return MEMTX_OK;
+}
+uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
+                  uint32_t extent, uint32_t height) {
+    uint8_t d[0x3c] = {0};
+    uint32_t epa = 0x04000000, d10 = epa + payload_offset;
+    uint32_t num_ext = 1, t_height = height, out_w = 5920;
+    memcpy(d + 0x34, &extent, 4);
+    memcpy(d + 0x38, &epa, 4);
+    header = input; header_bytes = bytes;
+''' + block + '\nreturn out_w;\n}\n')
+        subprocess.run(['cc', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
+                        '-shared', '-fPIC', str(source), '-o', str(library)], check=True)
+        model = ctypes.CDLL(str(library)).geometry
+        model.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32,
+                          ctypes.c_uint32, ctypes.c_uint32]
+        model.restype = ctypes.c_uint32
+        header = b'\xff\xd8\xff\xc0\x00\x11\x08' + struct.pack('>HH', 3376, 6000) + bytes(10)
+        self.assertEqual(model(header, len(header), len(header), 0x100001, 3376), 6000)
+        for label, data, offset, extent, height in (
+                ('not-write', header, len(header), 0x100000, 3376),
+                ('empty', header, 0, 0x100001, 3376),
+                ('extent-end', header, 128, 129, 3376),
+                ('over-limit', header, 65537, 0x100001, 3376),
+                ('unreadable', header, len(header) + 1, 0x100001, 3376),
+                ('truncated', header[:10], 10, 0x100001, 3376),
+                ('height', header, len(header), 0x100001, 4000),
+                ('odd-width', header[:9] + struct.pack('>H', 6001), 11, 0x100001, 3376),
+                ('zero-width', header[:9] + b'\0\0', 11, 0x100001, 3376),
+                ('huge-width', header[:9] + struct.pack('>H', 16386), 11, 0x100001, 3376)):
+            with self.subTest(label=label):
+                self.assertEqual(model(data, len(data), offset, extent, height), 5920)
+
     def test_guide_receipt_checks_alpha_blending_on_bright_and_dark_backgrounds(self):
         sys.path.insert(0, str(ROOT / 'integration/tools'))
         try:
@@ -122,6 +185,18 @@ class LosslessCropTests(unittest.TestCase):
             wrong.paste((0, 0, 0) if rectangle[1] != 60 else (255, 255, 255), rectangle)
             wrong.save(path)
             self.assertFalse(inspect_masks(path)['visible'])
+        wide = self.Image.open(other).copy()
+        wide.paste((32, 32, 32), (0, 0, 80, 480))
+        wide.paste((0, 0, 0), (0, 0, 640, 61))
+        wide.paste((0, 0, 0), (0, 419, 640, 480))
+        wide.paste((255, 255, 255), (375, 47, 426, 61))  # Native HUD above mask.
+        wide.save(path)
+        self.assertTrue(inspect_masks(path, (61, 419))['visible'])
+        with self.assertRaises(ValueError):
+            verify_unmasked(path, (61, 419))
+        wide.paste((255, 255, 255), (500, 47, 540, 61))  # A hole elsewhere still fails.
+        wide.save(path)
+        self.assertFalse(inspect_masks(path, (61, 419))['visible'])
         wrong = image.copy()
         wrong.paste((0, 0, 0), (80, 200, 380, 280))
         wrong.save(path)
@@ -145,6 +220,15 @@ class LosslessCropTests(unittest.TestCase):
                  'frame_sizes': [[6000, 4000], [1616, 1080]], 'thumbnail_size': [160, 120],
                  'preview_rgb_mae': [[1, 2, 3]]}
         verify_outputs({'one': cropped, 'two': stock}, {'one': True, 'two': False})
+        wide = {**cropped, 'frame_sizes': [[6000, 2512], [1920, 803]]}
+        stock_wide = {**stock, 'height': 3376, 'exif_size': [6000, 3376],
+                      'frame_sizes': [[6000, 3376], [1920, 1080]]}
+        verify_outputs({'one': wide, 'two': stock_wide}, {'one': True, 'two': False}, native_wide=True)
+        verify_outputs({'two': stock}, {'two': False}, native_wide=True, stock_wide=False)
+        with self.assertRaises(ValueError):
+            verify_outputs({'two': stock}, {'two': False}, native_wide=True)
+        with self.assertRaises(ValueError):
+            verify_outputs({'one': cropped}, {'one': True}, native_wide=True)
         with self.assertRaises(ValueError):
             verify_outputs({'one': cropped}, {'one': True, 'two': False})
         for change in ({'frame_sizes': [[6000, 2512], [1616, 1080]]},
@@ -655,6 +739,8 @@ class LosslessCropTests(unittest.TestCase):
                     vm.reg_write(getattr(arm, f'UC_ARM_REG_D{index}'), 0x1234000000000000 + index)
             elif address == 0x1573A2D0:
                 vm.reg_write(arm.UC_ARM_REG_R0, movie_status[0])
+            elif address in (0x158C92EC, 0x15735254, 0x1573923C, 0x15737520):
+                raise AssertionError("Photo masks must not allocate a model request or change camera settings")
             else:
                 return
             vm.reg_write(arm.UC_ARM_REG_PC, vm.reg_read(arm.UC_ARM_REG_LR))
@@ -687,6 +773,7 @@ class LosslessCropTests(unittest.TestCase):
         for context in (0, 1, 2):
             for count in (0, 4):
                 for width, height, x, y in ((540, 480, 50, 0), (640, 428, 0, 26),
+                                             (640, 480, 0, 0), (640, 360, 0, 60),
                                              (641, 480, 0, 0), (640, 480, 1, 0)):
                     with self.subTest(context=context, grid_count=count, viewport=(width, height, x, y)):
                         machine.mem_write(widget + 0x808, struct.pack('<I', context))
@@ -704,8 +791,10 @@ class LosslessCropTests(unittest.TestCase):
                             self.assertEqual(machine.mem_read(lines + 0x1EC, 1)[0], count + 2 if active else count)
                             if active:
                                 self.assertEqual(bytes(machine.mem_read(records, count * 44)), native_records[:count * 44])
-                                top = y + height * 744 / 4000
-                                bottom = y + height * 3256 / 4000
+                                wide = (width, height, x, y) in ((640, 480, 0, 0), (640, 360, 0, 60))
+                                fraction = 432 / 3376 if wide else 744 / 4000
+                                top = y + height * fraction
+                                bottom = y + height * (1 - fraction)
                                 for index, expected_y, expected_height in ((0, y, top - y), (1, bottom, y + height - bottom)):
                                     actual = masks[-2 + index]
                                     self.assertEqual(actual[:2], (count + index, x))
