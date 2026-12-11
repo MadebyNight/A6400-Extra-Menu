@@ -68,7 +68,7 @@ PYEOF
 
 mkdir -p "$OUT" "$OUT/release" "$OUT/lut_packs" "$MLV2_OUT"
 
-common=(-target thumb-linux-gnueabi -mcpu=cortex_a5 -mfloat-abi=softfp
+common=(-target thumb-linux-gnueabi -mcpu=cortex_a5-neon -mfpu=vfpv3-d16 -mfloat-abi=softfp
         -Xclang -target-feature -Xclang +no-movt
         -Os -ffreestanding -fno-builtin -nostdlib -nostartfiles
         -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables -fomit-frame-pointer
@@ -97,7 +97,7 @@ check_elf_syms "$MLV2_OUT/core.elf"
 "$PY" "$MLV2_SRC/package.py" "$MLV2_OUT" --target ilce_6400
 
 zig_cc -target arm-linux-musleabi -static -Os -s -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    -Wall -Wextra -Werror -mcpu=cortex_a5 -mfloat-abi=softfp \
+    -Wall -Wextra -Werror -mcpu=cortex_a5-neon -mfpu=vfpv3-d16 -mfloat-abi=softfp \
     "$MLV2_SRC/mlv2_guard.c" -o "$MLV2_OUT/mlv2_guard_compact.elf"
 
 # 2. Generate SD LUT packs & Chinese '模組' tab icon RLE
@@ -283,6 +283,26 @@ check_elf_syms "$OUT/cine422.elf"
     --submenu-item "錄影降噪:0:關閉降噪|原廠預設" \
     --out "$OUT/Cine422.mod" > "$OUT/cine422_pack.json"
 
+# PhotoScope239.mod (2019 FW 2.00, default OFF, lossless JPEG crop)
+for source in photo_scope_239 photo_scope_239_lossless photo_scope_239_geometry photo_scope_239_guides; do
+    zig_cc "${common[@]}" -Xclang -target-feature -Xclang -neon -fpie -fvisibility=hidden -I"$MODS_SRC" -c "$MODS_SRC/$source.c" -o "$OUT/$source.o"
+    check_relocs_and_syms "$OUT/$source.o"
+done
+zig_cc "${common[@]}" -fpie -fvisibility=hidden -I"$MODS_SRC" -c "$MODS_SRC/photo_scope_239_trampoline.S" -o "$OUT/photo_scope_239_trampoline.o"
+check_relocs_and_syms "$OUT/photo_scope_239_trampoline.o"
+zig_ld --build-id=none --no-gc-sections -T "$MLV2_SRC/mod_v2.ld" \
+    "$OUT/photo_scope_239.o" "$OUT/photo_scope_239_lossless.o" \
+    "$OUT/photo_scope_239_geometry.o" "$OUT/photo_scope_239_guides.o" \
+    "$OUT/photo_scope_239_trampoline.o" -o "$OUT/photo_scope_239.elf"
+check_elf_syms "$OUT/photo_scope_239.elf"
+"$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/photo_scope_239.elf" --name "超宽幅" \
+    --on photo_scope_239_on --off photo_scope_239_off --bss 8192 \
+    --hook "0x075c14a4:2de9f04f83b0044602af0d46:photo_scope_239_header" \
+    --hook "0x15ad5058:90b599b002af0446002107f12c00:photo_scope_239_grid" \
+    --hook "0x15ac0f4a:13f009fa284678f4c2e92046:photo_scope_239_grid_delete" \
+    --reloc-layout "$MLV2_SRC/reference_layout_ilce6400.txt" \
+    --out "$OUT/PhotoScope239.mod" > "$OUT/photo_scope_239_pack.json"
+
 # 12. Build SafeReset.mod (Universal 2019/2021 Tab 7 One-Click Safe Factory Reset, default Cancel)
 zig_cc "${common[@]}" -fpie -fvisibility=hidden -I"$MODS_SRC" -c "$MODS_SRC/safe_reset.c" -o "$OUT/safe_reset.o"
 check_relocs_and_syms "$OUT/safe_reset.o"
@@ -295,10 +315,10 @@ check_elf_syms "$OUT/safe_reset.elf"
 
 # 13. Build freekb.elf (--sd-guard exFAT/FAT32/FAT16 killswitch) & reset_stock_isp.elf helpers
 zig_cc -target arm-linux-musleabi -static -Os -s -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    -Wall -Wextra -Werror -mcpu=cortex_a5 -mfloat-abi=softfp \
+    -Wall -Wextra -Werror -mcpu=cortex_a5-neon -mfpu=vfpv3-d16 -mfloat-abi=softfp \
     "$TOOLS_DIR/freekb.c" -o "$OUT/freekb.elf"
 
-zig_cc -target arm-linux-gnueabi -mcpu=cortex_a5 -mfloat-abi=softfp \
+zig_cc -target arm-linux-gnueabi -mcpu=cortex_a5-neon -mfpu=vfpv3-d16 -mfloat-abi=softfp \
     -static -Os -ffreestanding -fno-builtin -nostdlib -e _start \
     -Wl,--gc-sections -ffunction-sections -fdata-sections \
     -I"$MODS_SRC" "$TOOLS_DIR/reset_stock_isp.c" -o "$OUT/reset_stock_isp.elf"

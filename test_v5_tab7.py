@@ -1,7 +1,15 @@
 """Host-only unit tests for V5.3.0 Tab 7 open-source tooling and tables."""
 from pathlib import Path
+import hashlib
 import importlib.util
+import io
+import json
+import re
+import shutil
 import struct
+import subprocess
+import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -98,6 +106,101 @@ class V5Tab7Tests(unittest.TestCase):
             blob = out_bin.read_bytes()
             self.assertEqual(len(blob), 1888)
             self.assertEqual(blob[:4], b"FLUT")
+
+    def test_photo_delivery_preserves_existing_installer_and_rejects_auto_on(self):
+        packages = load_module("scope_packages", V5_ROOT / "tools/build_v5_packages.py")
+        packer = load_module("scope_packer", V5_ROOT / "tools/pack_mod_v2.py")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base, build = root / "base", root / "build"
+            package = base / "local-boot-package"
+            (package / "persistent").mkdir(parents=True)
+            (build / "loader").mkdir(parents=True)
+            (base / "installer.exe").write_bytes(b"unchanged executable")
+            originals = {"core.bin": b"old core", "mlv2.req": b"old request",
+                         "mlv2_guard_compact.elf": b"old guard", "FilmSimLUT.mod": b"unchanged LUT"}
+            buffer = io.BytesIO()
+            artifacts = []
+            with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+                for name, data in originals.items():
+                    entry = tarfile.TarInfo(name)
+                    entry.size = len(data)
+                    archive.addfile(entry, io.BytesIO(data))
+                    artifacts.append({"dest": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+            tar_data = buffer.getvalue()
+            bootstrap = packages.make_bootstrap_sh('old', hashlib.sha256(tar_data).hexdigest(),
+                                                    len(tar_data)).encode()
+            bootstrap = re.sub(rb'if test "\$LIBOBJ_REV" = "2019" && test -f "\$STAGE/(?:Photo|Movie)Scope.*?\nfi\n',
+                               b'', bootstrap, flags=re.DOTALL)
+            (package / "persistent/a6400-film-boot-v15.tar").write_bytes(tar_data)
+            (package / "bootstrap-local.sh").write_bytes(bootstrap)
+            manifest = {"package_id": "old", "edition": "fixture", "artifacts": artifacts,
+                        "boot_tar_sha256": hashlib.sha256(tar_data).hexdigest(), "boot_tar_bytes": len(tar_data),
+                        "bootstrap_sha256": hashlib.sha256(bootstrap).hexdigest()}
+            (package / "manifest.json").write_text(json.dumps(manifest))
+            for name in ("core.bin", "mlv2.req", "mlv2_guard_arm"):
+                (build / "loader" / name).write_bytes(b"new " + name.encode())
+            module = packer.pack_smod_v2("超宽幅", b"\x00\xbf\x00\xbf", on_off=1, bss_size=8192)
+            (build / "PhotoScope239.mod").write_bytes(module)
+            destination = packages.build_photo_scope_update(base, build, root / "delivery")
+            self.assertEqual((destination / "installer.exe").read_bytes(), b"unchanged executable")
+            final_package = destination / "local-boot-package"
+            final_manifest = json.loads((final_package / "manifest.json").read_text())
+            final_bootstrap = (final_package / "bootstrap-local.sh").read_bytes()
+            self.assertEqual(hashlib.sha256(final_bootstrap).hexdigest(), final_manifest["bootstrap_sha256"])
+            self.assertIn(b'if test "$LIBOBJ_REV" = "2019"; then', final_bootstrap)
+            with tarfile.open(final_package / "persistent/a6400-film-boot-v15.tar") as archive:
+                self.assertEqual(archive.extractfile("FilmSimLUT.mod").read(), originals["FilmSimLUT.mod"])
+                self.assertEqual(archive.extractfile("PhotoScope239.mod").read(), module)
+                self.assertEqual(archive.extractfile("core.bin").read(), b"new core.bin")
+            (base / "a6400_win_deploy.exe").write_bytes(b"old installer")
+            with self.assertRaisesRegex(ValueError, "rebuilt recovery-checked installer"):
+                packages.build_photo_scope_update(base, build, root / "missing-installer")
+            installer = root / "a6400_win_deploy.exe"
+            installer.write_bytes(b"rebuilt installer")
+            cli = subprocess.run([sys.executable, str(V5_ROOT / "tools/build_v5_packages.py"),
+                                  "--photo-scope-base", str(base), "--photo-scope-build", str(build),
+                                  "--photo-scope-out", str(root / "cli-delivery"),
+                                  "--windows-installer", str(installer)], capture_output=True, text=True)
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            self.assertEqual((root / "cli-delivery/a6400_win_deploy.exe").read_bytes(), installer.read_bytes())
+            self.assertEqual((package / "bootstrap-local.sh").read_bytes(), bootstrap)
+            with self.assertRaises(ValueError):
+                packages.build_photo_scope_update(base, build, destination)
+            auto_on = bytearray(module)
+            struct.pack_into("<I", auto_on, 8, struct.unpack_from("<I", auto_on, 8)[0] | 8)
+            (build / "PhotoScope239.mod").write_bytes(auto_on)
+            with self.assertRaisesRegex(ValueError, "default-OFF"):
+                packages.build_photo_scope_update(base, build, root / "auto-on", installer=installer)
+            self.assertFalse((root / "auto-on").exists())
+            (build / "PhotoScope239.mod").write_bytes(module)
+            (package / "bootstrap-local.sh").write_bytes(bootstrap + b"# corrupted\n")
+            with self.assertRaisesRegex(ValueError, "integrity"):
+                packages.build_photo_scope_update(base, build, root / "corrupt", installer=installer)
+            self.assertFalse((root / "corrupt").exists())
+
+    @unittest.skipUnless(shutil.which("sh"), "POSIX shell unavailable")
+    def test_installer_rollback_removes_hook_and_preserves_other_preload_entries(self):
+        deploy = load_module("scope_rollback", REPO_ROOT / "tools/pmca_deploy_v3_clite.py")
+        for another_hook in (False, True):
+            with self.subTest(another_hook=another_hook), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "etc").mkdir()
+                (root / "tmp").mkdir()
+                preload = root / "etc/ld.so.preload"
+                preload.write_text("/etc/a6400-autoexec.so\n" + ("/etc/other.so\n" if another_hook else ""))
+                for name in ("etc/a6400-autoexec.so", "tmp/autoexec.sh", "tmp/a6400-film-boot-v15.tar"):
+                    (root / name).write_text("fixture")
+                steps = [re.sub(r"/(etc|tmp)/", lambda match: f"{root}/{match[1]}/", step)
+                         .replace("/bin/busybox ", "") for step in deploy.build_rollback_steps()]
+                result = subprocess.run(["sh", "-e", "-c", "\n".join(steps)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for name in ("etc/a6400-autoexec.so", "tmp/autoexec.sh", "tmp/a6400-film-boot-v15.tar"):
+                    self.assertFalse((root / name).exists())
+                if another_hook:
+                    self.assertEqual(preload.read_text(), "/etc/other.so\n")
+                else:
+                    self.assertFalse(preload.exists())
 
 
 if __name__ == "__main__":

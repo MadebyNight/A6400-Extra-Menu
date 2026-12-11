@@ -239,6 +239,8 @@ static const char *tr_text(const char *s, int lang) {
     if (!ml_strcmp(s, "螢幕校色"))       return lang == LANG_ZH_CN ? "屏幕校色" : "LCD Color Cal";
     if (!ml_strcmp(s, "電影 10b 4:2:2")) return lang == LANG_ZH_CN ? "电影 10b 4:2:2" : "Cinema 10b 4:2:2";
     if (!ml_strcmp(s, "安全復位還原"))   return lang == LANG_ZH_CN ? "安全复位还原" : "Safe Reset";
+    if (!ml_strcmp(s, "超宽幅") || !ml_strcmp(s, "照片 2.39:1"))
+        return lang == LANG_ZH_CN ? "超宽幅" : "Photo 2.39:1";
     /* Cine422 submenu labels & options */
     if (!ml_strcmp(s, "錄影模式"))       return lang == LANG_ZH_CN ? "录影模式" : "Video Mode";
     if (!ml_strcmp(s, "6K超採1080 10b")) return lang == LANG_ZH_CN ? "6K超采1080 10b" : "6K->1080 10b";
@@ -628,7 +630,8 @@ static int parse_mod(const char *path, Mod *m) {
         }
         m->data_off = 68u + m->hook_count * 40u;
     } else if (ok && h2->magic == SMOD_MAGIC && h2->version == 2u && h2->hook_count <= SMOD_MAX_HOOKS &&
-               h2->code_size && !(h2->code_size & 3u) && h2->code_size + h2->bss_size <= 1024u * 1024u &&
+               h2->code_size && !(h2->code_size & 3u) && h2->code_size <= 1024u * 1024u &&
+               h2->bss_size <= 1024u * 1024u - h2->code_size &&
                (!h2->on_off || ((h2->on_off & 1u) && h2->on_off < h2->code_size)) &&
                (!h2->off_off || ((h2->off_off & 1u) && h2->off_off < h2->code_size))) {
         m->kind = KIND_V2;
@@ -644,7 +647,9 @@ static int parse_mod(const char *path, Mod *m) {
             SmodV2Hook hk;
             ok = ml_read(fd, &hk, sizeof(hk)) == (int)sizeof(hk) && hk.patch_size >= 1u &&
                  hk.patch_size <= SMOD_MAX_PATCH && hk.target_addr >= 0x00100000u &&
-                 (hk.fixup_off == SMOD_V2_NO_FIXUP || hk.fixup_off + 4u <= hk.patch_size);
+                 hk.target_addr <= 0xffffffffu - hk.patch_size &&
+                 (hk.fixup_off == SMOD_V2_NO_FIXUP ||
+                  (hk.patch_size >= 4u && hk.fixup_off <= hk.patch_size - 4u));
             if (!ok) break;
             m->hooks[i].target = hk.target_addr;
             m->hooks[i].size = hk.patch_size;
@@ -1239,11 +1244,37 @@ static int load_code(Mod *m) {
     return 0;
 }
 
+static int keep_hooks_when_off(const Mod *m) {
+    /* PhotoScope239 must finish descriptors for a file already being written.
+     * Its OFF entry stops cropping new images and removes the LCD guides.
+     */
+    return !ml_strcmp(m->name, "螢幕 60fps") || !ml_strcmp(m->name, "超宽幅") ||
+           !ml_strcmp(m->name, "照片 2.39:1");
+}
+
 static void sync_sub_config(const Mod *m) {
     if (m->kind != KIND_V2 || !m->sub_count || !m->addr) return;
     uint8_t *dst = (uint8_t *)(m->addr + m->code_size + m->sub_bss_off);
     for (uint32_t i = 0; i < m->sub_count; i++) dst[i] = m->sub_vals[i];
     ml_flush_all((uint32_t)dst, (uint32_t)dst + m->sub_count);
+}
+
+static int start_lifecycle(Mod *m, int on_arg) {
+    m->enabled = 1;
+    m->off_called = 0;
+    if (m->kind == KIND_V2 && m->on_off) call_entry(m->addr + m->on_off, on_arg);
+    /* PhotoScope239 publishes its verified enabled state in the first bss word.
+     * Keep an unsupported library in passthrough and show ERR in the menu.
+     */
+    if (m->kind == KIND_V2 && (!ml_strcmp(m->name, "超宽幅") || !ml_strcmp(m->name, "照片 2.39:1")) &&
+        (m->map_size < m->code_size + 4u || !*(volatile uint32_t *)(m->addr + m->code_size))) {
+        m->enabled = 0;
+        m->invalid = 1;
+        m->off_called = 1;
+        ml_log("mod_on_rejected", m->addr);
+        return 0;
+    }
+    return 1;
 }
 
 /* Apply the hooks of a mod whose code is loaded and verified, then run its on() entry.
@@ -1263,9 +1294,7 @@ static void enable_loaded(Mod *m, int on_arg) {
         }
         ml_patch_code(hk->target, bytes, hk->size);
     }
-    m->enabled = 1;
-    m->off_called = 0;
-    if (m->kind == KIND_V2 && m->on_off) call_entry(m->addr + m->on_off, on_arg);
+    if (!start_lifecycle(m, on_arg)) return;
     if (m->kind == KIND_V1 && (m->flags & SMOD_V1_FLAG_LIFECYCLE)) call_entry(m->addr, 1);
     /* Allow SMOD v2 submenu/popup mods to restore saved user preferences during boot auto-on (on_arg==3). */
     if (m->kind == KIND_V2 && m->sub_count && m->addr) {
@@ -1290,7 +1319,7 @@ static void enable_loaded(Mod *m, int on_arg) {
             /* RearLcd60fps shares its libbackup.so Backup_read(+0x1204) hook with Wifi5GHz.
              * Keep its hook permanently installed in transparent passthrough mode even when
              * saved OFF or toggled OFF, so Wifi5GHz never loses 5GHz regulatory overrides (Postmortem #30). */
-            if (!ml_strcmp(m->name, "螢幕 60fps")) {
+            if (keep_hooks_when_off(m)) {
                 m->enabled = 0;
                 m->off_called = 1;
                 ml_log("mod_saved_off", m->addr);
@@ -1308,15 +1337,13 @@ static void enable_loaded(Mod *m, int on_arg) {
 }
 
 static void toggle_ex(Mod *m, int on_arg) {
-    int keep_hook = !ml_strcmp(m->name, "螢幕 60fps");
+    int keep_hook = keep_hooks_when_off(m);
     if (!m->enabled) {
         if (m->invalid) return;
         if (m->stale) { m->invalid = 1; return; }
         if (keep_hook && m->addr != 0u) {
             /* Hook is already permanently installed in passthrough mode; just re-enable! */
-            m->enabled = 1;
-            m->off_called = 0;
-            if (m->kind == KIND_V2 && m->on_off) call_entry(m->addr + m->on_off, on_arg);
+            if (!start_lifecycle(m, on_arg)) return;
             ml_log("mod_on", m->addr);
             return;
         }
