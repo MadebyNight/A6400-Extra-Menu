@@ -37,7 +37,7 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def build_photo_scope_update(base: Path, build: Path, destination: Path, *,
+def build_photo_scope_update(base: Path, build: Path, destination: Path, *, include_movie: bool = False,
                              installer: Path | None = None) -> Path:
     """Update an existing installer while preserving its other modules and tools."""
     if destination.exists():
@@ -65,6 +65,17 @@ def build_photo_scope_update(base: Path, build: Path, destination: Path, *,
             struct.unpack_from("<I", module, 8)[0] & 8 or
             module[12:44].split(b"\0")[0].decode("utf-8") != "超宽幅"):
         raise ValueError("PhotoScope239 delivery must use the default-OFF 超宽幅 module")
+    added_modules = {"PhotoScope239.mod"}
+    if include_movie:
+        movie = (build / "MovieScope235.mod").read_bytes()
+        if (len(movie) < 220 or struct.unpack_from("<2I", movie) != (0x444F4D53, 2) or
+                struct.unpack_from("<I", movie, 8)[0] != 44 or
+                movie[12:44].split(b"\0")[0].decode("utf-8") != "視頻寬銀幕" or
+                struct.unpack_from("<IBB", movie, len(movie) - 152) != (0x554E4D53, 1, 0) or
+                movie[-140:-138] != b"\x03\x02"):
+            raise ValueError("MovieScope235 delivery must restore a saved mode and initially select OFF")
+        replacements["MovieScope235.mod"] = movie
+        added_modules.add("MovieScope235.mod")
     known = {entry["dest"]: entry for entry in manifest["artifacts"]}
     output = io.BytesIO()
     artifacts = []
@@ -84,13 +95,15 @@ def build_photo_scope_update(base: Path, build: Path, destination: Path, *,
             entry.size = len(data)
             target.addfile(entry, io.BytesIO(data))
             artifacts.append({**known[entry.name], "size": len(data), "sha256": sha256_bytes(data)})
-        if set(replacements) != {"PhotoScope239.mod"}:
+        if set(replacements) != added_modules:
             raise ValueError("Base installer is missing required Mod Loader artifacts")
-        entry = tarfile.TarInfo("PhotoScope239.mod")
-        entry.size, entry.mode, entry.mtime = len(module), 0o644, 1764200000
-        target.addfile(entry, io.BytesIO(module))
-        artifacts.append({"dest": entry.name, "size": len(module), "mode": entry.mode,
-                          "role": "mod_2019", "sha256": sha256_bytes(module)})
+        for name in sorted(added_modules):
+            payload = replacements[name]
+            entry = tarfile.TarInfo(name)
+            entry.size, entry.mode, entry.mtime = len(payload), 0o644, 1764200000
+            target.addfile(entry, io.BytesIO(payload))
+            artifacts.append({"dest": entry.name, "size": len(payload), "mode": entry.mode,
+                              "role": "mod_2019", "sha256": sha256_bytes(payload)})
     data = output.getvalue()
     tar_hash = sha256_bytes(data)
     text = harden_bootstrap(bootstrap.decode("utf-8"))
@@ -101,11 +114,12 @@ def build_photo_scope_update(base: Path, build: Path, destination: Path, *,
     anchor = 'if test "$LIBOBJ_REV" = "2019" || test "$LIBOBJ_REV" = "2021"; then'
     if text.count(anchor) != 1 or "PhotoScope239.mod" in text:
         raise ValueError("Unrecognized base module staging")
-    text = text.replace(anchor, 'if test "$LIBOBJ_REV" = "2019"; then\n'
-                        '    "$BB" cp "$STAGE/PhotoScope239.mod" "$RAM/mods/PhotoScope239.mod" || fail stage_scope239_mod\n'
-                        'fi\n' + anchor)
+    staging = ''.join(f'    "$BB" cp "$STAGE/{name}" "$RAM/mods/{name}" || fail stage_{name.split(".")[0]}\n'
+                      for name in sorted(added_modules))
+    text = text.replace(anchor, 'if test "$LIBOBJ_REV" = "2019"; then\n' + staging + 'fi\n' + anchor)
     text = text.replace(manifest["package_id"], tar_hash[:16])
-    manifest.update(package_id=tar_hash[:16], edition=manifest["edition"] + "+PhotoScope239-Safety",
+    edition = "+PhotoScope239-MovieScope235" if include_movie else "+PhotoScope239-Safety"
+    manifest.update(package_id=tar_hash[:16], edition=manifest["edition"] + edition,
                     built_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     base_boot_tar_sha256=manifest["boot_tar_sha256"],
                     boot_tar_sha256=tar_hash, boot_tar_bytes=len(data),
@@ -145,6 +159,7 @@ def build_boot_tar_gz() -> tuple[bytes, list[dict]]:
         ("Wifi5GHz.mod", MODS_OUT / "Wifi5GHz.mod", 0o644, "mod"),
         ("DisplayCal.mod", MODS_OUT / "DisplayCal.mod", 0o644, "mod"),
         ("PhotoScope239.mod", MODS_OUT / "PhotoScope239.mod", 0o644, "mod_2019"),
+        ("MovieScope235.mod", MODS_OUT / "MovieScope235.mod", 0o644, "mod_2019"),
         ("ModsTabLook_2019.mod", MODS_OUT / "ModsTabLook_qemu.mod", 0o644, "mod_2019"),
         ("ModsTabLook_2021.mod", MODS_OUT / "release" / "ModsTabLook_2021.mod", 0o644, "mod_2021"),
         ("ShutterSound_2019.mod", MODS_OUT / "release" / "ShutterSound_2019.mod", 0o644, "mod_2019"),
@@ -422,6 +437,9 @@ if test -f "$STAGE/DisplayCal.mod"; then
 fi
 if test "$LIBOBJ_REV" = "2019" && test -f "$STAGE/PhotoScope239.mod"; then
     "$BB" cp "$STAGE/PhotoScope239.mod" "$RAM/mods/PhotoScope239.mod" || fail stage_scope239_mod
+fi
+if test "$LIBOBJ_REV" = "2019" && test -f "$STAGE/MovieScope235.mod"; then
+    "$BB" cp "$STAGE/MovieScope235.mod" "$RAM/mods/MovieScope235.mod" || fail stage_scope235_mod
 fi
 if test "$LIBOBJ_REV" = "2019" || test "$LIBOBJ_REV" = "2021"; then
     "$BB" cp "$STAGE/ModsTabLook_${{LIBOBJ_REV}}.mod" "$RAM/mods/ModsTabLook.mod" || fail stage_mtl_mod
@@ -1056,10 +1074,11 @@ if __name__ == "__main__":
         parser.add_argument("--photo-scope-base", type=Path, required=True)
         parser.add_argument("--photo-scope-build", type=Path, required=True)
         parser.add_argument("--photo-scope-out", type=Path, required=True)
+        parser.add_argument("--include-movie-scope", action="store_true")
         parser.add_argument("--windows-installer", type=Path,
                             help="Rebuilt recovery-checked a6400_win_deploy.exe for a Windows base package")
         args = parser.parse_args()
         print(build_photo_scope_update(args.photo_scope_base, args.photo_scope_build, args.photo_scope_out,
-                                       installer=args.windows_installer))
+                                       include_movie=args.include_movie_scope, installer=args.windows_installer))
     else:
         main()

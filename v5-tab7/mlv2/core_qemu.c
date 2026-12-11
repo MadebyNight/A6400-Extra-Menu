@@ -241,6 +241,11 @@ static const char *tr_text(const char *s, int lang) {
     if (!ml_strcmp(s, "安全復位還原"))   return lang == LANG_ZH_CN ? "安全复位还原" : "Safe Reset";
     if (!ml_strcmp(s, "超宽幅") || !ml_strcmp(s, "照片 2.39:1"))
         return lang == LANG_ZH_CN ? "超宽幅" : "Photo 2.39:1";
+    if (!ml_strcmp(s, "視頻寬銀幕"))   return lang == LANG_ZH_CN ? "视频宽银幕" : "Movie Scope 2.35";
+    if (!ml_strcmp(s, "構圖輔助"))     return lang == LANG_ZH_CN ? "构图辅助" : "Framing Aid";
+    if (!ml_strcmp(s, "2.35:1 參考線")) return lang == LANG_ZH_CN ? "2.35:1 参考线" : "2.35:1 Lines";
+    if (!ml_strcmp(s, "2.35:1 黑幕"))   return lang == LANG_ZH_CN ? "2.35:1 黑幕" : "2.35:1 Mask";
+    if (!ml_strcmp(s, "關閉"))         return lang == LANG_ZH_CN ? "关闭" : "Off";
     /* Cine422 submenu labels & options */
     if (!ml_strcmp(s, "錄影模式"))       return lang == LANG_ZH_CN ? "录影模式" : "Video Mode";
     if (!ml_strcmp(s, "6K超採1080 10b")) return lang == LANG_ZH_CN ? "6K超采1080 10b" : "6K->1080 10b";
@@ -1249,7 +1254,7 @@ static int keep_hooks_when_off(const Mod *m) {
      * Its OFF entry stops cropping new images and removes the LCD guides.
      */
     return !ml_strcmp(m->name, "螢幕 60fps") || !ml_strcmp(m->name, "超宽幅") ||
-           !ml_strcmp(m->name, "照片 2.39:1");
+           !ml_strcmp(m->name, "照片 2.39:1") || !ml_strcmp(m->name, "視頻寬銀幕");
 }
 
 static void sync_sub_config(const Mod *m) {
@@ -1266,8 +1271,11 @@ static int start_lifecycle(Mod *m, int on_arg) {
     /* PhotoScope239 publishes its verified enabled state in the first bss word.
      * Keep an unsupported library in passthrough and show ERR in the menu.
      */
-    if (m->kind == KIND_V2 && (!ml_strcmp(m->name, "超宽幅") || !ml_strcmp(m->name, "照片 2.39:1")) &&
-        (m->map_size < m->code_size + 4u || !*(volatile uint32_t *)(m->addr + m->code_size))) {
+    uint32_t verified_offset = !ml_strcmp(m->name, "視頻寬銀幕") ? 4u : 0u;
+    if (m->kind == KIND_V2 && (!ml_strcmp(m->name, "超宽幅") || !ml_strcmp(m->name, "照片 2.39:1") ||
+                             !ml_strcmp(m->name, "視頻寬銀幕")) &&
+        (m->map_size < m->code_size + verified_offset + 4u ||
+         !*(volatile uint32_t *)(m->addr + m->code_size + verified_offset))) {
         m->enabled = 0;
         m->invalid = 1;
         m->off_called = 1;
@@ -1343,6 +1351,7 @@ static void toggle_ex(Mod *m, int on_arg) {
         if (m->stale) { m->invalid = 1; return; }
         if (keep_hook && m->addr != 0u) {
             /* Hook is already permanently installed in passthrough mode; just re-enable! */
+            sync_sub_config(m);
             if (!start_lifecycle(m, on_arg)) return;
             ml_log("mod_on", m->addr);
             return;

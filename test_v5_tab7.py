@@ -153,6 +153,24 @@ class V5Tab7Tests(unittest.TestCase):
                 self.assertEqual(archive.extractfile("FilmSimLUT.mod").read(), originals["FilmSimLUT.mod"])
                 self.assertEqual(archive.extractfile("PhotoScope239.mod").read(), module)
                 self.assertEqual(archive.extractfile("core.bin").read(), b"new core.bin")
+            submenu = packer.pack_submenu_table([
+                ("構圖輔助", 2, ["2.35:1 參考線", "2.35:1 黑幕", "關閉"])], 0, 128, 1)
+            movie = packer.pack_smod_v2("視頻寬銀幕", b"\x00\xbf\x00\xbf", on_off=1, off_off=1,
+                                       bss_size=128, flags=44) + submenu
+            (build / "MovieScope235.mod").write_bytes(movie)
+            combined = packages.build_photo_scope_update(base, build, root / "combined", include_movie=True)
+            with tarfile.open(combined / "local-boot-package/persistent/a6400-film-boot-v15.tar") as archive:
+                self.assertEqual(archive.extractfile("PhotoScope239.mod").read(), module)
+                self.assertEqual(archive.extractfile("MovieScope235.mod").read(), movie)
+                self.assertEqual(archive.extractfile("FilmSimLUT.mod").read(), originals["FilmSimLUT.mod"])
+            self.assertIn('"$STAGE/MovieScope235.mod"',
+                          (combined / "local-boot-package/bootstrap-local.sh").read_text())
+            bad_movie = bytearray(movie)
+            bad_movie[-139] = 1
+            (build / "MovieScope235.mod").write_bytes(bad_movie)
+            with self.assertRaisesRegex(ValueError, "initially select OFF"):
+                packages.build_photo_scope_update(base, build, root / "invalid-movie", include_movie=True)
+            self.assertFalse((root / "invalid-movie").exists())
             (base / "a6400_win_deploy.exe").write_bytes(b"old installer")
             with self.assertRaisesRegex(ValueError, "rebuilt recovery-checked installer"):
                 packages.build_photo_scope_update(base, build, root / "missing-installer")

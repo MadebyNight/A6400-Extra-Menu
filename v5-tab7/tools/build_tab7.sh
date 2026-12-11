@@ -303,6 +303,25 @@ check_elf_syms "$OUT/photo_scope_239.elf"
     --reloc-layout "$MLV2_SRC/reference_layout_ilce6400.txt" \
     --out "$OUT/PhotoScope239.mod" > "$OUT/photo_scope_239_pack.json"
 
+# MovieScope235.mod (2019 FW 2.00, saved display mode, initially OFF)
+for source in movie_scope_235.c movie_scope_235_trampoline.S; do
+    zig_cc "${common[@]}" -Xclang -target-feature -Xclang -neon -fpie -fvisibility=hidden \
+        -c "$MODS_SRC/$source" -o "$OUT/$source.o"
+    check_relocs_and_syms "$OUT/$source.o"
+done
+zig_ld --build-id=none --no-gc-sections -T "$MLV2_SRC/mod_v2.ld" \
+    "$OUT/movie_scope_235.c.o" "$OUT/movie_scope_235_trampoline.S.o" -o "$OUT/movie_scope_235.elf"
+check_elf_syms "$OUT/movie_scope_235.elf"
+"$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/movie_scope_235.elf" --name "視頻寬銀幕" \
+    --on movie_scope_235_life --off movie_scope_235_life --bss 128 --auto-on \
+    --submenu-bss-off 0 --submenu-cfg movie_scope_235_life \
+    --submenu-item "構圖輔助:2:2.35:1 參考線|2.35:1 黑幕|關閉" \
+    --hook "0x15b204b4:2de9f04395b002af05460e46:movie_scope_235_update" \
+    --hook "0x15b20648:05f5445393f858002bf05cff:movie_scope_235_values" \
+    --hook "0x061331e4:f0b52ded028b83b000af0446:movie_scope_235_line" \
+    --reloc-layout "$MLV2_SRC/reference_layout_ilce6400.txt" \
+    --out "$OUT/MovieScope235.mod" > "$OUT/movie_scope_235_pack.json"
+
 # 12. Build SafeReset.mod (Universal 2019/2021 Tab 7 One-Click Safe Factory Reset, default Cancel)
 zig_cc "${common[@]}" -fpie -fvisibility=hidden -I"$MODS_SRC" -c "$MODS_SRC/safe_reset.c" -o "$OUT/safe_reset.o"
 check_relocs_and_syms "$OUT/safe_reset.o"

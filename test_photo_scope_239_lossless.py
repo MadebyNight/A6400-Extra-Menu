@@ -1094,7 +1094,8 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                            '    if (label == 3) mod.flags = SMOD_V1_FLAG_LIFECYCLE;\n'
                            '    mod.code_size = 0x1000; mod.map_size = 0x2000;\n'
                            '    const char *name = label == 0 ? "超宽幅" :\n'
-                           '                       label == 1 ? "照片 2.39:1" : "OtherMod";\n'
+                           '                       label == 1 ? "照片 2.39:1" :\n'
+                           '                       label == 4 ? "視頻寬銀幕" : "OtherMod";\n'
                            '    for (unsigned i = 0; name[i]; ++i) mod.name[i] = name[i];\n'
                            '    int started = start_lifecycle(&mod, 1);\n'
                            '    return started | mod.enabled << 1 | mod.invalid << 2 | mod.off_called << 3;\n'
@@ -1133,9 +1134,11 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
             vm.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFFE)
 
         machine.hook_add(unicorn.UC_HOOK_INTR, syscall)
-        for label, enabled, expected in ((0, 0, 12), (1, 0, 12), (0, 1, 3), (1, 1, 3), (2, 0, 3), (3, 0, 3)):
+        for label, enabled, expected in ((0, 0, 12), (1, 0, 12), (0, 1, 3), (1, 1, 3),
+                                         (2, 0, 3), (3, 0, 3), (4, 0, 12), (4, 1, 3)):
             with self.subTest(label=label, enabled=enabled):
-                machine.mem_write(0x401000, struct.pack('<I', enabled))
+                machine.mem_write(0x401000, struct.pack('<2I', enabled if label != 4 else 2,
+                                                       enabled if label == 4 else 0))
                 machine.reg_write(arm.UC_ARM_REG_R0, label)
                 machine.reg_write(arm.UC_ARM_REG_SP, 0x50F000)
                 machine.reg_write(arm.UC_ARM_REG_LR, 0x600001)
