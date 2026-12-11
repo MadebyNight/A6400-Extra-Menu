@@ -1290,6 +1290,23 @@ class PhotoScopeQemuToolTests(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 QEMU.guest_uptime(text)
 
+    def test_guest_clock_distinguishes_slow_progress_from_a_stall(self):
+        for rate, duration, error in ((0.1, 30, None), (0, 2, 'stopped'),
+                                      (0.001, 30, 'progressed only')):
+            with self.subTest(rate=rate):
+                wall = [0.0]
+                def pause(seconds):
+                    wall[0] += seconds
+                def wait():
+                    QEMU.wait_guest_clock(lambda: wall[0] * rate, duration,
+                                          clock=lambda: wall[0], pause=pause)
+                if error:
+                    with self.assertRaisesRegex(TimeoutError, error):
+                        wait()
+                else:
+                    wait()
+                    self.assertGreaterEqual(wall[0], 300)
+
     def test_library_locations_use_file_offset_and_reject_ambiguity(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

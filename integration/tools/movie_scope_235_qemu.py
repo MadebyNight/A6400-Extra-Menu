@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-from photo_scope_239_qemu import BIONZ_COMMIT, PROBE, guest_uptime
+from photo_scope_239_qemu import BIONZ_COMMIT, PROBE, guest_uptime, wait_guest_clock
 
 
 def run(args):
@@ -60,12 +60,7 @@ def run(args):
                     serial = scratch / 'run' / 'serial.log'
 
                     def wait_guest(seconds):
-                        start = guest_uptime(session.sh('cat /proc/uptime'))
-                        deadline = time.monotonic() + 300
-                        while guest_uptime(session.sh('cat /proc/uptime')) < start + seconds:
-                            if time.monotonic() >= deadline:
-                                raise TimeoutError('Guest clock stopped')
-                            time.sleep(0.5)
+                        wait_guest_clock(lambda: guest_uptime(session.sh('cat /proc/uptime')), seconds)
 
                     def shot(tag):
                         frame, _ = session.screendump(tag)
