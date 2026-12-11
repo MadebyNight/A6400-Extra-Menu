@@ -16,13 +16,13 @@
 
 354构建的9280字节中间版通过356完整两ON RAW+JPEG、关闭第三张、新guest冷启动OFF第四张、LUT/MENU/Fn/LCD/EVF/回放；四JPEG完整解码、三份RAW采样区相同。363实际包内37220字节旧LUT组合的ON/OFF两JPEG两RAW及回放通过。359独立guest内核正常及三种内存失败全部通过，361中间候选`6c68b415fa5aee66`七次持久启动/急停/损坏包拒绝/禁用/回滚全部passed。358第一次夹具未挂载tmpfs，只在准备阶段失败，保留原失败记录。
 
-最终增加`reader.available < 8`的marker边界校验，拒绝lookahead吞入的整字节尾部垃圾；13项相关测试（含新增尾部零字节/stuffing拒绝）全部通过。369完整构建9392字节、SHA-256 `3b60db7575e34da3d5557e748d3e0333a88794b1b2901d74647c1d15090f0f3f`，core/guard未变。355较早全量347项，342通过、5历史归档缺失跳过，413.405秒；最终370另做144组确定性差分，成功/失败状态、result和成功码流均与旧算法逐字节一致。五原片的最终`comparison-final.json`仍逐字节相同。371最终候选`e96e414d1bd0cf08`仅替换照片，373最终包内组合的出片检查以report.json为准。未安装机身，不能把中间版完整仿真误写为最终版全部场景已重跑。
+最终增加`reader.available < 8`的marker边界校验，拒绝lookahead吞入的整字节尾部垃圾；13项相关测试（含新增尾部零字节/stuffing拒绝）全部通过。369完整构建9392字节、SHA-256 `3b60db7575e34da3d5557e748d3e0333a88794b1b2901d74647c1d15090f0f3f`，core/guard未变。355较早全量347项，342通过、5历史归档缺失跳过，413.405秒；最终370另做144组确定性差分，成功/失败状态、result和成功码流均与旧算法逐字节一致。五原片的最终`comparison-final.json`仍逐字节相同。371最终候选`e96e414d1bd0cf08`仅替换照片，373最终实际包内37220字节LUT组合已为`captured`：ON/OFF两JPEG、两RAW、MENU/回放及关闭恢复通过，RAW采样区相同。未安装机身，最终marker补充后没有重跑全部冷启动/七次恢复，不把中间版完整仿真误写为最终版全部场景。
 
 独立诊断`integration/tools/photo_scope_239_benchmark.c`读取已备份JPEG、在独立低优先级进程中调用同一个裁切object，仅输出耗时和摘要，输出图片不落盘、不附加im.elf。90秒wall alarm、60/65秒CPU限制；输入13,631,488字节、两缓冲区共27,271,168字节，执行前保守检查可回收内存至少48MiB。Windows只读验证CMN00009为单连续extent，exFAT卷内偏移725,221,376，按该偏移读取的全部字节SHA-256与文件相同；机身运行前仍须再次核对SHA，失败即停。该程序8024字节，SHA-256 `035f09c81d8930275bf2782e3e0cae49817611d53441d57c9ca8b63a4245ccfd`，使用369模块同一lossless/geometry目标文件，372guest内核验证通过。364执行脚本和执行审查已准备但未运行；临时写入`/tmp_bt`RAM需用户确认，本次没有上传或操作相机。正常取电后RAM文件消失，不删除原片或改启动保护。真实写入故障仍待机身实际计时定位，再决定升级/拍摄复验。
 
 2026-12-12约00:19，电脑USB工程盘H:/I:掉线，Windows记录disk 51/153及NTFS延迟写入失败；最后一次源码写入变为全零。已经从掉盘前容器快照恢复源码，摘要与此前已测源码一致，扫描已跟踪文本未发现其他全零文件。容器临时诊断数据与卡上13份原片另行备份D:并校验。旧自动回收容器在重启挂载失败后已被Docker移除，使用原有镜像创建D:诊断副本继续，无网络/未新建镜像。这是电脑工作盘故障，不与此前相机写入报错混为同一原因。
 
-证据：`photo-padding-hardware-write-failure-20261211-351/{file-verification,camera-diagnostic,status}.json`、`photo-performance-profile-20261212-352/{report,comparison-final,arm-instructions-final}.json`、`photo-performance-build-20261212-369`、`photo-performance-regression-20261212-355.log`、`photo-performance-hardware-benchmark-ready-20261212-364`。新报告保存在`D:/A6400-Issue2-Recovery-20261212-352/project/artifacts/test-reports`并校验同步回工程；原片、原始PSF2/maps/固件不得上传。远端Issue/PR已同步真机失败状态，评论`7627928832`，保持开放/草稿。
+证据：`photo-padding-hardware-write-failure-20261211-351/{file-verification,camera-diagnostic,status}.json`、`photo-performance-profile-20261212-352/{report,comparison-final,arm-instructions-final}.json`、`photo-performance-build-20261212-369`、`photo-performance-regression-20261212-355.log`、`photo-performance-hardware-benchmark-ready-20261212-364`。新报告保存在`D:/A6400-Issue2-Recovery-20261212-352/project/artifacts/test-reports`并校验同步回工程；原片、原始PSF2/maps/固件不得上传。主功能提交`3bcd796`、Fork照片`8e8e6b9`、视频依赖`31cee1e`已推用户Fork。374 Fork重建照片/guard/请求/helper逐字节一致，core保留其既有适配差异；375对应13项通过。远端Issue/PR已同步真机失败状态，评论`7627928832`，保持开放/草稿。376审查及候选归档均标记真机未验，不发布稳定版。
 
 ## padding修复版安装记录（历史，已完成冷启动并发生上方写入故障）
 
