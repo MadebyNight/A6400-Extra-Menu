@@ -70,6 +70,14 @@ void photo_scope_239_grid(void *widget) {
     float width = extent[0], height = extent[1], x = origin[0], y = origin[1];
     if (!(width >= 160 && width <= 640 && height >= 120 && height <= 480 &&
           x >= 0 && y >= 0 && x + width <= 640 && y + height <= 480)) return;
+    /* Native LCD pixels are 4:3; EVF pixels are square in this OSD surface.
+     * Accept only observed L photo viewports, including native 16:9. No
+     * model setting or guessed aspect enum is needed for a display mask.
+     */
+    int wide = (width == 640 && height == 480 && x == 0 && y == 0) ||
+               (width == 640 && height == 360 && x == 0 && y == 60);
+    if (!wide && !((width == 540 && height == 480 && x == 50 && y == 0) ||
+                   (width == 640 && height == 428 && x == 0 && y == 26))) return;
     state->count = count;
     if (count) copy(state->records, records, count * 44u);
     set_count(lines, count + 2u);
@@ -77,11 +85,13 @@ void photo_scope_239_grid(void *widget) {
         ((const uint8_t *)lines)[0x1ECu] != count + 2u) return;
     state->grid = grid;
     if (count) copy(*(uint8_t **)(lines + 0x1E4u), state->records, count * 44u);
-    /* L 3:2 JPEG keeps 2512/4000 source rows. The native viewport already
-     * includes LCD pixel aspect and EVF placement; no video ratio is involved.
+    /* The user selects the native aspect; we never change camera settings.
+     * L JPEG keeps 2512 rows: crop 432/3376 from 16:9, or 744/4000 from 3:2.
+     * The native viewport accounts for LCD pixel aspect and EVF placement.
      */
-    float top = y + height * (744.0f / 4000.0f);
-    float bottom = y + height * (3256.0f / 4000.0f);
+    float fraction = wide ? (432.0f / 3376.0f) : (744.0f / 4000.0f);
+    float top = y + height * fraction;
+    float bottom = y + height * (1.0f - fraction);
     void (*draw)(void *, uint32_t, Point, float, float) = (void *)0x061331E5u;
     void (*color)(void *, uint32_t, const void *) = (void *)0x0631E055u;
     uint32_t black = 0xFF000000u;
@@ -100,7 +110,8 @@ void photo_scope_239_grid(void *widget) {
 }
 
 void photo_scope_239_guides_enable(int enabled) {
-    GS->enabled = (uint32_t)enabled;
+    GuideState *state = GS;
+    state->enabled = (uint32_t)enabled;
     if (!enabled) restore(0);
 }
 

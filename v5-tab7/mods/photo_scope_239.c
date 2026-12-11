@@ -386,8 +386,8 @@ int photo_scope_239_on(int reason) {
         log_event("unsupported-library\n", 20);
         return -1;
     }
-    log_event("enabled\n", 8);
     photo_scope_239_guides_enable(1);
+    log_event("enabled\n", 8);
     return 0;
 }
 
