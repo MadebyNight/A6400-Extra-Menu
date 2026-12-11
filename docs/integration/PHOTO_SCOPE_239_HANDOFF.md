@@ -1,14 +1,14 @@
 # PhotoScope239 当前交接
 
-## 当前断点：真实JPEG padding误拒绝已复现并修复，等待完整验证（2026-12-11）
+## 当前断点：padding修复离线验证全部通过，待新包上机复测（2026-12-11）
 
 用户新一轮启动/按键/正常关机正常，Mods菜单约30秒出现但普通取景/按键正常。三张OFF→ON→OFF RAW+JPEG均为6000×3376，第二张JPEG没有裁切；用户确认取景黑幕正确。334已保存六份原片、当前模块hash、日志和完整PSF2，诊断不写机身并已恢复USBSTOR。实际运行的是7548字节新模块，不是旧RAM；照片最后OFF。
 
 已证实拒绝点：PSF2 stage4/segment0，主图payload末端2b85aa04，4KiB末端2b85b000等于预览起点，32KiB范围到2b860000多碰20480字节。旧代码在重叠检查提前拒绝，VMA回退到不了。当前修改`photo_scope_239.c`复用完整range检查，32KiB失败时对4KiB重新核对，仍拒绝真实重叠/同页冲突。测试337旧代码红、338相关12项绿，340全量346项/341通过/5历史归档跳过。339完整新模块7580字节，SHA 74a6bb9cb8e409fc7c8b8b4acd13bcb68d2d83dde1bc4fdccae0ecdf8d394238。343 PSF原地址/maps的ARM检查及真实三JPEG/三个精确payload算法回放通过，但不等于机身出片成功。
 
-正在运行：342新模块完整两ON RAW+JPEG、OFF、冷启动/显示/LUT；345新包实际旧LUT组合。容器`issue2-padding-dev`沿用既有镜像、无网络、/work只读、/reports可写、/cache只读。/tmp为noexec，测试/仿真用TMPDIR=/var/tmp，Zig缓存也放/var/tmp。341已应用两个现有QEMU补丁，新模型/binary摘要与319完全相同。勿争用QMP、勿重复启动已运行的测试。
+342新模块完整两ON RAW+JPEG、OFF、冷启动/显示/LUT已captured，四JPEG/三RAW通过；345新包实际37220字节旧LUT组合也captured，三JPEG/三RAW、MENU/Fn/LCD/EVF/回放/OFF全部通过。346实际包七次持久启动/保护/回滚passed。347 Fork照片完整重建模块/guard/请求/SD helper一致，348对应12项通过。测试已结束，不重跑。容器`issue2-padding-dev`仍保留待用户规则清理，沿用既有镜像、无网络、/work只读、/reports可写、/cache只读。/tmp为noexec，后续确需使用时TMPDIR=/var/tmp，Zig缓存也放/var/tmp。341的两个现有QEMU补丁已应用，模型/binary摘要与319完全相同。
 
-344候选d6b868d313c4701f相对当前机身40a4f7c82ce6c7f5只改PhotoScope239.mod，其他24个bundle成员不变。新候选尚未安装，本轮代码和测试尚未提交，先收342/345再更新此段。用户“可以继续”授权修复；机身仍原包，禁用不存在/SD标记disabled。真实JPEG成功后再查RAW回放来源，当前不做回放遮罩。
+344候选d6b868d313c4701f相对当前机身40a4f7c82ce6c7f5只改PhotoScope239.mod，其他24个bundle成员不变。修复已提交主工程ab2c4bd、Fork照片568d066、视频依赖8563cf4，已推用户Fork。349交付目录含候选和审查ZIP，查delivery-verification.json核对实际摘要。新候选尚未安装；机身仍原包，禁用不存在/SD标记disabled。用户“可以继续”授权修复，受控新包安装按当前会话后续确认执行。真实JPEG成功后再查RAW回放来源，当前不做回放遮罩。旧原片和PSF2只在本地334保留，不推入仓库或交付ZIP。
 
 ## 之前的真机安装断点（已完成冷启动，以上方实拍失败为准）
 
