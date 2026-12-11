@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 
-from photo_scope_239_qemu import BIONZ_COMMIT, PROBE, guest_uptime, hold_guest_shutter, inspect_jpeg
+from photo_scope_239_qemu import BIONZ_COMMIT, PROBE, guest_uptime, hold_guest_shutter, inspect_jpeg, wait_guest_clock
 
 
 def verify_guest_log(data):
@@ -209,12 +209,7 @@ def run(args):
                                     raise
 
                     def wait_guest(seconds):
-                        start = uptime()
-                        deadline = time.monotonic() + 120
-                        while uptime() < start + seconds:
-                            if time.monotonic() >= deadline:
-                                raise TimeoutError('Guest clock did not advance')
-                            time.sleep(0.5)
+                        wait_guest_clock(uptime, seconds)
 
                     def screenshot(tag):
                         path, _ = session.screendump(tag)
