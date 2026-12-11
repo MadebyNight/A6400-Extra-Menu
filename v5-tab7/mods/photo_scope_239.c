@@ -75,6 +75,12 @@ static void log_number(uint32_t value) {
     log_event(text, sizeof(text));
 }
 
+void photo_scope_239_grid_diagnostic(uint32_t widget, uint32_t appearance) {
+    log_event("photo-grid\n", 11);
+    log_number(widget);
+    log_number(appearance);
+}
+
 static int overlaps(uint32_t a, uint32_t size, uint32_t b, uint32_t other_size) {
     return a <= b ? b - a < size : a - b < other_size;
 }
@@ -90,6 +96,58 @@ static uint32_t read_hex(const char **text) {
         ++*text;
     }
     return value;
+}
+
+static int write_all(long fd, const void *data, uint32_t bytes) {
+    const uint8_t *cursor = data;
+    /* Bounded even on repeated EINTR or a broken filesystem. A missing footer
+     * makes an incomplete diagnostic unambiguously invalid to the decoder.
+     */
+    for (uint32_t attempt = 0; bytes && attempt < 128u; ++attempt) {
+        long count = syscall3(4, fd, (long)cursor, bytes);
+        if (count == -4) continue;
+        if (count <= 0 || (uint32_t)count > bytes) return 0;
+        cursor += count;
+        bytes -= (uint32_t)count;
+    }
+    return bytes == 0;
+}
+
+static uint32_t save_proc(long fd, const char *path, uint32_t limit, uint32_t *bytes) {
+    long input = syscall3(5, (long)path, 0, 0);
+    if (input < 0) return 2u;
+    char buffer[1024];
+    uint32_t status = 4u;
+    for (uint32_t block = 0; block < limit; ++block) {
+        long count = syscall3(3, input, (long)buffer, sizeof(buffer));
+        if (count <= 0) { status = count ? 2u : 1u; break; }
+        if (!write_all(fd, buffer, (uint32_t)count)) { status = 8u; break; }
+        *bytes += (uint32_t)count;
+    }
+    syscall3(6, input, 0, 0);
+    return status;
+}
+
+/* PSF2: seven LE u32 words, JpgInfo[0xc0], Exif[0x6c], optional RAW[0xc0],
+ * failure-time maps + meminfo, then END2/maps_bytes/meminfo_bytes/status.
+ * Only descriptors and proc text are saved, never image payload.
+ */
+static void save_failure_context(uint32_t *info, const uint32_t *raw,
+                                  uint32_t segment, uint32_t stage) {
+    long fd = syscall3(5, (long)"/tmp_bt/mods/photo_scope_239.failure", 0x241, 0600);
+    if (fd < 0) return;
+    uint32_t header[7] = {0x32465350u, (uint32_t)info, info[0],
+                          (uint32_t)raw, segment, stage, raw ? 0xC0u : 0u};
+    if (write_all(fd, header, sizeof(header)) && write_all(fd, info, 0xC0u) &&
+        write_all(fd, (void *)info[0], 0x6Cu) && (!raw || write_all(fd, raw, 0xC0u))) {
+        uint32_t footer[4] = {0x32444E45u, 0, 0, 0};
+        footer[3] = save_proc(fd, "/proc/self/maps", 64u, &footer[1]);
+        if (footer[3] != 8u) {
+            footer[3] |= save_proc(fd, "/proc/meminfo", 8u, &footer[2]) << 8;
+            if (!(footer[3] & 0x800u)) write_all(fd, footer, sizeof(footer));
+        }
+    }
+    syscall3(6, fd, 0, 0);
 }
 
 /* MAP_FIXED must stay within the existing writable JPEG VMA, including the
@@ -156,31 +214,40 @@ static int prepare_segment(uint32_t *info, uint32_t offset, uint32_t prefix,
     uint32_t map_bytes = offset == 0xA0u ? (size + 4095u) & ~4095u :
                                          (size + 0x8000u) & ~0x7fffu;
     if (!address || address >= 0x60000000u || size < prefix + 16u || size > 0x2000000u ||
-        (address & 4095u) || address + map_bytes > 0x60000000u) return 0;
+        (address & 4095u) || address + map_bytes > 0x60000000u) return -1;
     if (overlaps(address, map_bytes, (uint32_t)info, 0xCC8u) ||
-        overlaps(address, map_bytes, info[0], 0x6Cu)) return 0;
+        overlaps(address, map_bytes, info[0], 0x6Cu)) return -2;
     if (raw) {
-        if (overlaps(address, map_bytes, raw[0], 0x6Cu)) return 0;
+        if (overlaps(address, map_bytes, raw[0], 0x6Cu)) return -3;
         for (uint32_t index = 0; index < 0xC0u / 4u; index += 4u) {
             if (raw[index] && raw[index + 1u] &&
-                overlaps(address, map_bytes, raw[index], raw[index + 1u])) return 0;
+                overlaps(address, map_bytes, raw[index], raw[index + 1u])) return -3;
         }
     }
     for (uint32_t index = 0; index < 0xC0u / 4u; index += 4u) {
         if (index != offset / 4u && info[index] && info[index + 1u] &&
-            overlaps(address, map_bytes, info[index], info[index + 1u])) return 0;
+            overlaps(address, map_bytes, info[index], info[index + 1u])) return -4;
     }
-    if (!mapping_contains(address, map_bytes, 1)) return 0;
+    if (!mapping_contains(address, map_bytes, 1)) {
+        /* Some native buffers expose only the pages containing their payload.
+         * Keep the full 32 KiB padding when available. Otherwise replace only
+         * complete, verified pages and leave the neighbouring mapping intact.
+         */
+        map_bytes = (size + 4095u) & ~4095u;
+        if (!mapping_contains(address, map_bytes, 1)) return -5;
+    }
     uint8_t *scratch = allocate(0, map_bytes * 2u);
-    if (!scratch) return 0;
+    if (!scratch) return -6;
     PhotoScope239LosslessResult result;
     copy_bytes(scratch, (const uint8_t *)address, map_bytes);
     int ok = photo_scope_239_lossless(scratch, size, prefix, scratch + map_bytes,
                                       map_bytes, offset == 0x90u ? 8u : 1u, &result);
+    int failure = ok ? -9 : -7;
     if (ok && offset != 0xA0u) {
         const uint32_t *exif = (const uint32_t *)info[0];
         uint32_t dimension = offset == 0x90u ? 0x5Cu / 4u : 0x64u / 4u;
         ok = result.source_width == exif[dimension] && result.source_height == exif[dimension + 1u];
+        if (!ok) failure = -8;
     }
     if (ok && result.bytes <= size) {
         prepared->scratch = scratch;
@@ -189,7 +256,7 @@ static int prepare_segment(uint32_t *info, uint32_t offset, uint32_t prefix,
         return 1;
     }
     syscall3(91, (long)scratch, map_bytes * 2u, 0);
-    return 0;
+    return failure;
 }
 
 static void release_prepared(PreparedSegment *prepared) {
@@ -253,12 +320,15 @@ void photo_scope_239_before_header(uint32_t *info) {
     for (uint32_t index = 0; index < 3u; ++index) prepared[index].scratch = 0;
     uint32_t prepared_count = 0;
     for (uint32_t index = 0; index < 3u; ++index) {
-        if (!prepare_segment(info, 0x90u + index * 0x10u, index == 2u ? 0xA4u : 0u,
-                              &prepared[index], raw)) {
+        int preparation = prepare_segment(info, 0x90u + index * 0x10u, index == 2u ? 0xA4u : 0u,
+                                           &prepared[index], raw);
+        if (preparation != 1) {
             log_event("prepare-failed\n", 15);
             log_number(index);
+            log_number((uint32_t)-preparation);
             log_number(info[0x90u / 4u + index * 4u]);
             log_number(info[0x94u / 4u + index * 4u]);
+            save_failure_context(info, raw, index, (uint32_t)-preparation);
             if (raw) {
                 for (uint32_t word = 0; word < 0xC0u / 4u; word += 4u) {
                     log_number(raw[word]);

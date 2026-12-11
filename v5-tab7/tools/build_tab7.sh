@@ -298,6 +298,8 @@ check_elf_syms "$OUT/photo_scope_239.elf"
 "$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/photo_scope_239.elf" --name "超宽幅" \
     --on photo_scope_239_on --off photo_scope_239_off --bss 8192 \
     --hook "0x075c14a4:2de9f04f83b0044602af0d46:photo_scope_239_header" \
+    --hook "0x15ad5058:90b599b002af0446002107f12c00:photo_scope_239_grid" \
+    --hook "0x15ac0f4a:13f009fa284678f4c2e92046:photo_scope_239_grid_delete" \
     --reloc-layout "$MLV2_SRC/reference_layout_ilce6400.txt" \
     --out "$OUT/PhotoScope239.mod" > "$OUT/photo_scope_239_pack.json"
 

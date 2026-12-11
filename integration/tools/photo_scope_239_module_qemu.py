@@ -16,6 +16,11 @@ import time
 from photo_scope_239_qemu import BIONZ_COMMIT, PROBE, guest_uptime, hold_guest_shutter, inspect_jpeg
 
 
+def verify_guest_log(data):
+    if b'Entering exception monitor' in data:
+        raise RuntimeError('Guest entered exception monitor; the run cannot continue as a valid baseline')
+
+
 def verify_outputs(images, cropped_names):
     if not images or len(images) != len(cropped_names):
         raise ValueError('The virtual card does not contain every requested shot')
@@ -58,6 +63,68 @@ def inspect_guides(path, rows=(89, 390), span=(60, 580)):
     return {'rows': list(rows), 'coverage': coverage, 'visible': all(value >= 0.8 for value in coverage)}
 
 
+def inspect_masks(path, rows=(89, 391), span=(80, 380)):
+    from PIL import Image
+
+    image = Image.open(path).convert('RGB')
+    if image.size != (640, 480):
+        raise ValueError('Mask receipt requires the native 640x480 LCD surface')
+    bands = (range(rows[0] - 16, rows[0] - 4), range(rows[1] + 4, rows[1] + 16))
+    coverage = [sum(max(image.getpixel((x, y))) <= 3 for y in band for x in range(*span)) /
+                (len(band) * (span[1] - span[0])) for band in bands]
+    center = [image.getpixel((x, 240)) for x in range(*span)]
+    levels = [sum(pixel) / 3 for pixel in center]
+    contrast = max(levels) - min(levels)
+    center_black = sum(max(pixel) <= 3 for pixel in center) / len(center)
+    # Check both sides of each boundary, across the viewport. Bottom HUD icons
+    # occupy x=390..540, so use the unobstructed strip for opacity and sample
+    # the full width near the top edge, where the synthetic source is bright.
+    viewport = (50, 590) if rows == (89, 391) else (0, 640)
+    edge_span = range(viewport[0] + 4, viewport[1] - 4)
+    top_inside = sum(max(image.getpixel((x, rows[0] - 4))) <= 3 for x in edge_span) / len(edge_span)
+    top_outside = sum(max(image.getpixel((x, rows[0] + 4))) > 3 for x in edge_span) / len(edge_span)
+    bottom_inside = sum(max(image.getpixel((x, rows[1] + 4))) <= 3 for x in range(*span)) / (span[1] - span[0])
+    bottom_outside = sum(max(image.getpixel((x, rows[1] - 4))) > 3 for x in range(*span)) / (span[1] - span[0])
+    edges = [top_inside, top_outside, bottom_inside, bottom_outside]
+    valid_center = contrast >= 30 and center_black < 0.6
+    return {'rows': list(rows), 'coverage': coverage, 'center_contrast': contrast,
+            'center_black_fraction': center_black,
+            'span': list(span), 'edge_coverage': edges, 'valid_center': valid_center,
+            'visible': all(value >= 0.95 for value in coverage + edges) and valid_center}
+
+
+def verify_unmasked(path):
+    receipt = inspect_masks(path)
+    if (not receipt['valid_center'] or receipt['visible'] or
+            any(value >= 0.95 for value in receipt['coverage'])):
+        raise ValueError('OFF requires a visible synthetic source and no scope bands')
+    return receipt
+
+
+def verify_center_unchanged(before, after):
+    from PIL import Image, ImageChops
+
+    region = (80, 120, 380, 340)  # Above/below HUD, inside both native viewports.
+    first = Image.open(before).convert('RGB').crop(region)
+    second = Image.open(after).convert('RGB').crop(region)
+    if ImageChops.difference(first, second).getbbox():
+        raise ValueError('Photo mask changed the retained synthetic scene')
+    return {'region': list(region), 'identical': True}
+
+
+def verify_menu_surface(before, after):
+    from PIL import Image, ImageChops
+
+    first, second = Image.open(before).convert('RGB'), Image.open(after).convert('RGB')
+    if first.size != second.size:
+        raise ValueError('Menu surface size changed during the toggle')
+    changed = sum(max(pixel) > 32 for pixel in ImageChops.difference(first, second).getdata())
+    fraction = changed / (first.width * first.height)
+    if fraction > 0.08:
+        raise ValueError(f'Toggling the photo module changed {fraction:.1%} of the menu surface')
+    return {'changed_fraction': fraction, 'maximum_fraction': 0.08}
+
+
 def run(args):
     if args.out_dir.exists():
         raise ValueError('Choose a new report directory')
@@ -75,6 +142,7 @@ def run(args):
               'bionz_commit': commit, 'shots': args.shots, 'raw_jpeg': args.raw_jpeg,
               'raw_only': args.raw_only,
               'code_injected_by_gdb': False, 'loader': None, 'result': 'error'}
+    display_failures = []
     qemu_root = Path(os.environ.get('A6400_QEMU_DIR', str(packaged.DEFAULT_QEMU_DIR)))
     for name, path in (('qemu_binary_sha256', qemu_root / 'build/qemu-system-arm'),
                        ('qemu_sa_model_sha256', qemu_root / 'hw/misc/cxd90014_sa.c')):
@@ -82,6 +150,13 @@ def run(args):
     packaged.DEFAULT_ULOGIO = args.data_dir / 'ulogio.bin'
     # Use the existing model's documented capture handshake recovery for repeat shots.
     os.environ['CAIF_CAPTURE_SYNC'] = '1'
+    original_env = packaged.build_wbi_env
+    if args.movie_check:
+        def movie_env(**kwargs):
+            env = original_env(**kwargs)
+            env.update(EMOUNT_LENS='selp1650', PL330_DMA='1', AUDIO_IO='1', CODEC_LIMITS='1')
+            return env
+        packaged.build_wbi_env = movie_env
     try:
         with tempfile.TemporaryDirectory(prefix='photo-scope-module-') as temporary:
             scratch = Path(temporary)
@@ -96,6 +171,13 @@ def run(args):
             if not args.menu_check:
                 struct.pack_into('<I', fixture, 8, flags | 8)
             module.write_bytes(fixture)
+            modules = [module]
+            if args.with_movie:
+                modules.append(args.build_dir / 'MovieScope235.mod')
+                report['movie_module_sha256'] = hashlib.sha256(modules[-1].read_bytes()).hexdigest()
+            if args.with_lut:
+                modules.append(args.build_dir / 'FilmSimLUT.mod')
+                report['lut_module_sha256'] = hashlib.sha256(modules[-1].read_bytes()).hexdigest()
             report['module_sha256'] = hashlib.sha256(original).hexdigest()
             report['fixture_sha256'] = hashlib.sha256(fixture).hexdigest()
             report['fixture_auto_on'] = not args.menu_check
@@ -112,6 +194,8 @@ def run(args):
                     serial = scratch / 'run' / 'serial.log'
 
                     def uptime():
+                        if serial.exists():
+                            verify_guest_log(serial.read_bytes())
                         for attempt in range(3):
                             try:
                                 return guest_uptime(session.sh('cat /proc/uptime'))
@@ -173,27 +257,39 @@ def run(args):
                     def toggle_menu(tag):
                         nonlocal menu_visited
                         rear, _ = packaged.load_frontends()
-                        # Sony remembers the selected tab after the first menu toggle.
+                        # Sony remembers the tab, while core rebuilds its rows at index 1.
                         keys = ('menu', 'center') if menu_visited else (
                             'menu', 'disp', 'drive', 'exposure', 'center')
+                        extra_rows = int(args.with_movie) + int(args.with_lut)
+                        keys = (*keys[:-1], *('exposure',) * extra_rows, keys[-1])
                         for index, name in enumerate(keys):
                             session.qmp.command('send-key', keys=[{'type': 'qcode', 'data': rear.KEYS[name]}],
                                                 **{'hold-time': 120})
                             wait_guest(2)
                             screenshot(f'{tag}-menu-{index}-{name}')
+                        if tag == 'enable':
+                            report['menu_surface'] = verify_menu_surface(
+                                args.out_dir / f'{tag}-menu-{len(keys) - 2}-{keys[-2]}.png',
+                                args.out_dir / f'{tag}-menu-{len(keys) - 1}-{keys[-1]}.png')
                         session.press('menu', settle=0)
                         wait_guest(3)
                         menu_visited = True
 
                     report['boot'] = session.wait_liveview(120)
+                    verify_guest_log(serial.read_bytes())
                     print('QEMU liveview ready', flush=True)
                     if not session.insert_sd():
                         raise RuntimeError('Virtual SD did not mount')
                     session.sh('dmesg -n 1')
                     wait_guest(12)
-                    if args.raw_jpeg or args.raw_only:
+                    if args.menu_check or args.raw_jpeg or args.raw_only:
                         rear, _ = packaged.load_frontends()
-                        steps = [('menu', 3), ('center', 2.5), ('disp', 1.7)]
+                        # Reconfirm the requested native quality in every mode.
+                        # A JPEG-only boot can expose a black synthetic surface
+                        # until the format menu publishes the capture context.
+                        steps = [('menu', 3), ('center', 2.5)]
+                        if args.raw_jpeg or args.raw_only:
+                            steps.append(('disp', 1.7))
                         if args.raw_only:
                             steps.append(('disp', 1.7))
                         steps.extend([('center', 2.5), ('menu', 5.5)])
@@ -204,7 +300,7 @@ def run(args):
                             screenshot(f'raw-menu-{index}')
                     if args.menu_check:
                         rear, moddev = packaged.load_frontends()
-                        dev = moddev.ModDev(session.console, session.loader, [module],
+                        dev = moddev.ModDev(session.console, session.loader, modules,
                                            nudge=lambda: rear.press_control(session.qmp, 'menu'),
                                            staged=session.staged)
                         dev.wait_menu(240)
@@ -244,14 +340,43 @@ def run(args):
                         }
                         if not report['loader']['core_load']:
                             raise RuntimeError('Mod Loader did not list the delivery module')
-                        if report['loader']['mod_on'] or report['loader']['auto_on']:
+                        if not args.with_movie and (report['loader']['mod_on'] or report['loader']['auto_on']):
                             raise RuntimeError('Delivery module unexpectedly enabled itself')
+                        if args.with_movie:
+                            report['movie_default_status'] = session.sh('cat /tmp_bt/mods/movie_scope_235.state')
+                            if [int(value, 16) for value in report['movie_default_status'].split()[:2]] != [2, 1]:
+                                raise RuntimeError('Companion movie module was not verified and OFF')
+                            if 'enabled' in session.sh('cat /tmp_bt/mods/photo_scope_239.log 2>/dev/null'):
+                                raise RuntimeError('Photo module unexpectedly enabled itself')
                         session.press('menu', settle=0)
                         wait_guest(3)
+                        if args.with_lut:
+                            # FilmSimLUT sorts first. Open its native action,
+                            # choose the current preset and confirm ISP apply.
+                            for index, name in enumerate(('menu', 'disp', 'drive', 'exposure', 'center', 'center')):
+                                session.press(name, settle=0)
+                                wait_guest(4)
+                                screenshot(f'lut-select-{index}-{name}')
+                            report['lut_log'] = session.sh('cat /tmp_bt/mods/film_sim_live.log 2>/dev/null')
+                            if not all(token in report['lut_log'] for token in
+                                       ('live_open_cs', 'ok_lock', 'isp_apply')):
+                                raise RuntimeError('FilmSimLUT selection or ISP apply did not complete')
+                            menu_visited = True  # Native picker returns to the remembered Mods tab.
                         screenshot('default-off')
-                        report['default_off_guides'] = inspect_guides(args.out_dir / 'default-off.png')
-                        if report['default_off_guides']['visible']:
-                            raise RuntimeError('Default OFF still showed scope guides')
+                        report['default_off_guides'] = verify_unmasked(args.out_dir / 'default-off.png')
+                        if args.movie_check:
+                            session.press('movie', settle=0)
+                            time.sleep(3)  # Established short-clip wall-clock recipe.
+                            screenshot('default-off-movie')
+                            session.press('movie', settle=0)
+                            wait_guest(30)
+                            screenshot('default-off-movie-return')
+                        if args.fn_check:
+                            session.press('fn', settle=0)
+                            wait_guest(3)
+                            screenshot('default-off-fn')
+                            session.press('fn', settle=0)
+                            wait_guest(3)
                         toggle_menu('enable')
                         report['menu_on_log'] = session.sh('cat /tmp_bt/mods/photo_scope_239.log')
                         if 'enabled' not in report['menu_on_log']:
@@ -263,22 +388,52 @@ def run(args):
                     print('Mod Loader enabled PhotoScope239', flush=True)
                     wait_guest(5)
                     screenshot('before_shutter')
-                    report['lcd_guides'] = inspect_guides(args.out_dir / 'before_shutter.png')
+                    report['lcd_guides'] = inspect_masks(args.out_dir / 'before_shutter.png')
+                    if args.menu_check:
+                        report['retained_scene'] = verify_center_unchanged(
+                            args.out_dir / 'default-off.png', args.out_dir / 'before_shutter.png')
                     if not report['lcd_guides']['visible']:
-                        raise RuntimeError('LCD scope guides were absent from the photo view')
+                        report['module_log'] = session.sh('cat /tmp_bt/mods/photo_scope_239.log 2>/dev/null')
+                        display_failures.append('LCD photo mask absent or center not visible')
+                    if args.movie_check:
+                        session.press('movie', settle=0)
+                        time.sleep(3)
+                        screenshot('enabled-movie')
+                        report['movie_surface'] = verify_menu_surface(
+                            args.out_dir / 'default-off-movie.png', args.out_dir / 'enabled-movie.png')
+                        report['movie_retained_scene'] = verify_center_unchanged(
+                            args.out_dir / 'default-off-movie.png', args.out_dir / 'enabled-movie.png')
+                        session.press('movie', settle=0)
+                        wait_guest(30)
+                        screenshot('photo-after-movie')
+                        report['guides_after_movie'] = inspect_masks(args.out_dir / 'photo-after-movie.png')
+                        if not report['guides_after_movie']['visible']:
+                            display_failures.append('Photo mask did not return after movie')
+                    if args.fn_check:
+                        session.press('fn', settle=0)
+                        wait_guest(3)
+                        screenshot('enabled-fn')
+                        report['fn_surface'] = verify_menu_surface(
+                            args.out_dir / 'default-off-fn.png', args.out_dir / 'enabled-fn.png')
+                        session.press('fn', settle=0)
+                        wait_guest(3)
+                        screenshot('photo-after-fn')
+                        report['guides_after_fn'] = inspect_masks(args.out_dir / 'photo-after-fn.png')
+                        if not report['guides_after_fn']['visible']:
+                            display_failures.append('Photo mask did not return after Fn')
                     if args.evf_check:
                         session.press('eye-sensor', settle=0)
                         wait_guest(6)
                         screenshot('evf-guides')
-                        report['evf_guides'] = inspect_guides(args.out_dir / 'evf-guides.png',
-                                                             (106, 373), (10, 630))
+                        report['evf_guides'] = inspect_masks(args.out_dir / 'evf-guides.png',
+                                                             (106, 374))
                         if not report['evf_guides']['visible']:
-                            raise RuntimeError('EVF scope guides were absent')
+                            display_failures.append('EVF photo mask absent or center not visible')
                         session.press('eye-sensor', settle=0)
                         wait_guest(6)
                         screenshot('lcd-after-evf')
-                        if not inspect_guides(args.out_dir / 'lcd-after-evf.png')['visible']:
-                            raise RuntimeError('LCD scope guides did not return after EVF')
+                        if not inspect_masks(args.out_dir / 'lcd-after-evf.png')['visible']:
+                            display_failures.append('LCD photo mask did not return after EVF')
                     expected = {}
                     for shot in range(args.shots):
                         before = session.sh('cat /tmp_bt/mods/photo_scope_239.log 2>/dev/null')
@@ -310,24 +465,25 @@ def run(args):
                         session.press('play', settle=0)
                         wait_guest(10)
                         screenshot('cropped-playback')
-                        report['playback_guides'] = inspect_guides(args.out_dir / 'cropped-playback.png')
+                        report['playback_guides'] = inspect_masks(args.out_dir / 'cropped-playback.png')
                         if report['playback_guides']['visible']:
                             raise RuntimeError('Photo guides remained over playback')
                         session.press('shutter-half', settle=0)
                         wait_guest(5)
                         screenshot('photo-after-playback')
-                        report['guides_after_playback'] = inspect_guides(args.out_dir / 'photo-after-playback.png')
+                        report['guides_after_playback'] = inspect_masks(args.out_dir / 'photo-after-playback.png')
                         if not report['guides_after_playback']['visible']:
-                            raise RuntimeError('Photo guides did not return after playback')
+                            display_failures.append('Photo mask did not return after playback')
                     if args.off_check:
                         toggle_menu('off')
                         log = session.sh('cat /tmp_bt/mods/photo_scope_239.log')
                         if 'disabled' not in log:
                             raise RuntimeError('MENU navigation did not switch the module OFF')
                         screenshot('module-off')
-                        report['lcd_guides_off'] = inspect_guides(args.out_dir / 'module-off.png')
-                        if report['lcd_guides_off']['visible']:
-                            raise RuntimeError('LCD guides remained after switching OFF')
+                        report['lcd_guides_off'] = verify_unmasked(args.out_dir / 'module-off.png')
+                        if args.menu_check:
+                            report['off_retained_scene'] = verify_center_unchanged(
+                                args.out_dir / 'default-off.png', args.out_dir / 'module-off.png')
                         hold_guest_shutter(session.qmp, wait_guest)
                         print('Stock shutter after OFF sent', flush=True)
                         wait_capture_file(args.shots + 1)
@@ -350,6 +506,7 @@ def run(args):
                                                    timeout_s=120) as session:
                         serial = scratch / 'cold-boot' / 'serial.log'
                         report['cold_boot'] = {'boot': session.wait_liveview(120)}
+                        verify_guest_log(serial.read_bytes())
                         if not session.insert_sd():
                             raise RuntimeError('Virtual SD did not mount after the cold boot')
                         session.sh('dmesg -n 1')
@@ -362,7 +519,7 @@ def run(args):
                                 raise RuntimeError('Cold boot retained RAM module or persistent startup files')
                             report['cold_boot']['ram_cleared_before_reload'] = True
                         rear, moddev = packaged.load_frontends()
-                        dev = moddev.ModDev(session.console, session.loader, [module],
+                        dev = moddev.ModDev(session.console, session.loader, modules,
                                            nudge=lambda: rear.press_control(session.qmp, 'menu'),
                                            staged=session.staged)
                         dev.wait_menu(240)
@@ -371,14 +528,18 @@ def run(args):
                         wait_guest(5)
                         loader_log = session.sh('cat /tmp_bt/mods/mod_loader.log')
                         report['cold_boot']['loader_log'] = loader_log
-                        if 'core_load' not in loader_log or 'mod_on' in loader_log or 'auto_on' in loader_log:
+                        if ('core_load' not in loader_log or
+                                (not args.with_movie and ('mod_on' in loader_log or 'auto_on' in loader_log))):
                             raise RuntimeError('Cold-boot delivery module did not remain OFF')
+                        if args.with_movie:
+                            movie_status = session.sh('cat /tmp_bt/mods/movie_scope_235.state')
+                            report['cold_boot']['movie_status'] = movie_status
+                            if [int(value, 16) for value in movie_status.split()[:2]] != [2, 1]:
+                                raise RuntimeError('Cold-boot companion movie module did not remain OFF')
                         session.press('menu', settle=0)
                         wait_guest(3)
                         screenshot('cold-boot-default-off')
-                        report['cold_boot']['guides'] = inspect_guides(args.out_dir / 'cold-boot-default-off.png')
-                        if report['cold_boot']['guides']['visible']:
-                            raise RuntimeError('Cold boot retained scope guides')
+                        report['cold_boot']['guides'] = verify_unmasked(args.out_dir / 'cold-boot-default-off.png')
                         # Camera Backup may reset photo quality in this model. Verify
                         # a stock JPEG independently of the first boot's RAW selection.
                         hold_guest_shutter(session.qmp, wait_guest)
@@ -398,7 +559,7 @@ def run(args):
                     shutil.copyfile(serial, args.out_dir / target)
                 report['files'] = packaged.export_sd_tree(sd, exported)
             report['jpegs'] = {str(path.relative_to(exported)): inspect_jpeg(path)
-                               for path in exported.rglob('*.JPG')}
+                               for path in (exported / 'DCIM').rglob('*.JPG')}
             if args.raw_only:
                 if report['jpegs'] or 'jpeg-cropped' in report['module_log']:
                     raise ValueError('RAW-only mode unexpectedly produced a cropped JPEG')
@@ -430,10 +591,15 @@ def run(args):
                     report['raw_synthetic_samples_match_off'] = len(set(raw_hashes)) == 1
                     if not report['raw_synthetic_samples_match_off']:
                         raise ValueError('Synthetic RAW samples changed between module ON and OFF')
+            report['capture_files_verified'] = True
+            report['display_failures'] = display_failures
+            if display_failures:
+                raise RuntimeError('; '.join(display_failures))
             report['result'] = 'captured'
     except Exception as error:
         report['error'] = f'{type(error).__name__}: {error}'
     finally:
+        packaged.build_wbi_env = original_env
         (args.out_dir / 'report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     print(json.dumps(report, indent=2))
     return 0 if report['result'] == 'captured' else 1
@@ -452,10 +618,18 @@ def main():
     mode.add_argument('--raw-only', action='store_true')
     parser.add_argument('--off-check', action='store_true')
     parser.add_argument('--evf-check', action='store_true')
+    parser.add_argument('--fn-check', action='store_true',
+                        help='Compare Fn with default OFF and verify the photo masks return')
+    parser.add_argument('--movie-check', action='store_true',
+                        help='Compare movie recording with photo OFF/ON, then return to stills')
     parser.add_argument('--playback-check', action='store_true',
                         help='Inspect cropped playback, absence of guides and return to photo view')
     parser.add_argument('--menu-check', action='store_true',
                         help='Keep the exact delivery SMOD and enable it through MENU from default OFF')
+    parser.add_argument('--with-movie', action='store_true',
+                        help='Load MovieScope235 alongside the default-OFF photo module')
+    parser.add_argument('--with-lut', action='store_true',
+                        help='Select FilmSimLUT before toggling the default-OFF photo module')
     parser.add_argument('--ram-package', type=Path,
                         help='Execute the installer RAM-only steps with this validated package')
     parser.add_argument('--cold-boot-check', action='store_true',
@@ -464,7 +638,15 @@ def main():
     args = parser.parse_args()
     if args.cold_boot_check and (not args.menu_check or args.raw_only):
         parser.error('--cold-boot-check requires --menu-check and JPEG output')
-    if args.ram_package and not args.menu_check:
+    if args.with_movie and not args.menu_check:
+        parser.error('--with-movie requires --menu-check')
+    if args.with_lut and not args.menu_check:
+        parser.error('--with-lut requires --menu-check')
+    if args.fn_check and not args.menu_check:
+        parser.error('--fn-check requires --menu-check')
+    if args.movie_check and not args.menu_check:
+        parser.error('--movie-check requires --menu-check')
+    if args.ram_package and (not args.menu_check or args.with_movie or args.with_lut):
         parser.error('--ram-package requires --menu-check and loads only PhotoScope239')
     return run(args)
 
