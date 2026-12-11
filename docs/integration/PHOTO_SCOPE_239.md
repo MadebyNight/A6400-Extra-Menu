@@ -2,6 +2,14 @@
 
 需求与进度：[Issue #2](https://github.com/MadebyNight/A6400-Extra-Menu/issues/2)。
 
+## 当前机身状态：padding修复版已安装，等待冷启动和实拍（2026-12-11）
+
+用户明确确认升级后，350已将机身从`40a4f7c82ce6c7f5`更新至`d6b868d313c4701f`。安装前重新读取并验证四个启动文件备份，flash可用6672KiB；实际Windows安装器上传173422字节、3613个分块，上传与包内成员、最终文件校验后返回正确成功marker，退出码0。独立服务会话核对preload、Hook、bootstrap和bundle四份持久文件的长度及SHA-256全部一致，bundle为155311字节、SHA-256 `d6b868d313c4701fe43fbd6cf1725164a10a872a73db0acde657171cd748b4a2`。
+
+安装期间将SD空文件临时恢复为`A6400_OFF.txt`，独立回读通过、退出服务模式并恢复`USBSTOR / usbstor.inf`后，再改回`A6400_OFF.disabled`。机身`/tmp/disable_hook`确认不存在，临时驱动包已清理。卡上28份JPEG/ARW已重新记录基线。报告为`artifacts/test-reports/photo-padding-hardware-install-20261211-350/summary.json`，原始安装/回读/备份与基线在同目录。
+
+安装后RAM仍是7548字节上一版照片模块，新bundle内为7580字节修复版，需用户正常关机并冷启动后加载。先确认普通取景和按键正常，再按L/16:9/单张RAW+JPEG拍OFF→ON→OFF三张；预期JPEG为6000×3376、6000×2512、6000×3376。拍后保持照片OFF和本次供电，连接USB核验文件与运行日志。当前仅证明安装成功，`photo_feature_hardware_verified=false`、`cold_start_pending=true`。真实JPEG成功后再判断RAW+JPEG回放选图是否需适配；以下“尚未安装/机身仍旧包”的段落是350之前的历史。
+
 ## 最新问题：真机JPEG因padding误拒绝，修复候选待验（2026-12-11）
 
 用户已完成一轮正常开机、按键和正常关机测试，并说明约30秒后才出现Mods菜单，期间原厂取景和按键正常。随后L/16:9 RAW+JPEG按OFF→ON→OFF拍三张；用户确认ON的上下黑幕正确、中间画面不拉伸，但回放仍为16:9。
