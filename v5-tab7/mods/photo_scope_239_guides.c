@@ -1,164 +1,109 @@
-/* LCD composition guides on the stock photo view's actual image rectangle.
- * The VDF grid generator publishes its current viewport even with the grid OFF.
- * Its first vertical and first horizontal records provide y/height and x/width.
+/* ACT_IconGridLine is present in the photo view, including with Grid Line OFF.
+ * Its parent leaves the display tree for MENU/Fn/playback. Draw on that native
+ * UI thread instead of writing a framebuffer from an asynchronous worker.
  */
-#include "photo_scope_239_geometry.h"
+#include <stdint.h>
 
 extern uint8_t __smod_bss[] __attribute__((visibility("hidden")));
-
-#define GUIDE_COLOR 0xFFF8u
-#define GUIDE_WIDTH 640u
-#define GUIDE_HEIGHT 480u
-#define GUIDE_FRAME_BYTES (GUIDE_WIDTH * GUIDE_HEIGHT * 2u)
+extern void photo_scope_239_original_grid(void *widget);
+extern void photo_scope_239_grid_diagnostic(uint32_t widget, uint32_t appearance);
+typedef struct { float x, y; } Point;
 
 typedef struct {
-    uint32_t physical, mapped;
-    uint32_t x, top, bottom, width;
-    uint16_t saved[GUIDE_WIDTH * 2u];
-} GuideSurface;
-
-typedef struct {
-    volatile uint32_t enabled, started;
-    GuideSurface surfaces[2];
+    uint32_t enabled, grid, count, reported;
+    uint8_t records[32u * 44u];
 } GuideState;
 
-_Static_assert(sizeof(GuideState) + 1024u <= 8192u, "PhotoScope239 guides exceed bss");
+_Static_assert(sizeof(GuideState) + 1024u <= 8192u, "PhotoScope239 masks exceed bss");
 #define GS ((GuideState *)(__smod_bss + 1024u))
 
-static long syscall3(long number, long a, long b, long c) {
-    register long r0 __asm__("r0") = a, r1 __asm__("r1") = b, r2 __asm__("r2") = c;
-    register long r7 __asm__("r7") = number;
-    __asm__ volatile("svc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r7) : "memory");
-    return r0;
+static void copy(uint8_t *to, const uint8_t *from, uint32_t bytes) {
+    for (uint32_t index = 0; index < bytes; ++index) to[index] = from[index];
 }
 
-static void *map_physical(long fd, uint32_t address, uint32_t bytes, int writable) {
-    register long r0 __asm__("r0") = 0, r1 __asm__("r1") = bytes, r2 __asm__("r2") = writable ? 3 : 1,
-                  r3 __asm__("r3") = 1, r4 __asm__("r4") = fd, r5 __asm__("r5") = address >> 12;
-    register long r7 __asm__("r7") = 192;
-    __asm__ volatile("svc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r7) : "memory");
-    return (uint32_t)r0 >= 0xfffff000u ? (void *)0 : (void *)r0;
+static void set_count(uint32_t lines, uint32_t count) {
+    void (*set)(void *, uint32_t) = (void *)0x0613336Du;
+    set((void *)lines, count);
 }
 
-static int photo_view_active(void) {
-    /* The packer relocates this libObj.so text anchor. Keep the following
-     * difference arithmetic at runtime because pViewManager is beyond text.
-     */
-    uint32_t anchor = 0x0655C8F5u; /* ViewManager::getModelInfo */
-    __asm__ volatile("" : "+r"(anchor));
-    uint32_t *manager = *(uint32_t **)(anchor + 0x01424EACu - 0x008448F5u);
-    if (!manager || manager[0] > 100u || !manager[8]) return 0;
-    uint32_t *entries = (uint32_t *)manager[8];
-    for (uint32_t index = 0; index < manager[0]; ++index) {
-        uint32_t *entry = entries + index * 4u;
-        if (entry[2] == manager[23] && entry[1]) {
-            return *(uint32_t *)entry[1] == 0x15EC4D90u; /* ViewStlrec vtable */
-        }
-    }
-    return 0;
-}
-
-static void restore_surface(GuideSurface *surface) {
-    if (!surface->mapped || !surface->width) return;
-    volatile uint16_t *pixels = (volatile uint16_t *)surface->mapped;
-    for (uint32_t line = 0; line < 2u; ++line) {
-        uint32_t y = line ? surface->bottom : surface->top;
-        for (uint32_t x = 0; x < surface->width; ++x) {
-            volatile uint16_t *pixel = pixels + y * GUIDE_WIDTH + surface->x + x;
-            if (*pixel == GUIDE_COLOR) *pixel = surface->saved[line * GUIDE_WIDTH + x];
-        }
-    }
-    surface->width = 0;
-}
-
-static void *guide_worker(void *unused) {
-    (void)unused;
+static void restore(uint32_t current_grid) {
     GuideState *state = GS;
-    long fd = syscall3(5, (long)"/dev/mem", 2, 0);
-    volatile uint32_t *vph = fd < 0 ? 0 : map_physical(fd, 0xF3440000u, 8192u, 0);
-    volatile uint32_t *grid_page = fd < 0 ? 0 : map_physical(fd, 0x041C2000u, 4096u, 0);
-    if (!vph || !grid_page) {
-        if (vph) syscall3(91, (long)vph, 8192, 0);
-        if (grid_page) syscall3(91, (long)grid_page, 4096, 0);
-        if (fd >= 0) syscall3(6, fd, 0, 0);
-        state->started = 0;
-        return 0;
+    if (!state->grid) return;
+    uint32_t grid = state->grid, lines = grid + 0x1F0u;
+    if (current_grid && current_grid != grid) {
+        state->grid = 0;
+        return; /* Native view teardown owns the retired widget and its records. */
     }
-    const volatile uint32_t *grid = grid_page + (0xDC8u + 0x48u) / 4u;
-    for (;;) {
-        uint32_t x = grid[8], y = grid[1], width = grid[10], height = grid[2];
-        int evf = width > GUIDE_WIDTH && width <= 1024u && x <= 1024u - width &&
-                  height <= 768u && y <= 768u - height;
-        uint32_t coordinate_width = evf ? 1024u : GUIDE_WIDTH;
-        uint32_t coordinate_height = evf ? 768u : GUIDE_HEIGHT;
-        uint32_t physical = vph[0x1320u / 4u];
-        int active = state->enabled && photo_view_active() && (vph[0x1300u / 4u] & 2u) &&
-                     vph[0x1324u / 4u] == GUIDE_WIDTH * 2u &&
-                     vph[0x132Cu / 4u] + 1u == GUIDE_HEIGHT &&
-                     ((vph[0x1348u / 4u] & 65535u) == 0u ||
-                      (vph[0x1348u / 4u] & 65535u) == GUIDE_WIDTH * 2u) &&
-                     !(vph[0x404u / 4u] & 1u) &&
-                     width >= 160u && width <= coordinate_width && x <= coordinate_width - width &&
-                     height >= 120u && height <= coordinate_height && y <= coordinate_height - height &&
-                     physical >= 0x20000000u && physical <= 0x40000000u - GUIDE_FRAME_BYTES &&
-                     !(physical & 4095u);
-        /* VDF's panel canvas uses the LCD's 4:3 pixel aspect ratio. Scale the
-         * retained vertical fraction, preserving the original image placement.
+    state->grid = 0;
+    if (state->count) set_count(lines, state->count);
+    else {
+        /* Sprite allocation requires a positive capacity. Its visible count
+         * may be zero; retain storage and hide the appended rectangles.
          */
-        PhotoScope239Rect crop;
-        PhotoScope239Alignment alignment = {1, 1, 1, 1};
-        if (active) active = photo_scope_239_crop(width * (evf ? 1u : 4u),
-                                                   height * (evf ? 1u : 3u), &alignment, &crop);
-        uint32_t top = active ? y + (evf ? crop.y : crop.y / 3u) : 0;
-        uint32_t bottom = active ? y + (evf ? crop.y + crop.height : (crop.y + crop.height) / 3u) : 0;
-        if (evf) {
-            x = x * 5u >> 3u;
-            width = width * 5u >> 3u;
-            top = top * 5u >> 3u;
-            bottom = bottom * 5u >> 3u;
-        }
-        for (uint32_t index = 0; index < 2u; ++index) {
-            GuideSurface *surface = &state->surfaces[index];
-            if (!active || surface->x != x || surface->top != top || surface->bottom != bottom ||
-                surface->width != width) restore_surface(surface);
-        }
-        if (active && bottom < GUIDE_HEIGHT) {
-            GuideSurface *surface = state->surfaces;
-            if (surface->physical != physical && surface->mapped) ++surface;
-            if (surface->physical != physical) {
-                restore_surface(surface);
-                if (surface->mapped) syscall3(91, surface->mapped, GUIDE_FRAME_BYTES, 0);
-                surface->physical = physical;
-                surface->mapped = (uint32_t)map_physical(fd, physical, GUIDE_FRAME_BYTES, 1);
-            }
-            if (surface->mapped) {
-                int first = surface->width == 0;
-                volatile uint16_t *pixels = (volatile uint16_t *)surface->mapped;
-                for (uint32_t line = 0; line < 2u; ++line) {
-                    uint32_t line_y = line ? bottom : top;
-                    for (uint32_t column = 0; column < width; ++column) {
-                        volatile uint16_t *pixel = pixels + line_y * GUIDE_WIDTH + x + column;
-                        if (first || *pixel != GUIDE_COLOR) surface->saved[line * GUIDE_WIDTH + column] = *pixel;
-                        *pixel = GUIDE_COLOR;
-                    }
-                }
-                surface->x = x;
-                surface->top = top;
-                surface->bottom = bottom;
-                surface->width = width;
-            }
-        }
-        uint32_t delay[2] = {0, 20000000u};
-        syscall3(162, (long)delay, 0, 0);
+        void (*visible)(void *, uint32_t) = (void *)0x0631DED5u;
+        visible((void *)(lines + 0x15Cu), 0);
+        ((uint8_t *)lines)[0x1ECu] = 0;
+    }
+    uint8_t *records = *(uint8_t **)(lines + 0x1E4u);
+    if (records && state->count) copy(records, state->records, state->count * 44u);
+}
+
+void photo_scope_239_grid(void *widget) {
+    GuideState *state = GS;
+    restore((uint32_t)widget + 0x1D8u);
+    photo_scope_239_original_grid(widget);
+    /* Appearance 1 hides the stock grid. LCD/EVF use the remaining native
+     * appearances and publish their own photo viewport below.
+     */
+    if (!state->enabled || *(const uint32_t *)((uint8_t *)widget + 0x808u) == 1u) return;
+    /* Native getMovieModeStatus reads the global movie-mode bit. A photo grid
+     * may survive a view transition briefly; never force it visible in video.
+     */
+    uint32_t (*movie_mode)(void) = (void *)0x1573A2D0u;
+    if (movie_mode()) return;
+    uint32_t grid = (uint32_t)widget + 0x1D8u, lines = grid + 0x1F0u;
+    uint32_t count = ((const uint8_t *)lines)[0x1ECu];
+    const uint8_t *records = *(const uint8_t **)(lines + 0x1E4u);
+    if (count > 32u || (count && !records)) return;
+    const float *extent = (const float *)(grid + 0x1E4u);
+    const float *origin = (const float *)(grid + 0x610u);
+    float width = extent[0], height = extent[1], x = origin[0], y = origin[1];
+    if (!(width >= 160 && width <= 640 && height >= 120 && height <= 480 &&
+          x >= 0 && y >= 0 && x + width <= 640 && y + height <= 480)) return;
+    state->count = count;
+    if (count) copy(state->records, records, count * 44u);
+    set_count(lines, count + 2u);
+    if (!*(const uint32_t *)(lines + 0x1E4u) ||
+        ((const uint8_t *)lines)[0x1ECu] != count + 2u) return;
+    state->grid = grid;
+    if (count) copy(*(uint8_t **)(lines + 0x1E4u), state->records, count * 44u);
+    /* L 3:2 JPEG keeps 2512/4000 source rows. The native viewport already
+     * includes LCD pixel aspect and EVF placement; no video ratio is involved.
+     */
+    float top = y + height * (744.0f / 4000.0f);
+    float bottom = y + height * (3256.0f / 4000.0f);
+    void (*draw)(void *, uint32_t, Point, float, float) = (void *)0x061331E5u;
+    void (*color)(void *, uint32_t, const void *) = (void *)0x0631E055u;
+    uint32_t black = 0xFF000000u;
+    for (uint32_t index = 0; index < 2u; ++index) {
+        Point point = {x, index ? bottom : y};
+        draw((void *)lines, count + index, point, width, index ? y + height - bottom : top - y);
+        color((void *)(lines + 0x15Cu), count + index, &black);
+    }
+    void (*display)(void *, int) = (void *)0x157390B4u;
+    display((void *)grid, 1);
+    if (!state->reported) {
+        state->reported = 1;
+        photo_scope_239_grid_diagnostic((uint32_t)widget,
+                                       *(const uint32_t *)((uint8_t *)widget + 0x808u));
     }
 }
 
 void photo_scope_239_guides_enable(int enabled) {
     GS->enabled = (uint32_t)enabled;
-    if (!enabled || !__sync_bool_compare_and_swap(&GS->started, 0u, 1u)) return;
-    uint32_t thread = 0;
-    int (*create)(uint32_t *, void *, void *(*)(void *), void *) = (void *)0x05E19260u;
-    int (*detach)(uint32_t) = (void *)0x05E16CF4u;
-    if (create(&thread, 0, guide_worker, 0) == 0) detach(thread);
-    else GS->started = 0;
+    if (!enabled) restore(0);
+}
+
+void photo_scope_239_grid_destroy(uint32_t widget) {
+    if (GS->grid == widget + 0x1D8u) GS->grid = 0;
 }

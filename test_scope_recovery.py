@@ -94,6 +94,85 @@ class ScopeRecoveryTests(unittest.TestCase):
         return subprocess.run(['sh', str(path)], env={**os.environ, 'SCOPE_FIXTURE': str(self.root), **options},
                               capture_output=True, text=True, timeout=15)
 
+    def test_guard_consumes_attach_sigstop_after_other_signals_and_eintr(self):
+        compiler = shutil.which('cc')
+        if not compiler:
+            self.skipTest('Host C compiler unavailable')
+        # Only substitute the kernel calls: execute the actual guard barrier,
+        # including enumerate, wait, timeout bookkeeping and reverse detach.
+        source = self.root / 'guard-signals.c'
+        source.write_text(r'''
+#define _DEFAULT_SOURCE
+#define ptrace simulated_ptrace
+#define waitpid simulated_waitpid
+#define main guard_main
+#include "mlv2_guard.c"
+#undef main
+#include <stdarg.h>
+static unsigned phase[2], attached_now, continued, detached_now, interrupted, scenario;
+long simulated_ptrace(enum __ptrace_request request, ...) {
+    va_list args; va_start(args, request);
+    pid_t pid = va_arg(args, pid_t);
+    (void)va_arg(args, void *);
+    void *data = va_arg(args, void *);
+    va_end(args);
+    unsigned index = (unsigned)pid - 17;
+    if (index >= 2) abort();
+    if (request == PTRACE_ATTACH) { attached_now++; return 0; }
+    if (request == PTRACE_CONT) {
+        if (phase[index] != 1 || (uintptr_t)data != SIGUSR1) abort();
+        continued++;
+        return 0;
+    }
+    if (request == PTRACE_DETACH) {
+        /* Detaching before SIGSTOP leaves a pending attach stop. */
+        if (phase[index] != 2 || data) abort();
+        detached_now++;
+        return 0;
+    }
+    abort();
+}
+pid_t simulated_waitpid(pid_t pid, int *status, int options) {
+    if ((options & (__WALL | WNOHANG)) != (__WALL | WNOHANG)) abort();
+    if (!interrupted++) { errno = EINTR; return -1; }
+    unsigned index = (unsigned)pid - 17;
+    if (scenario == 1 && attached_now == 2) { *status = 0; return pid; }
+    if (phase[index]++ == 0) *status = (SIGUSR1 << 8) | 0x7f;
+    else { phase[index] = 2; *status = (SIGSTOP << 8) | 0x7f; }
+    return pid;
+}
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    scenario = (unsigned)atoi(argv[2]);
+    if (snprintf(proc_dir, sizeof(proc_dir), "%s", argv[1]) >= (int)sizeof(proc_dir)) return 3;
+    int result = freeze();
+    if (scenario == 1) {
+        if (result != -94 || resume() || attached_now != 2 || continued != 1 || detached_now != 1) return 4;
+    } else {
+        if (result || attached_now != 2 || continued != 2 || resume() || detached_now != 2) return 5;
+        /* A second resume must not detach a thread twice. */
+        if (resume() || detached_now != 2) return 6;
+    }
+    for (unsigned i = 0; i < attached; i++) if (owned[i]) return 7;
+    puts("ATTACH_SIGNAL_OK");
+    return 0;
+}
+''')
+        binary = self.root / 'guard-signals'
+        subprocess.run([compiler, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
+                        '-I', str(ROOT / 'v5-tab7/mlv2'), str(source), '-o', str(binary)], check=True)
+        with tempfile.TemporaryDirectory(prefix='g', dir='/tmp') as directory:
+            task = Path(directory) / 'task'
+            task.mkdir()
+            for tid in (17, 18):
+                (task / str(tid)).mkdir()
+            for scenario in (0, 1):
+                with self.subTest(scenario=scenario):
+                    result = subprocess.run([str(binary), directory, str(scenario)],
+                                            capture_output=True, text=True, timeout=5)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn('ATTACH_SIGNAL_OK', result.stdout)
+
     def test_boot_control_reaches_install_and_disarms_guard(self):
         path = self.boot_fixture()
         completed = self.run_boot(path)

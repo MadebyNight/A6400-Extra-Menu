@@ -86,6 +86,52 @@ class LosslessCropTests(unittest.TestCase):
         self.assertTrue(inspect_guides(path, (106, 373), (10, 630))['visible'])
         self.assertFalse(inspect_guides(path)['visible'])
 
+    def test_mask_receipt_requires_opaque_bands_and_visible_center(self):
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from photo_scope_239_module_qemu import (
+                inspect_masks, verify_menu_surface, verify_unmasked, verify_center_unchanged, verify_guest_log)
+        finally:
+            sys.path.pop(0)
+        path = Path(self.temporary.name) / 'mask.png'
+        other = Path(self.temporary.name) / 'menu.png'
+        verify_guest_log(b'boot ready\n')
+        with self.assertRaises(RuntimeError):
+            verify_guest_log(b'boot\nEntering exception monitor.\nboot ready\n')
+        image = self.Image.new('RGB', (640, 480))
+        for x in range(640):
+            image.paste(((x // 80) * 32,) * 3, (x, 0, x + 1, 480))
+        image.save(path)
+        image.save(other)
+        self.assertFalse(inspect_masks(path)['visible'])
+        verify_unmasked(path)
+        self.assertEqual(verify_menu_surface(path, other)['changed_fraction'], 0)
+        image.paste((0, 0, 0), (0, 0, 640, 89))
+        image.paste((0, 0, 0), (0, 391, 640, 480))
+        image.save(path)
+        self.assertTrue(inspect_masks(path)['visible'])
+        verify_center_unchanged(other, path)
+        with self.assertRaises(ValueError):
+            verify_unmasked(path)
+        with self.assertRaises(ValueError):
+            verify_menu_surface(other, path)
+        # A shifted band, incomplete width, or center obstruction cannot pass
+        # merely because the two small opacity samples happen to be black.
+        for rectangle in ((0, 89, 640, 110), (500, 60, 530, 100), (0, 370, 640, 391)):
+            wrong = image.copy()
+            wrong.paste((0, 0, 0) if rectangle[1] != 60 else (255, 255, 255), rectangle)
+            wrong.save(path)
+            self.assertFalse(inspect_masks(path)['visible'])
+        wrong = image.copy()
+        wrong.paste((0, 0, 0), (80, 200, 380, 280))
+        wrong.save(path)
+        with self.assertRaises(ValueError):
+            verify_center_unchanged(other, path)
+        self.Image.new('RGB', (640, 480)).save(path)
+        self.assertFalse(inspect_masks(path)['visible'])
+        with self.assertRaises(ValueError):
+            verify_unmasked(path)
+
     def test_capture_receipt_requires_every_file_and_matching_preview_geometry(self):
         sys.path.insert(0, str(ROOT / 'integration/tools'))
         try:
@@ -263,14 +309,14 @@ class LosslessCropTests(unittest.TestCase):
 
         root = Path(self.temporary.name)
         objects = []
-        for name in ('photo_scope_239', 'photo_scope_239_geometry', 'photo_scope_239_lossless',
-                     'photo_scope_239_guides'):
+        for name in ('photo_scope_239.c', 'photo_scope_239_geometry.c', 'photo_scope_239_lossless.c',
+                     'photo_scope_239_guides.c', 'photo_scope_239_trampoline.S'):
             output = root / f'module-{name}.o'
             subprocess.run(['zig', 'cc', '-target', 'thumb-linux-gnueabi', '-mcpu=cortex_a5-neon',
                             '-mfloat-abi=softfp', '-mfpu=vfpv3-d16', '-Os', '-ffreestanding',
                             '-fno-builtin', '-nostdlib', '-fno-stack-protector', '-fno-unwind-tables',
                             '-fno-asynchronous-unwind-tables', '-fpie', '-fvisibility=hidden',
-                            '-c', str(ROOT / f'v5-tab7/mods/{name}.c'), '-o', str(output)], check=True)
+                            '-c', str(ROOT / 'v5-tab7/mods' / name), '-o', str(output)], check=True)
             objects.append(str(output))
         output = root / 'module.elf'
         subprocess.run(['zig', 'ld.lld', '--build-id=none', '-T', str(ROOT / 'v5-tab7/mlv2/mod_v2.ld'),
@@ -287,7 +333,7 @@ class LosslessCropTests(unittest.TestCase):
         preview = bytes(164) + image[2:]
         source_addresses = (0x400000, 0x500000, 0x600000)
         expected_crop = self.crop(main)[2].crop
-        scenarios = [('success', None, None), ('default-off', None, None),
+        scenarios = [('success', None, None), ('page-vma', None, None), ('default-off', None, None),
                      ('default-off-invalid-info', None, None),
                      ('raw-alias', None, None), ('jpeg-alias', None, None),
                      ('short-vma', None, None), ('readonly-vma', None, None),
@@ -304,6 +350,8 @@ class LosslessCropTests(unittest.TestCase):
                      ('unsupported-library', None, None)]
         scenarios += [('mmap-failure', index, None) for index in range(3)]
         scenarios += [('allocation-failure', None, index) for index in range(3)]
+        scenarios += [(name, None, None) for name in ('receipt-short-write', 'receipt-eintr',
+                                                     'receipt-write-failure', 'receipt-read-failure')]
         for scenario, fail_fixed, fail_allocation in scenarios:
             with self.subTest(scenario=scenario, fail_fixed=fail_fixed, fail_allocation=fail_allocation):
                 machine = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_THUMB)
@@ -334,7 +382,7 @@ class LosslessCropTests(unittest.TestCase):
                     struct.pack_into('<2I', info, 0xC08 + 0xB0, source_addresses[0], len(raw))
                 elif scenario == 'jpeg-alias':
                     struct.pack_into('<I', info, 0xB0, source_addresses[0] + 0x2000)
-                elif scenario == 'malformed':
+                elif scenario == 'malformed' or scenario.startswith('receipt-'):
                     machine.mem_write(source_addresses[2] + 164, b'\xff\xc2')
                 elif scenario == 'unmapped-exif':
                     struct.pack_into('<I', info, 0, 0x300000)
@@ -366,17 +414,24 @@ class LosslessCropTests(unittest.TestCase):
                 else:
                     info_maps = f'{info_address:08x}-{info_end:08x} rw-p 00000000 00:00 0\n'
                 permissions = {'readonly-vma': 'r--p', 'executable-vma': 'rwxp'}.get(scenario, 'rw-s')
-                maps = (info_maps + ''.join(f'{address:08x}-{address + (4096 if scenario == "short-vma" else 0x20000):08x} '
+                extents = [((len(data) + 4095) & ~4095) if scenario == 'page-vma' else
+                           4096 if scenario == 'short-vma' else 0x20000
+                           for data in (main, thumbnail, preview)]
+                maps = (info_maps + ''.join(f'{address:08x}-{address + extent:08x} '
                                f'{permissions} 00000000 00:00 0\n'
-                               for address in source_addresses)).encode()
+                               for address, extent in zip(source_addresses, extents))).encode()
                 maps_cursor = 0
+                mem_cursor = 0
+                receipt_writes = 0
+                meminfo = b'MemTotal: 112544 kB\nMemFree: 6820 kB\n'
                 allocations = []
                 fixed = []
                 allocation_calls = []
                 syscalls = []
+                failure_receipt = bytearray()
 
                 def syscall(vm, _number, _data):
-                    nonlocal maps_cursor
+                    nonlocal maps_cursor, mem_cursor, receipt_writes
                     number = vm.reg_read(arm.UC_ARM_REG_R7)
                     syscalls.append(number)
                     registers = [vm.reg_read(getattr(arm, f'UC_ARM_REG_R{i}')) for i in range(6)]
@@ -404,24 +459,46 @@ class LosslessCropTests(unittest.TestCase):
                         allocations.remove((registers[0], registers[1]))
                         vm.reg_write(arm.UC_ARM_REG_R0, 0)
                     elif number == 5:
-                        text = bytes(vm.mem_read(registers[0], 32)).split(b'\0')[0]
+                        text = bytes(vm.mem_read(registers[0], 64)).split(b'\0')[0]
                         if text == b'/proc/self/maps' and scenario != 'maps-open-failure':
                             maps_cursor = 0
                             vm.reg_write(arm.UC_ARM_REG_R0, 9)
+                        elif text == b'/tmp_bt/mods/photo_scope_239.failure':
+                            self.assertEqual(registers[1:3], [0x241, 0o600])
+                            failure_receipt.clear()
+                            vm.reg_write(arm.UC_ARM_REG_R0, 10)
+                        elif text == b'/proc/meminfo':
+                            mem_cursor = 0
+                            vm.reg_write(arm.UC_ARM_REG_R0, 11)
                         else:
                             vm.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFFE)
                     elif number == 3:
-                        self.assertEqual(registers[0], 9)
-                        if scenario == 'maps-read-failure':
+                        self.assertIn(registers[0], (9, 11))
+                        if scenario == 'maps-read-failure' or (
+                                scenario == 'receipt-read-failure' and registers[0] == 11):
                             vm.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFFB)
                             return
                         # Split lines across reads to exercise the VMA parser.
-                        chunk = maps[maps_cursor:maps_cursor + min(29, registers[2])]
+                        if registers[0] == 11:
+                            chunk = meminfo[mem_cursor:mem_cursor + min(29, registers[2])]
+                            mem_cursor += len(chunk)
+                        else:
+                            chunk = maps[maps_cursor:maps_cursor + min(29, registers[2])]
+                            maps_cursor += len(chunk)
                         vm.mem_write(registers[1], chunk)
-                        maps_cursor += len(chunk)
                         vm.reg_write(arm.UC_ARM_REG_R0, len(chunk))
+                    elif number == 4:
+                        self.assertEqual(registers[0], 10)
+                        receipt_writes += 1
+                        if (scenario == 'receipt-eintr' and receipt_writes == 1 or
+                                scenario == 'receipt-write-failure' and receipt_writes > 2):
+                            vm.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFFC if receipt_writes == 1 else 0xFFFFFFFB)
+                            return
+                        count = min(17, registers[2]) if scenario == 'receipt-short-write' else registers[2]
+                        failure_receipt.extend(vm.mem_read(registers[1], count))
+                        vm.reg_write(arm.UC_ARM_REG_R0, count)
                     elif number == 6:
-                        self.assertEqual(registers[0], 9)
+                        self.assertIn(registers[0], (9, 10, 11))
                         vm.reg_write(arm.UC_ARM_REG_R0, 0)
                     elif number == 39:
                         vm.reg_write(arm.UC_ARM_REG_R0, 0)
@@ -452,7 +529,46 @@ class LosslessCropTests(unittest.TestCase):
                         self.assertEqual(machine.reg_read(arm.UC_ARM_REG_R0), 0xFFFFFFFF)
                         self.assertEqual(bytes(machine.mem_read(bss, 4)), bytes(4))
                     actual = bytes(machine.mem_read(info_address, len(info)))
-                    if scenario == 'success':
+                    if failure_receipt:
+                        magic, saved_info, saved_exif, saved_raw, segment, stage, raw_bytes = struct.unpack_from(
+                            '<7I', failure_receipt)
+                        self.assertEqual((magic, saved_info, saved_exif, saved_raw, raw_bytes),
+                                         (0x32465350, info_address, exif_address, info_address + 0xC08, 0xC0))
+                        self.assertIn(segment, range(3))
+                        self.assertIn(stage, range(1, 10))
+                        offset = 28
+                        self.assertEqual(failure_receipt[offset:offset + 0xC0], info[:0xC0])
+                        offset += 0xC0
+                        sys.path.insert(0, str(ROOT / 'integration/tools'))
+                        try:
+                            from photo_scope_239_failure import decode_failure
+                        finally:
+                            sys.path.pop(0)
+                        if scenario == 'receipt-write-failure':
+                            with self.assertRaises(ValueError):
+                                decode_failure(failure_receipt)
+                            continue
+                        self.assertEqual(failure_receipt[offset:offset + 0x6C], original_exif)
+                        offset += 0x6C
+                        self.assertEqual(failure_receipt[offset:offset + 0xC0], info[0xC08:0xCC8])
+                        offset += 0xC0
+                        receipt = decode_failure(failure_receipt)
+                        self.assertEqual(receipt['maps'], '' if scenario == 'maps-read-failure' else maps.decode())
+                        self.assertEqual(receipt['meminfo_kb'], {} if scenario == 'receipt-read-failure' else
+                                         {'MemTotal': 112544, 'MemFree': 6820})
+                        self.assertEqual(receipt['meminfo_status'], 2 if scenario == 'receipt-read-failure' else 1)
+                        for invalid in (failure_receipt[:-1], failure_receipt + b'\0',
+                                        b'PSF1' + failure_receipt[4:]):
+                            with self.assertRaises(ValueError):
+                                decode_failure(invalid)
+                        expected_stage = {'short-vma': 5, 'readonly-vma': 5, 'executable-vma': 5,
+                                          'malformed': 7, 'exif-dimension-mismatch': 8,
+                                          'allocation-failure': 6, 'raw-alias': 3,
+                                          'jpeg-alias': 4, 'metadata-alias': 2,
+                                          'raw-exif-alias': 3}
+                        if scenario in expected_stage:
+                            self.assertEqual(stage, expected_stage[scenario])
+                    if scenario in ('success', 'page-vma'):
                         self.assertEqual(struct.unpack('<I', machine.mem_read(exif_address + 0x60, 4))[0],
                                          expected_crop.height)
                         for index, data in enumerate((main, thumbnail, preview)):
@@ -461,6 +577,11 @@ class LosslessCropTests(unittest.TestCase):
                             expected = self.crop(data, 164 if index == 2 else 0,
                                                  8 if index == 0 else 1)[1]
                             self.assertEqual(cropped, expected)
+                            if scenario == 'page-vma':
+                                untouched = extents[index]
+                                self.assertEqual(bytes(machine.mem_read(source_addresses[index] + untouched,
+                                                                        0x20000 - untouched)),
+                                                 originals[index][untouched:])
                     else:
                         self.assertEqual(actual, bytes(info))
                         self.assertEqual(bytes(machine.mem_read(exif_address, 0x6C)), original_exif)
@@ -471,88 +592,200 @@ class LosslessCropTests(unittest.TestCase):
                         if scenario.startswith('default-off'):
                             self.assertEqual(syscalls, [])
 
-        # Run the actual LCD worker against a captured native viewport layout.
+        firmware = os.environ.get('A6400_SCOPE_FIRMWARE_ROOT')
+        if not firmware:
+            self.skipTest('Original firmware unavailable for native photo grid replay')
+        view = (Path(firmware) / '0700_part_image/dev/nflasha15_unpacked/lib/viewUnified2.so').read_bytes()
+        self.assertEqual(view[0x4EF058:0x4EF066].hex(), '90b599b002af0446002107f12c00')
         machine = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_THUMB)
-        machine.mem_map(0x10000, 0x10000)
+        for address, size in ((0x10000, 0x10000), (0x200000, 0x20000),
+                              (0x300000, 0x30000), (0x400000, 0x10000),
+                              (0x800000, 0x10000), (0x631E000, 0x1000),
+                              (0x631D000, 0x1000),
+                              (0x6133000, 0x1000), (0x15739000, 0x1000),
+                              (0x155E6000, 0xB10000)):
+            if address == 0x15739000:  # Already covered by viewUnified2.
+                continue
+            machine.mem_map(address, size)
         machine.mem_write(0x10000, code)
-        machine.mem_map(0x200000, 0x20000)
-        machine.mem_map(0x713C000, 0x2000)
-        machine.mem_map(0x900000, 0x20000)
-        machine.mem_map(0xA00000, 0xA0000)
-        machine.mem_map(0xB00000, 0x10000)
+        machine.mem_write(0x155E6000, view)
         machine.reg_write(arm.UC_ARM_REG_C1_C0_2, 0xF00000)
         machine.reg_write(arm.UC_ARM_REG_FPEXC, 0x40000000)
-        machine.mem_write(0x713CEAC, struct.pack('<I', 0xB00000))
-        manager = [0] * 32
-        manager[0], manager[8], manager[23] = 1, 0xB01000, 165
-        machine.mem_write(0xB00000, struct.pack('<32I', *manager))
-        machine.mem_write(0xB01000, struct.pack('<4I', 1, 0xB02000, 165, 0))
-        machine.mem_write(0xB02000, struct.pack('<I', 0x15EC4D90))
-        machine.mem_write(0x900000 + 0x1300, struct.pack('<I', 3))
-        machine.mem_write(0x900000 + 0x1320, struct.pack('<4I', 0x23A80000, 1280, 0, 479))
-        grid = [0] * 18
-        grid[1], grid[2], grid[8], grid[10] = 0, 480, 50, 540
-        machine.mem_write(0x910000 + 0xDC8 + 0x48, struct.pack('<18I', *grid))
-        original = b'\x34\x12' * (640 * 480)
-        machine.mem_write(0xA00000, original)
         bss = 0x10000 + symbols['__smod_bss']
-        machine.mem_write(bss + 1024, struct.pack('<2I', 1, 1))
-        ticks = []
+        widget, records = 0x300000, 0x400000
+        grid, lines = widget + 0x1D8, widget + 0x1D8 + 0x1F0
+        native_records = bytes((i * 13 + 7) % 256 for i in range(44 * 4))
+        masks, original_calls = [], []
+        delete_calls = []
+        movie_status = [0]
+        replay_original = [False]
 
-        def guide_syscall(vm, _number, _data):
-            number = vm.reg_read(arm.UC_ARM_REG_R7)
-            if number == 5:
-                vm.reg_write(arm.UC_ARM_REG_R0, 3)
-            elif number == 192:
-                physical = vm.reg_read(arm.UC_ARM_REG_R5) << 12
-                vm.reg_write(arm.UC_ARM_REG_R0,
-                             {0xF3440000: 0x900000, 0x041C2000: 0x910000, 0x23A80000: 0xA00000}[physical])
-            elif number == 162:
-                ticks.append(vm.reg_read(arm.UC_ARM_REG_PC))
-                vm.reg_write(arm.UC_ARM_REG_R0, 0)
-                vm.emu_stop()
+        def native(vm, address, _size, _data):
+            r = [vm.reg_read(getattr(arm, f'UC_ARM_REG_R{i}')) for i in range(4)]
+            if address == (0x10000 + symbols['photo_scope_239_original_grid']) & ~1:
+                if replay_original[0]:
+                    return
+                original_calls.append(r[0])
+            elif address == 0x0613336C:
+                self.assertEqual(r[0], lines)
+                self.assertGreater(r[1], 0, 'Native Sprite allocation rejects zero capacity')
+                self.assertLessEqual(r[1], 34)
+                vm.mem_write(lines + 0x1E4, struct.pack('<I', records if r[1] else 0))
+                vm.mem_write(lines + 0x1EC, bytes([r[1]]))
+                vm.mem_write(records, bytes(44 * 34))  # Stock initSprite reallocates.
+            elif address == 0x0631DED4:
+                self.assertEqual(r[:2], [lines + 0x15C, 0])
+            elif address == 0x061331E4:
+                self.assertEqual(r[0], lines)
+                point = struct.unpack('<2f', struct.pack('<2I', *r[2:]))
+                size = struct.unpack('<2f', vm.mem_read(vm.reg_read(arm.UC_ARM_REG_SP), 8))
+                masks.append((r[1], *point, *size))
+            elif address == 0x0631E054:
+                self.assertEqual(r[0], lines + 0x15C)
+                self.assertEqual(bytes(vm.mem_read(r[2], 4)), b'\0\0\0\xff')
+            elif address == 0x157390B4:
+                self.assertEqual(r[0], grid)
+                vm.mem_write(grid + 0x15C, bytes([r[1]]))
+            elif address == 0x157392D8:
+                delete_calls.append(r[0])
+                # Model the native call's permitted caller-saved clobbers.
+                for index in range(4):
+                    vm.reg_write(getattr(arm, f'UC_ARM_REG_R{index}'), 0xCA110000 + index)
+                for index in range(8):
+                    vm.reg_write(getattr(arm, f'UC_ARM_REG_D{index}'), 0x1234000000000000 + index)
+            elif address == 0x1573A2D0:
+                vm.reg_write(arm.UC_ARM_REG_R0, movie_status[0])
             else:
-                raise AssertionError(f'Unexpected guide syscall {number}')
+                return
+            vm.reg_write(arm.UC_ARM_REG_PC, vm.reg_read(arm.UC_ARM_REG_LR))
 
-        machine.hook_add(unicorn.UC_HOOK_INTR, guide_syscall)
-        machine.reg_write(arm.UC_ARM_REG_R0, 0)
-        machine.reg_write(arm.UC_ARM_REG_SP, 0x21F000)
-        machine.emu_start(0x10000 + symbols['guide_worker'], 0x800000, count=1000000)
-        self.assertEqual(len(ticks), 1)
-        expected = bytearray(original)
-        for y in (89, 390):
-            expected[(y * 640 + 50) * 2:(y * 640 + 590) * 2] = b'\xf8\xff' * 540
-        self.assertEqual(bytes(machine.mem_read(0xA00000, len(original))), bytes(expected))
-        # Foreground menu/movie views suppress the guides and restore only owned pixels.
-        machine.mem_write(0xB02000, struct.pack('<I', 0x12345678))
-        machine.emu_start(ticks[-1] | 1, 0x800000, count=1000000)
-        self.assertEqual(len(ticks), 2)
-        self.assertEqual(bytes(machine.mem_read(0xA00000, len(original))), original)
-        machine.mem_write(0xB02000, struct.pack('<I', 0x15EC4D90))
-        grid[1], grid[2], grid[8], grid[10] = 43, 682, 0, 1024
-        machine.mem_write(0x910000 + 0xDC8 + 0x48, struct.pack('<18I', *grid))
-        machine.emu_start(ticks[-1] | 1, 0x800000, count=1000000)
-        self.assertEqual(len(ticks), 3)
-        expected = bytearray(original)
-        for y in (106, 373):
-            expected[y * 640 * 2:(y + 1) * 640 * 2] = b'\xf8\xff' * 640
-        self.assertEqual(bytes(machine.mem_read(0xA00000, len(original))), bytes(expected))
-        machine.mem_write(bss + 1024, struct.pack('<I', 0))
-        machine.emu_start(ticks[-1] | 1, 0x800000, count=1000000)
-        self.assertEqual(len(ticks), 4)
-        self.assertEqual(bytes(machine.mem_read(0xA00000, len(original))), original)
-        machine.mem_write(bss + 1024, struct.pack('<I', 1))
-        for x, y, width, height, physical in ((0xFFFFFF00, 43, 1024, 682, 0x23A80000),
-                                              (0, 0xFFFFFF00, 1024, 682, 0x23A80000),
-                                              (0, 0, 0xFFFFFF00, 480, 0x23A80000),
-                                              (0, 0, 640, 0xFFFFFF00, 0x23A80000),
-                                              (0, 43, 1024, 682, 0xFFFF0000)):
-            with self.subTest(invalid_viewport=(x, y, width, height, physical)):
-                grid[1], grid[2], grid[8], grid[10] = y, height, x, width
-                machine.mem_write(0x910000 + 0xDC8 + 0x48, struct.pack('<18I', *grid))
-                machine.mem_write(0x900000 + 0x1320, struct.pack('<I', physical))
-                machine.emu_start(ticks[-1] | 1, 0x800000, count=1000000)
-                self.assertEqual(bytes(machine.mem_read(0xA00000, len(original))), original)
+        machine.hook_add(unicorn.UC_HOOK_CODE, native)
+
+        def unexpected_syscall(vm, number, _data):
+            syscall = vm.reg_read(arm.UC_ARM_REG_R7)
+            if syscall in (5, 39):
+                vm.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFFE)
+                return
+            raise AssertionError(f'Photo UI must not create a worker or map a framebuffer: {number}')
+
+        machine.hook_add(unicorn.UC_HOOK_INTR, unexpected_syscall)
+
+        def call(name, *arguments):
+            for index, argument in enumerate(arguments):
+                machine.reg_write(getattr(arm, f'UC_ARM_REG_R{index}'), argument)
+            for index in range(4, 12):
+                machine.reg_write(getattr(arm, f'UC_ARM_REG_R{index}'), 0x70000000 + index)
+            machine.reg_write(arm.UC_ARM_REG_SP, 0x21F000)
+            machine.reg_write(arm.UC_ARM_REG_LR, 0x800001)
+            machine.emu_start(0x10000 + symbols[name], 0x800000, count=100000)
+            self.assertEqual(machine.reg_read(arm.UC_ARM_REG_PC), 0x800000)
+            self.assertEqual(machine.reg_read(arm.UC_ARM_REG_SP), 0x21F000)
+            self.assertEqual([machine.reg_read(getattr(arm, f'UC_ARM_REG_R{i}')) for i in range(4, 12)],
+                             [0x70000000 + i for i in range(4, 12)])
+
+        call('photo_scope_239_grid', 0x90000000)  # OFF never dereferences an unknown object.
+        for context in (0, 1, 2):
+            for count in (0, 4):
+                for width, height, x, y in ((540, 480, 50, 0), (640, 428, 0, 26),
+                                             (641, 480, 0, 0), (640, 480, 1, 0)):
+                    with self.subTest(context=context, grid_count=count, viewport=(width, height, x, y)):
+                        machine.mem_write(widget + 0x808, struct.pack('<I', context))
+                        machine.mem_write(grid + 0x1E4, struct.pack('<2f', width, height))
+                        machine.mem_write(grid + 0x610, struct.pack('<2f', x, y))
+                        machine.mem_write(grid + 0x15C, b'\0')
+                        machine.mem_write(lines + 0x1E4, struct.pack('<I', records if count else 0))
+                        machine.mem_write(lines + 0x1EC, bytes([count]))
+                        machine.mem_write(records, native_records)
+                        masks.clear()
+                        call('photo_scope_239_guides_enable', 1)
+                        for repeat in range(2):
+                            call('photo_scope_239_grid', widget)
+                            active = context != 1 and width <= 640 and x + width <= 640
+                            self.assertEqual(machine.mem_read(lines + 0x1EC, 1)[0], count + 2 if active else count)
+                            if active:
+                                self.assertEqual(bytes(machine.mem_read(records, count * 44)), native_records[:count * 44])
+                                top = y + height * 744 / 4000
+                                bottom = y + height * 3256 / 4000
+                                for index, expected_y, expected_height in ((0, y, top - y), (1, bottom, y + height - bottom)):
+                                    actual = masks[-2 + index]
+                                    self.assertEqual(actual[:2], (count + index, x))
+                                    self.assertAlmostEqual(actual[2], expected_y, places=4)
+                                    self.assertEqual(actual[3], width)
+                                    self.assertAlmostEqual(actual[4], expected_height, places=4)
+                            else:
+                                self.assertEqual(masks, [])
+                        call('photo_scope_239_guides_enable', 0)
+                        self.assertEqual(machine.mem_read(lines + 0x1EC, 1)[0], count)
+                        self.assertEqual(bytes(machine.mem_read(records, count * 44)), native_records[:count * 44])
+                        # The next native update owns its visibility; OFF removes
+                        # appended geometry without making a native display call.
+
+        # Movie transitions remove photo geometry even if the same widget lives
+        # through the transition. Returning to stills recreates only our masks.
+        machine.mem_write(widget + 0x808, bytes(4))
+        machine.mem_write(grid + 0x1E4, struct.pack('<2f', 540, 480))
+        machine.mem_write(grid + 0x610, struct.pack('<2f', 50, 0))
+        machine.mem_write(lines + 0x1EC, b'\0')
+        call('photo_scope_239_guides_enable', 1)
+        call('photo_scope_239_grid', widget)
+        movie_status[0] = 1
+        masks.clear()
+        call('photo_scope_239_grid', widget)
+        self.assertEqual(masks, [])
+        self.assertEqual(machine.mem_read(lines + 0x1EC, 1)[0], 0)
+        movie_status[0] = 0
+        call('photo_scope_239_grid', widget)
+        self.assertEqual(len(masks), 2)
+        # Retired widgets may be unmapped before another view's update or OFF.
+        call('photo_scope_239_grid_destroy', widget)
+        machine.mem_unmap(0x300000, 0x30000)
+        call('photo_scope_239_guides_enable', 0)
+        machine.mem_map(0x300000, 0x30000)
+
+        # Actual overwritten prologue: compare the trampoline with original bytes.
+        replay_original[0] = True
+        states = []
+        for start in (0x15AD5059, 0x10000 + symbols['photo_scope_239_original_grid']):
+            for index in range(13):
+                machine.reg_write(getattr(arm, f'UC_ARM_REG_R{index}'), 0x60000000 + index)
+            machine.reg_write(arm.UC_ARM_REG_R0, widget)
+            machine.reg_write(arm.UC_ARM_REG_SP, 0x21F000)
+            machine.reg_write(arm.UC_ARM_REG_LR, 0x800001)
+            machine.emu_start(start, 0x15AD5066, count=100)
+            self.assertEqual(machine.reg_read(arm.UC_ARM_REG_PC), 0x15AD5066)
+            states.append(([machine.reg_read(getattr(arm, f'UC_ARM_REG_R{i}')) for i in range(15)],
+                           bytes(machine.mem_read(0x21EF80, 128))))
+        self.assertEqual(states[0], states[1])
+
+        # The destructor hook lives between its prologue and PAS_Grid cleanup.
+        # Execute the overwritten native calls and the replacement to the same
+        # continuation, including a real C destroy callback in the trampoline.
+        self.assertEqual(view[0x4DAF4A:0x4DAF56].hex(), '13f009fa284678f4c2e92046')
+        states = []
+        for replacement in (False, True):
+            delete_calls.clear()
+            machine.mem_write(bss + 1028, struct.pack('<I', grid))
+            for index in range(13):
+                machine.reg_write(getattr(arm, f'UC_ARM_REG_R{index}'), 0x60000000 + index)
+            machine.reg_write(arm.UC_ARM_REG_R0, widget)
+            machine.reg_write(arm.UC_ARM_REG_R4, grid)
+            machine.reg_write(arm.UC_ARM_REG_R5, widget)
+            machine.reg_write(arm.UC_ARM_REG_SP, 0x21F000)
+            machine.reg_write(arm.UC_ARM_REG_LR, 0x800001)
+            machine.reg_write(arm.UC_ARM_REG_FPSCR, 0x01000000)
+            for index in range(16):
+                machine.reg_write(getattr(arm, f'UC_ARM_REG_D{index}'), 0x5678000000000000 + index)
+            start = 0x10000 + symbols['photo_scope_239_grid_delete'] if replacement else 0x15AC0F4B
+            machine.emu_start(start, 0x15AC0F56, count=1000)
+            self.assertEqual(machine.reg_read(arm.UC_ARM_REG_PC), 0x15AC0F56)
+            self.assertEqual(delete_calls, [widget])
+            self.assertEqual(struct.unpack('<I', machine.mem_read(bss + 1028, 4))[0],
+                             0 if replacement else grid)
+            registers = [machine.reg_read(getattr(arm, f'UC_ARM_REG_R{i}')) for i in range(13)]
+            states.append((registers[:12], machine.reg_read(arm.UC_ARM_REG_SP),
+                           machine.reg_read(arm.UC_ARM_REG_FPSCR),
+                           [machine.reg_read(getattr(arm, f'UC_ARM_REG_D{i}')) for i in range(16)]))
+        self.assertEqual(states[0], states[1])
 
     def test_loader_reports_rejected_photo_lifecycle_as_error(self):
         if not shutil.which('zig'):
