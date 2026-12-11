@@ -164,6 +164,24 @@ def guest_uptime(text):
     return float(samples[-1])
 
 
+def wait_guest_clock(read_uptime, seconds, *, clock=time.monotonic, pause=time.sleep):
+    """Bound both stalled emulation and slow but progressing guest time."""
+    current = start = read_uptime()
+    started = progressed = clock()
+    total = max(300, seconds * 30)
+    while current < start + seconds:
+        pause(0.5)
+        observed = read_uptime()
+        now = clock()
+        if observed > current:
+            progressed = now
+        elif now - progressed >= 120:
+            raise TimeoutError('Guest clock stopped for 120 wall seconds')
+        if now - started >= total:
+            raise TimeoutError(f'Guest clock progressed only {observed - start:.2f}s in {total}s')
+        current = observed
+
+
 def hold_guest_shutter(qmp, wait_guest):
     def event(key, down):
         qmp.command("input-send-event", events=[{
