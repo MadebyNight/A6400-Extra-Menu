@@ -1,5 +1,7 @@
 继续 Sony A6400 Extra-Menu 的 PhotoScope239 照片超宽幅功能。先完整读取 H:\workspace\A6400-Extra-Menu\docs\integration\PHOTO_SCOPE_239_HANDOFF.md，再核对 Git 状态和实际 diff。
 
+350最新机身状态：用户确认后d6b868d313c4701f已持久安装，安装器173422字节/3613块、退出0，独立四文件回读全部匹配，新四文件备份及28份SD照片基线已存。USBSTOR恢复、临时驱动清理、SD急停已改回A6400_OFF.disabled，机身禁用不存在。当前RAM仍7548字节上一版，等待用户冷启动加载7580字节修复版并按L/16:9 RAW+JPEG OFF→ON→OFF三张复拍；保持本次供电后连接USB核对JPEG与日志。新版本真实JPEG/回放未通过。看photo-padding-hardware-install-20261211-350/summary.json；不要再重复安装，不沿用以下“尚未安装/机身旧包”历史。
+
 当前优先：334真机三JPEG均6000×3376，取景黑幕正常，完整PSF2证实stage4是32KiB padding触及相邻preview误拒绝；4KiB范围恰好在preview起点结束。用户已要求继续修复。photo_scope_239.c与测试已修，旧代码复现337、新代码338相关12项通过，340全量346/341通过/5跳过，343真实PSF ARM范围及精确JPEG段算法回放通过；339新模块7580B SHA74a6bb9cb8e409fc7c8b8b4acd13bcb68d2d83dde1bc4fdccae0ecdf8d394238。342完整产品仿真、345实际包内旧LUT组合均captured，346七次启动恢复passed，347 Fork重建一致/348相关12项通过。344候选d6b868d313c4701f尚未安装，349交付查delivery-verification.json。修复主提交ab2c4bd/Fork照片568d066/视频8563cf4已推送。机身仍40a4f7c82ce6c7f5、禁用不存在/SD标记disabled；下一步新包受控安装与真实JPEG复测，不重复已通过离线场景，不重开自动比例研究；JPEG成功后再判断RAW回放适配。
 
 最新真机状态：用户已批准安装与解除禁用，332预检、333/attempt-2持久安装及独立四文件回读全部通过，新包40a4f7c82ce6c7f5已在机身；/tmp/disable_hook已移除，SD A6400_OFF.txt已改名A6400_OFF.disabled，USBSTOR恢复。当前RAM照片仍是7148字节旧r4，等待用户断USB、正常关机后冷启动加载7548字节新模块。先验默认OFF、菜单/按键/正常关机，再多次启动与16:9实拍；真实功能尚未验收。看交接顶部及photo-manual-hardware-install-20261211-333/summary.json，不要沿用下面历史禁用/无机身状态，也不要再次重复安装。
