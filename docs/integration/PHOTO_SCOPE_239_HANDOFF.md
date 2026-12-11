@@ -8,13 +8,13 @@
 
 修改目标为photo_scope_239_lossless.c、photo_scope_239.c、test_photo_scope_239_lossless.py及独立benchmark.c。后者补码流边界与mremap三段失败恢复。mremap将已有输出私有页移动到原地址，减少第三份整图分配/复制，完整备份保留到全部成功；移动后只unmap备份半区，避免释放别的线程复用空洞。新增单条44字节crop-ms累计阶段计时，未改原厂超时。355全量347项342通过5历史跳过，413.405秒。中间354/357版9280B SHA daacc…、候选6c68…已由356完整拍摄/363旧LUT组合/359内核/361七次持久恢复验证通过。
 
-最终补lookahead marker边界`reader.available < 8`，拒绝EOI/restart前整字节垃圾，13项相关测试与370的144组旧新差分通过。369最终模块9392B SHA 3b60db7575e34da3d5557e748d3e0333a88794b1b2901d74647c1d15090f0f3f；371候选e96e414d1bd0cf08未安装。373最终包内组合出片正在运行，结果必须查report.json，不能将中间版完整仿真写成最终全部重跑。新报告D:/A6400-Issue2-Recovery-20261212-352/project/artifacts/test-reports并同步H工程。旧349候选停止上机验收。
+最终补lookahead marker边界`reader.available < 8`，拒绝EOI/restart前整字节垃圾，13项相关测试与370的144组旧新差分通过。369最终模块9392B SHA 3b60db7575e34da3d5557e748d3e0333a88794b1b2901d74647c1d15090f0f3f；371候选e96e414d1bd0cf08未安装。373最终实际旧LUT组合已captured：ON/OFF两JPEG两RAW/回放/关闭通过，RAW采样区相同；不能将中间版冷启动/七次恢复写成最终全部重跑。新报告D:/A6400-Issue2-Recovery-20261212-352/project/artifacts/test-reports并同步H工程。旧349候选停止上机验收。
 
 下一步已具体准备364独立RAM benchmark（未执行、待用户确认），程序8024B SHA035f09c81d8930275bf2782e3e0cae49817611d53441d57c9ca8b63a4245ccfd，使用369模块同一object，372guest验证通过。只读既有CMN00009，卷内偏移725221376/13631488字节；Windows已逐字节核对原始卷读取SHA，执行时再次SHA核对不符即停。独立进程nice10、wall90秒、CPU60/65秒、内存27.3MB，执行前至少48MiB可回收内存；不attach im.elf、不写照片/持久启动，临时helper留RAM不自行删除。脚本D:/A6400-Issue2-Recovery-20261212-352/hardware-benchmark-20261212-364/run-benchmark.ps1，副本H artifacts/photo-performance-hardware-benchmark-ready-20261212-364。新增权限仅此RAM诊断，不等于安装新包或拍照许可。不能跳过具体程序授权直接执行。
 
 电脑约00:19发生H:/I: USB工作盘掉线/NTFS延迟写失败，最后一次lossless源码变全零；已从D:提前备份的容器源码快照重建，恢复hash与掉盘前已测源码相同，已跟踪文本扫描无其他全零。原卡13份照片再次D:备份hash一致。旧issue2-padding-dev自动回收容器重启挂载失败后被Docker移除；现使用既有镜像issue2-performance-run（D:诊断副本/work只读、/reports可写、/cache只读，无网络），另外有启动入口参数错误已退出的issue2-performance-dev。不自动删除，清理须用户规则二次确认。QEMU两个模型补丁已重新应用，binary272fff…/model330f…与此前319相同。不要把电脑掉盘归因于相机写入失败。
 
-本轮新源码/文档尚未提交，保留原环境无关改动。Fork照片a32ee43/视频5341067，待已验修复移植。远端已用gh同步Issue#2正文/评论7627928832与PR#4/#5为真机写入失败、性能本地候选未同步，均开放/草稿；connector暂时网络失败可用gh。只推MadebyNight Fork，不推PCIEARIA origin；不上传原片/固件/原始PSF2/maps。
+本轮修复已提交主工程3bcd796、Fork照片8e8e6b9、视频依赖31cee1e，并推MadebyNight。374 Fork照片完整重建模块/guard/请求/helper与369一致，core保留原Fork适配；375相关13项通过。保留原环境无关改动。远端Issue#2正文/评论7627928832和PR#4/#5已更新真机失败与修复分支状态，均开放/草稿；connector暂时网络失败可用gh。只推MadebyNight Fork，不推PCIEARIA origin；不上传原片/固件/原始PSF2/maps。最后文档提交以Git实际为准；376仅离线候选/审查归档，任务未完成，待364确认及真实计时。测试已全部停止，容器保留待用户二次确认回收。
 
 ## 当前真机断点：d6b868d313c4701f已安装，等待用户冷启动复拍（2026-12-11）
 
