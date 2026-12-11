@@ -8,9 +8,11 @@
 
 312第二张错位已在完全无模块的原厂313/317复现，312-OFF与313第二张主图逐像素相同。317日志证明条带retry使累计5920而原厂SOF仍6000×3376。新补丁`integration/patches/qemu_tanz_header_geometry.patch`只修正QEMU SRAM整图合成宽度，318原厂双张和319产品完整回归均通过。当前模型SHA为`330fef15c77561d910f543363611ac849ec01b180528f1706adee4ba7c2e48b4`、binary为`272fff10459049e543a1e1e14b8663b9fa21af644a37345496fd81ff58e21531`。旧失败报告不改。
 
-本地候选321的package ID为`40a4f7c82ce6c7f5`，保留原厂基础包的37220字节LUT；322正在使用从该bundle直接抽出的照片/LUT/core/guard独立验收。319使用37628字节开发构建LUT，不等于包内组合。324单张纯RAW与325独立JPEG也在运行，先收这几个结果再决定最终交付，不重复无关研究。
+本地候选321的package ID为`40a4f7c82ce6c7f5`，保留原厂基础包的37220字节LUT；322从该bundle直接抽出的照片/LUT/core/guard组合已通过两张ON RAW+JPEG、回放、OFF第三张和全部显示检查，三份RAW采样相同。319使用37628字节开发构建LUT，与包内组合分别记录。324单张纯RAW、325独立JPEG均已通过。330使用本次实际包完成同一虚拟持久eMMC七次启动/保护/回滚，`result=passed`。没有必要重跑已通过场景。
 
-本轮尚未提交本次手动16:9增量，尚未写远端。主工程HEAD为1aeb30b；Fork照片77ac89b、视频ef38e9c，Fork当前视频分支干净。保留已有无关环境改动，按此前授权仅提交相关文件、移植照片分支再同步视频依赖分支，推送只用MadebyNight Fork，不推PCIEARIA origin。
+手动16:9主功能提交为8ebc24d，Fork照片0c1065e、视频依赖c8d2efd，已推送用户MadebyNight Fork；Issue #2及PR #4/#5已同步方案与通过/待验边界。Fork当前视频分支干净。328完整重建照片模块/guard/请求/SD helper与主构建相同，329照片Fork全量340项、335通过/5跳过，386.620秒。照片Fork core保留自身适配，与主构建不同，不要混写摘要。保留已有无关环境改动，不推PCIEARIA origin。
+
+交付目录为`artifacts/test-reports/photo-manual-delivery-20261211-331`，含Offline-Review源码/模块/证据ZIP及Manual16x9-Candidate安装候选ZIP，实际校验结果见`delivery-verification.json`。候选使用已验收主构建core，未将Fork不同的core替换进去。原厂固件和真机原片不归档。临时容器的清理状态以最终交付核对记录为准。
 
 没有Sony USB设备、没有新真机验收，现有`/tmp/disable_hook`未解除。真机r4的JPEG拒绝和冻结根因仍未有新现场证明，不能关闭Issue或发布稳定版。当前报告和候选位于本地忽略的artifacts目录；最终需给出明确产物与剩余真机条件。
 
