@@ -415,9 +415,12 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
         main = image[2:]
         thumbnail = small.getvalue()
         preview = bytes(164) + image[2:]
-        source_addresses = (0x400000, 0x500000, 0x600000)
+        default_addresses = (0x400000, 0x500000, 0x600000)
+        main_pages = (len(main) + 4095) & ~4095
         expected_crop = self.crop(main)[2].crop
         scenarios = [('success', None, None), ('page-vma', None, None), ('default-off', None, None),
+                     ('adjacent-preview', None, None), ('same-page-jpeg', None, None),
+                     ('padding-raw', None, None),
                      ('default-off-invalid-info', None, None),
                      ('raw-alias', None, None), ('jpeg-alias', None, None),
                      ('short-vma', None, None), ('readonly-vma', None, None),
@@ -434,6 +437,8 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                      ('unsupported-library', None, None)]
         scenarios += [('mmap-failure', index, None) for index in range(3)]
         scenarios += [('allocation-failure', None, index) for index in range(3)]
+        scenarios += [('adjacent-preview', index, None) for index in range(3)]
+        scenarios += [('adjacent-preview', None, index) for index in range(3)]
         scenarios += [(name, None, None) for name in ('receipt-short-write', 'receipt-eintr',
                                                      'receipt-write-failure', 'receipt-read-failure')]
         for scenario, fail_fixed, fail_allocation in scenarios:
@@ -451,9 +456,16 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                 info_address, exif_address = 0x200000, 0x202000
                 info = bytearray(0xD48)
                 struct.pack_into('<I', info, 0, exif_address)
+                # Real PSF2: main JPEG and screennail share a writable VMA;
+                # the preview starts at the first page after the main payload.
+                adjacent = scenario == 'adjacent-preview'
+                source_addresses = (default_addresses[:2] + (default_addresses[0] + main_pages,)
+                                    if adjacent else default_addresses)
                 for index, data in enumerate((main, thumbnail, preview)):
-                    machine.mem_map(source_addresses[index], 0x20000)
-                    machine.mem_write(source_addresses[index], b'\x5a' * 0x20000)
+                    if not adjacent or index != 2:
+                        extent = 0x40000 if adjacent and index == 0 else 0x20000
+                        machine.mem_map(source_addresses[index], extent)
+                        machine.mem_write(source_addresses[index], b'\x5a' * extent)
                     machine.mem_write(source_addresses[index], data)
                     struct.pack_into('<2I', info, 0x90 + index * 16, source_addresses[index], len(data))
                 raw = bytes((index * 31) % 256 for index in range(2000))
@@ -465,7 +477,14 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                 if scenario == 'raw-alias':
                     struct.pack_into('<2I', info, 0xC08 + 0xB0, source_addresses[0], len(raw))
                 elif scenario == 'jpeg-alias':
-                    struct.pack_into('<I', info, 0xB0, source_addresses[0] + 0x2000)
+                    struct.pack_into('<I', info, 0xB0, source_addresses[0])
+                elif scenario == 'same-page-jpeg':
+                    # Data may be disjoint while sharing a MAP_FIXED page.
+                    self.assertNotEqual(len(main) & 4095, 0)
+                    struct.pack_into('<2I', info, 0x80, source_addresses[0] + len(main), 16)
+                elif scenario == 'padding-raw':
+                    struct.pack_into('<2I', info, 0xC08 + 0xB0, source_addresses[0] + main_pages, len(raw))
+                    machine.mem_write(source_addresses[0] + main_pages, raw)
                 elif scenario == 'malformed' or scenario.startswith('receipt-'):
                     machine.mem_write(source_addresses[2] + 164, b'\xff\xc2')
                 elif scenario == 'unmapped-exif':
@@ -501,15 +520,19 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                 extents = [((len(data) + 4095) & ~4095) if scenario == 'page-vma' else
                            4096 if scenario == 'short-vma' else 0x20000
                            for data in (main, thumbnail, preview)]
+                map_ranges = [(address, extent) for address, extent in zip(source_addresses, extents)]
+                if adjacent:
+                    map_ranges = [(source_addresses[0], 0x40000), (source_addresses[1], 0x20000)]
                 maps = (info_maps + ''.join(f'{address:08x}-{address + extent:08x} '
                                f'{permissions} 00000000 00:00 0\n'
-                               for address, extent in zip(source_addresses, extents))).encode()
+                               for address, extent in map_ranges)).encode()
                 maps_cursor = 0
                 mem_cursor = 0
                 receipt_writes = 0
                 meminfo = b'MemTotal: 112544 kB\nMemFree: 6820 kB\n'
                 allocations = []
                 fixed = []
+                fixed_extents = []
                 allocation_calls = []
                 syscalls = []
                 failure_receipt = bytearray()
@@ -524,6 +547,7 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                         if address:
                             index = len(fixed)
                             fixed.append(address)
+                            fixed_extents.append((address, size))
                             if index == fail_fixed:
                                 vm.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFF4)
                                 return
@@ -608,6 +632,8 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                     self.assertEqual(machine.reg_read(arm.UC_ARM_REG_PC), 0x800000)
                     self.assertEqual(machine.reg_read(arm.UC_ARM_REG_SP), 0x21F000)
                     self.assertEqual(bytes(machine.mem_read(0x700000, len(raw))), raw)
+                    if scenario == 'padding-raw':
+                        self.assertEqual(bytes(machine.mem_read(source_addresses[0] + main_pages, len(raw))), raw)
                     self.assertEqual(allocations, [])
                     if scenario == 'unsupported-library':
                         self.assertEqual(machine.reg_read(arm.UC_ARM_REG_R0), 0xFFFFFFFF)
@@ -648,11 +674,12 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                         expected_stage = {'short-vma': 5, 'readonly-vma': 5, 'executable-vma': 5,
                                           'malformed': 7, 'exif-dimension-mismatch': 8,
                                           'allocation-failure': 6, 'raw-alias': 3,
-                                          'jpeg-alias': 4, 'metadata-alias': 2,
+                                          'jpeg-alias': 4, 'same-page-jpeg': 4, 'metadata-alias': 2,
                                           'raw-exif-alias': 3}
                         if scenario in expected_stage:
                             self.assertEqual(stage, expected_stage[scenario])
-                    if scenario in ('success', 'page-vma'):
+                    if scenario in ('success', 'page-vma', 'padding-raw') or (
+                            adjacent and fail_fixed is None and fail_allocation is None):
                         self.assertEqual(struct.unpack('<I', machine.mem_read(exif_address + 0x60, 4))[0],
                                          expected_crop.height)
                         for index, data in enumerate((main, thumbnail, preview)):
@@ -661,6 +688,8 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                             expected = self.crop(data, 164 if index == 2 else 0,
                                                  8 if index == 0 else 1)[1]
                             self.assertEqual(cropped, expected)
+                            if index == 0 and scenario in ('adjacent-preview', 'padding-raw'):
+                                self.assertEqual(fixed_extents[0], (source_addresses[0], main_pages))
                             if scenario == 'page-vma':
                                 untouched = extents[index]
                                 self.assertEqual(bytes(machine.mem_read(source_addresses[index] + untouched,
@@ -671,7 +700,7 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                         self.assertEqual(bytes(machine.mem_read(exif_address, 0x6C)), original_exif)
                         for address, data in zip(source_addresses, originals):
                             self.assertEqual(bytes(machine.mem_read(address, len(data))), data)
-                        if scenario != 'mmap-failure':
+                        if scenario != 'mmap-failure' and not (adjacent and fail_fixed is not None):
                             self.assertEqual(fixed, [])
                         if scenario.startswith('default-off'):
                             self.assertEqual(syscalls, [])
