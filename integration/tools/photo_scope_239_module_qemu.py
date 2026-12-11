@@ -159,7 +159,7 @@ def run(args):
     if args.movie_check:
         def movie_env(**kwargs):
             env = original_env(**kwargs)
-            env.update(EMOUNT_LENS='selp1650', PL330_DMA='1', AUDIO_IO='1', CODEC_LIMITS='1')
+            env.update(EMOUNT_LENS=args.movie_lens, PL330_DMA='1', AUDIO_IO='1', CODEC_LIMITS='1')
             return env
         packaged.build_wbi_env = movie_env
     try:
@@ -664,6 +664,8 @@ def main():
                         help='Compare Fn with default OFF and verify the photo masks return')
     parser.add_argument('--movie-check', action='store_true',
                         help='Compare movie recording with photo OFF/ON, then return to stills')
+    parser.add_argument('--movie-lens', choices=('none', 'selp1650'), default='selp1650',
+                        help='Explicit lens model for movie transition control runs')
     parser.add_argument('--playback-check', action='store_true',
                         help='Inspect cropped playback, absence of guides and return to photo view')
     parser.add_argument('--menu-check', action='store_true',
