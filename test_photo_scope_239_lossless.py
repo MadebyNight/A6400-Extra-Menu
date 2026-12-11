@@ -269,6 +269,39 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                 self.assertEqual(output[:prefix], bytes(prefix))
                 self.assert_pixels(data, b'\xff\xd8' + output[prefix:], result)
 
+    def test_entropy_lookahead_short_tail_stuffing_and_partial_mcu_rows(self):
+        import random
+
+        random_bytes = random.Random(239).randbytes
+        for mode, sampling, size, restart in (
+                ('L', 0, (25, 31), 0), ('RGB', 0, (31, 39), 1),
+                ('RGB', 1, (33, 47), 0), ('RGB', 2, (49, 63), 3)):
+            for optimize in (False, True):
+                with self.subTest(mode=mode, sampling=sampling, size=size,
+                                  restart=restart, optimize=optimize):
+                    channels = 1 if mode == 'L' else 3
+                    image = self.Image.frombytes(mode, size, random_bytes(size[0] * size[1] * channels))
+                    stream = io.BytesIO()
+                    image.save(stream, format='JPEG', quality=96, subsampling=sampling,
+                               optimize=optimize, restart_marker_blocks=restart)
+                    data = stream.getvalue()
+                    status, output, result = self.crop(data, alignment=1)
+                    # An optimized DHT may omit a DC category needed for the
+                    # first retained block. Such an input must still refuse
+                    # the crop instead of inventing a Huffman code.
+                    if mode == 'RGB' and sampling == 1 and optimize:
+                        self.assertEqual(status, 0)
+                        self.assertEqual(bytes(result), bytes(ctypes.sizeof(Result)))
+                        continue
+                    self.assertEqual(status, 1)
+                    self.assert_pixels(data, output, result)
+                    # Filling the lookup window must never consume markers or
+                    # accept a truncated EOI or entropy byte as valid padding.
+                    for truncated in (data[:-1], data[:-2], data[:-4]):
+                        self.assertEqual(self.crop(truncated, alignment=1)[0], 0)
+                    for extra in (b'\x00', b'\xff\x00'):
+                        self.assertEqual(self.crop(data[:-2] + extra + data[-2:], alignment=1)[0], 0)
+
     def test_truncated_stream_bad_header_small_output_and_aliases_are_rejected(self):
         data = self.encode()
         for malformed in (data[:200], data[:-10], data[:-2], data.replace(b'\xff\xc0', b'\xff\xc2', 1)):
@@ -542,17 +575,26 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                     number = vm.reg_read(arm.UC_ARM_REG_R7)
                     syscalls.append(number)
                     registers = [vm.reg_read(getattr(arm, f'UC_ARM_REG_R{i}')) for i in range(6)]
-                    if number == 192:
-                        address, size = registers[:2]
-                        if address:
+                    if number in (163, 192):
+                        if number == 163:
+                            source, old_size, size, flags, address = registers[:5]
+                            self.assertEqual((old_size, flags), (size, 3))
                             index = len(fixed)
                             fixed.append(address)
                             fixed_extents.append((address, size))
                             if index == fail_fixed:
                                 vm.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFF4)
                                 return
-                            vm.mem_write(address, bytes(size))
+                            vm.mem_write(address, bytes(vm.mem_read(source, size)))
+                            # Track the split VMA: only the backup half remains
+                            # at scratch after mremap moves its output pages.
+                            allocation = next(item for item in allocations
+                                              if item == (source - size, size * 2))
+                            vm.mem_unmap(source, size)
+                            allocations[allocations.index(allocation)] = (source - size, size)
                         else:
+                            address, size = registers[:2]
+                            self.assertEqual(address, 0)
                             index = len(allocation_calls)
                             allocation_calls.append(size)
                             if index == fail_allocation:
@@ -563,8 +605,10 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                             allocations.append((address, size))
                         vm.reg_write(arm.UC_ARM_REG_R0, address)
                     elif number == 91:
-                        vm.mem_unmap(registers[0], registers[1])
-                        allocations.remove((registers[0], registers[1]))
+                        allocation = next(item for item in allocations if item[0] == registers[0])
+                        self.assertEqual(registers[1], allocation[1])
+                        vm.mem_unmap(*allocation)
+                        allocations.remove(allocation)
                         vm.reg_write(arm.UC_ARM_REG_R0, 0)
                     elif number == 5:
                         text = bytes(vm.mem_read(registers[0], 64)).split(b'\0')[0]
@@ -609,6 +653,10 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                         self.assertIn(registers[0], (9, 10, 11))
                         vm.reg_write(arm.UC_ARM_REG_R0, 0)
                     elif number == 39:
+                        vm.reg_write(arm.UC_ARM_REG_R0, 0)
+                    elif number == 263:
+                        self.assertEqual(registers[0], 1)
+                        vm.mem_write(registers[1], struct.pack('<2I', 100, 0))
                         vm.reg_write(arm.UC_ARM_REG_R0, 0)
                     else:
                         raise AssertionError(f'Unexpected syscall {number}')
