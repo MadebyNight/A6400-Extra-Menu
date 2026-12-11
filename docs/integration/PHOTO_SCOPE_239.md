@@ -14,7 +14,9 @@
 
 339完整构建新模块7580字节，SHA-256 `74a6bb9cb8e409fc7c8b8b4acd13bcb68d2d83dde1bc4fdccae0ecdf8d394238`，guard与其他功能未改。343直接用PSF2描述符/maps执行新模块的ARM检查：原32KiB拒绝、4KiB通过、预览前移1字节则仍拒绝，另外两个段范围通过；三个原片离线无损裁切主图6000×2512/顶部432行，内部像素一致。第二张的原厂主图/缩略图/含164字节前缀预览三个精确payload也均通过算法检查，分别6000×2512、160×67、1920×803。它们是离线回放，不是新模块已在机身裁切成功。
 
-344新本地候选package ID为`d6b868d313c4701f`，相对机身`40a4f7c82ce6c7f5`的25个bundle成员只更新照片模块，其余24个逐字节相同。342完整两张RAW+JPEG/关闭/冷启动仿真和345实际包内LUT组合仍在运行。先收完整结果，再安排上机复测。真实JPEG成功后才判断RAW+JPEG回放是否需要单独适配，不添加回放遮罩掩盖出片失败。
+344新本地候选package ID为`d6b868d313c4701f`，相对机身`40a4f7c82ce6c7f5`的25个bundle成员只更新照片模块，其余24个逐字节相同。342完整两张RAW+JPEG/关闭/冷启动仿真和345实际包内37220字节LUT组合均为`captured`：开启主图6000×2512、预览1920×803、缩略图160×67，关闭后6000×3376/1920×1080；合成RAW均6048×4024，三份采样区相同，MENU/Fn/LCD/EVF/回放恢复通过。342新guest冷启动仍默认OFF，第四张工厂3:2原图6000×4000。346本次实际包的七次持久启动/保护/回滚全部通过，`result=passed`。347从Fork照片源码完整重建，照片/LUT/guard/请求/SD helper与主构建逐字节相同，core保留Fork自身差异；348对应12项通过。
+
+源码修复提交为主工程`ab2c4bd`、Fork照片`568d066`，视频依赖`8563cf4`，已同步用户Fork。新交付位于`artifacts/test-reports/photo-padding-delivery-20261211-349`，安装候选ZIP及源码/验证审查ZIP的实际长度与SHA-256见`delivery-verification.json`；不包含固件、原始真机照片或PSF2原始内存布局。新包尚未安装，下一步是受控升级后核对真实JPEG尺寸。真实JPEG成功后才判断RAW+JPEG回放是否需要单独适配，不添加回放遮罩掩盖出片失败。
 
 证据目录均在`artifacts/test-reports/`：`photo-manual-hardware-capture-20261211-334`（原片/日志/PSF2/overlap分析）、`photo-padding-targeted-20261211-338.log`、`photo-padding-regression-20261211-340.log`、`photo-padding-real-replay-20261211-343/report.json`与`photo-padding-package-20261211-344`。本轮未重装机身或改变禁用状态；只读诊断已退出服务模式并恢复读卡驱动。当前机身仍为`40a4f7c82ce6c7f5`，菜单照片OFF；机身禁用不存在、SD为`A6400_OFF.disabled`。不要把下方旧“冷启动待验”或离线通过记录当作当前真实JPEG验收结果。
 
