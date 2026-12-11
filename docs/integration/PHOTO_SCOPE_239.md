@@ -2,6 +2,18 @@
 
 需求与进度：[Issue #2](https://github.com/MadebyNight/A6400-Extra-Menu/issues/2)。
 
+## 最新机身状态：新候选已安装，冷启动待验（2026-12-11）
+
+用户连接机身并明确批准安装和解除禁用后，已持久安装手动16:9候选`40a4f7c82ce6c7f5`。这次确认的是安装与独立回读成功，尚未验证新模块的真实拍摄或冷启动稳定性。下方此前“本轮未访问机身”“禁用标记保留”是离线阶段记录，当前状态以本节为准。
+
+只读预检332重新核对ILCE-6400 FW2.00 / 2019 / 8.2.5.7的七个文件完整指纹，备份并验证四个启动文件，与旧r4一致，原package ID为`7a5ea2d9468138d3`。卡上22份JPEG/ARW已记录路径、长度和SHA-256基线。机身`/tmp/disable_hook`及SD根目录空文件`A6400_OFF.txt`在预检时均存在。
+
+安装333成功运行位于`attempt-2`：安装前flash可用6688KiB；实际Windows安装器上传173379字节、3613个分块，校验上传、包内成员及最终文件后返回`V3_CLITE_DEPLOY_OK package=40a4f7c82ce6c7f5`、退出码0。独立新服务会话核对preload、Hook、bootstrap和bundle的长度及SHA-256全部匹配，确认机身禁用标记已移除。退出服务模式后恢复`USBSTOR / usbstor.inf`，本轮两个临时驱动包已清理。最后按授权将SD标记改名为`A6400_OFF.disabled`，空文件保留且原名不存在。
+
+候选相对r4的25个bundle成员仅照片模块和guard不同，其余23个相同。Hook本体与r4相同，bootstrap更新包身份。安装后RAM里的照片模块仍为7148字节旧r4，新bundle为7548字节；必须由用户正常关机并冷启动加载新版本，不在旧RAM会话开启超宽幅。先验证默认OFF、按键及正常关机，再进行L/16:9普通单张OFF→ON→OFF的JPEG/RAW实拍。
+
+证据：`artifacts/test-reports/photo-manual-hardware-preflight-20261211-332/independent-verification.json`、`photo-manual-hardware-install-20261211-333/summary.json`及`attempt-2/after-install.json`。333第一次因Windows PowerShell读取UTF-8中文校验文件名出错，在本地校验阶段中止，未切换驱动或写入机身；显式指定UTF-8并用同一PowerShell验证25项后重试，原失败记录保留。当前`camera_accessed=true`、`camera_persistent_writes=true`、`photo_feature_hardware_verified=false`、`cold_start_pending=true`，Issue/草稿PR继续跟踪。
+
 ## 目标与当前状态
 
 照片取景对应居中的 2.39:1 JPEG 实际裁切直出；RAW+JPEG 中的 RAW 保留完整原始采样。纯 RAW 只辅助构图。视频 2.35:1 黑幕属于另一项需求，不在本功能内。
