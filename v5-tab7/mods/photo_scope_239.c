@@ -27,6 +27,7 @@ typedef struct {
     uint8_t *scratch;
     uint32_t map_bytes, scratch_bytes;
     CroppedSegment segment;
+    PhotoScope239LosslessPlan plan;
 } PreparedSegment;
 
 _Static_assert(sizeof(PhotoScopeState) <= 1024u, "PhotoScope239 state exceeds SMOD bss");
@@ -247,6 +248,147 @@ static int segment_mapping_error(uint32_t *info, uint32_t offset,
     return mapping_contains(address, map_bytes, 1) ? 0 : -5;
 }
 
+/* A sparse PFN bitmap covers the verified sub-4GiB BIONZ physical address
+ * space. It is a small, demand-zero 128KiB reservation, not an image copy.
+ * Pagemap is read in blocks; missing/non-present/unknown pages refuse in-place
+ * writes. Device PFN mappings are checked just like normal RAM pages.
+ */
+static int visit_pages(long fd, uint32_t address, uint32_t bytes,
+                        uint8_t *bitmap, int insert, int sparse) {
+    if (!address || address >= 0x60000000u || !bytes || bytes > 0x60000000u - address) return -1;
+    uint32_t first = address >> 12u, last = (address + bytes - 1u) >> 12u;
+    if (syscall3(19, fd, (long)(first * 8u), 0) != (long)(first * 8u)) return -1;
+    uint32_t entries[128];
+    int aliases = 0;
+    for (uint32_t page = first; page <= last;) {
+        uint32_t count = last - page + 1u;
+        if (count > 64u) count = 64u;
+        uint32_t wanted = count * 8u, received = 0;
+        for (uint32_t attempt = 0; received < wanted && attempt < 128u; ++attempt) {
+            long read = syscall3(3, fd, (long)((uint8_t *)entries + received), wanted - received);
+            if (read == -4) continue;
+            if (read <= 0 || (uint32_t)read > wanted - received) return -1;
+            received += (uint32_t)read;
+        }
+        if (received != wanted) return -1;
+        for (uint32_t index = 0; index < count; ++index) {
+            uint32_t low = entries[index * 2u], high = entries[index * 2u + 1u];
+            if (!(high & 0x80000000u)) {
+                if (sparse) continue;
+                return -1;
+            }
+            if (high & 0x407fffffu || !low || low >= 0x100000u) return -1;
+            uint8_t mask = (uint8_t)(1u << (low & 7u));
+            if (bitmap[low >> 3u] & mask) aliases = 1;
+            if (insert) bitmap[low >> 3u] |= mask;
+        }
+        page += count;
+    }
+    return aliases;
+}
+
+static int protect_other_mappings(long pages, uint8_t *bitmap, PreparedSegment prepared[3]) {
+    long fd = syscall3(5, (long)"/proc/self/maps", 0, 0);
+    if (fd < 0) return 0;
+    char buffer[1024], prefix[40];
+    uint32_t used = 0, lines = 0;
+    int ok = 1;
+    long count;
+    while (ok && (count = syscall3(3, fd, (long)buffer, sizeof(buffer))) > 0) {
+        for (long index = 0; ok && index < count; ++index) {
+            char character = buffer[index];
+            if (character != '\n') {
+                if (used + 1u < sizeof(prefix)) prefix[used++] = character;
+                continue;
+            }
+            if (++lines > 4096u) { ok = 0; break; }
+            prefix[used] = 0;
+            const char *cursor = prefix;
+            uint32_t start = read_hex(&cursor);
+            if (*cursor++ != '-') { ok = 0; break; }
+            uint32_t end = read_hex(&cursor);
+            if (end <= start || prefix + used - cursor < 4 || *cursor != ' ') { ok = 0; break; }
+            /* Unmapped guards and the high vectors page cannot own JPEG data.
+             * Every other resident process page is protected, including RAW
+             * samples not described by the small header JpgInfo structure.
+             */
+            if (start < 0x60000000u &&
+                (cursor[1] == 'r' || cursor[2] == 'w' || cursor[3] == 'x')) {
+                if (end > 0x60000000u) { ok = 0; break; }
+                uint32_t current = start;
+                while (ok && current < end) {
+                    uint32_t next = end;
+                    int jpeg = 0;
+                    for (uint32_t segment = 0; segment < 3u; ++segment) {
+                        uint32_t address = prepared[segment].segment.source;
+                        uint32_t limit = address + prepared[segment].map_bytes;
+                        if (current >= address && current < limit) {
+                            next = limit < end ? limit : end;
+                            jpeg = 1;
+                            break;
+                        }
+                        if (address > current && address < next) next = address;
+                    }
+                    if (!jpeg) ok = visit_pages(pages, current, next - current, bitmap, 1, 1) >= 0;
+                    current = next;
+                }
+            }
+            used = 0;
+        }
+    }
+    if (count < 0 || used) ok = 0;
+    syscall3(6, fd, 0, 0);
+    return ok;
+}
+
+static int protect_physical_aliases(uint32_t *info, uint32_t *raw,
+                                     PreparedSegment prepared[3]) {
+    long fd = syscall3(5, (long)"/proc/self/pagemap", 0, 0);
+    if (fd < 0) return 0;
+    long mapping = syscall6(192, 0, 0x20000u, 3, 0x22, -1, 0);
+    if ((uint32_t)mapping >= 0xfffff000u) {
+        syscall3(6, fd, 0, 0);
+        return 0;
+    }
+    uint8_t *bitmap = (uint8_t *)mapping;
+    int ok = protect_other_mappings(fd, bitmap, prepared);
+    if (raw) {
+        for (uint32_t word = 0; ok && word < 0xC0u / 4u; word += 4u) {
+            if (raw[word] && raw[word + 1u])
+                ok = visit_pages(fd, raw[word], raw[word + 1u], bitmap, 1, 0) >= 0;
+        }
+    }
+    for (uint32_t word = 0; ok && word < 0xC0u / 4u; word += 4u) {
+        if (word != 0x90u / 4u && word != 0xA0u / 4u && word != 0xB0u / 4u &&
+            info[word] && info[word + 1u])
+            ok = visit_pages(fd, info[word], info[word + 1u], bitmap, 1, 0) >= 0;
+    }
+    for (uint32_t index = 0; ok && index < 3u; ++index) {
+        PreparedSegment *segment = &prepared[index];
+        int aliases = visit_pages(fd, segment->segment.source, segment->map_bytes, bitmap, 0, 0);
+        if (aliases < 0) { ok = 0; break; }
+        if (aliases) {
+            /* Only small shared thumbnails/previews may need private pages.
+             * A large/shared main image refuses without any mutation.
+             */
+            if (index == 0u || segment->map_bytes > 0x20000u) { ok = 0; break; }
+            segment->scratch_bytes = segment->map_bytes * 2u;
+            segment->scratch = allocate(0, segment->scratch_bytes);
+            if (!segment->scratch) { ok = 0; break; }
+            copy_bytes(segment->scratch, (const uint8_t *)segment->segment.source, segment->map_bytes);
+            copy_bytes(segment->scratch + segment->map_bytes, segment->scratch, segment->map_bytes);
+        }
+        /* Repeated PFNs inside a JPEG range would make forward compaction
+         * overwrite its own unread input through another virtual page.
+         */
+        int repeated = visit_pages(fd, segment->segment.source, segment->map_bytes, bitmap, 1, 0);
+        ok = repeated >= 0 && (aliases || !repeated);
+    }
+    syscall3(91, mapping, 0x20000u, 0);
+    syscall3(6, fd, 0, 0);
+    return ok;
+}
+
 /* MAP_PRIVATE at the writer's existing JPEG virtual address breaks DMM physical
  * aliases while retaining the stock writer's address/ownership bookkeeping.
  * The stock unmap closes this private VMA through its existing lifetime.
@@ -268,27 +410,23 @@ static int prepare_segment(uint32_t *info, uint32_t offset, uint32_t prefix,
         error = segment_mapping_error(info, offset, map_bytes, raw);
     }
     if (error) return error;
-    uint8_t *scratch = allocate(0, map_bytes * 2u);
-    if (!scratch) return -6;
-    PhotoScope239LosslessResult result;
-    copy_bytes(scratch, (const uint8_t *)address, map_bytes);
-    int ok = photo_scope_239_lossless(scratch, size, prefix, scratch + map_bytes,
-                                      map_bytes, offset == 0x90u ? 8u : 1u, &result);
+    int ok = photo_scope_239_lossless_prepare((const uint8_t *)address, size, prefix,
+                                             offset == 0x90u ? 8u : 1u, &prepared->plan);
+    const PhotoScope239LosslessResult *result = &prepared->plan.result;
     int failure = ok ? -9 : -7;
     if (ok && offset != 0xA0u) {
         const uint32_t *exif = (const uint32_t *)info[0];
         uint32_t dimension = offset == 0x90u ? 0x5Cu / 4u : 0x64u / 4u;
-        ok = result.source_width == exif[dimension] && result.source_height == exif[dimension + 1u];
+        ok = result->source_width == exif[dimension] && result->source_height == exif[dimension + 1u];
         if (!ok) failure = -8;
     }
-    if (ok && result.bytes <= size) {
-        prepared->scratch = scratch;
+    if (ok && result->bytes <= size) {
+        prepared->scratch = 0;
         prepared->map_bytes = map_bytes;
-        prepared->scratch_bytes = map_bytes * 2u;
-        prepared->segment = (CroppedSegment){address, size, result.bytes, prefix, result.crop};
+        prepared->scratch_bytes = 0;
+        prepared->segment = (CroppedSegment){address, size, result->bytes, prefix, result->crop};
         return 1;
     }
-    syscall3(91, (long)scratch, map_bytes * 2u, 0);
     return failure;
 }
 
@@ -375,27 +513,25 @@ void photo_scope_239_before_header(uint32_t *info) {
         ++prepared_count;
     }
     uint32_t mapped_count = 0;
-    if (prepared_count == 3u) {
+    int aliases_checked = prepared_count == 3u && protect_physical_aliases(info, raw, prepared);
+    if (aliases_checked) {
         for (uint32_t index = 0; index < 3u; ++index) {
             PreparedSegment *segment = &prepared[index];
-            /* Move the prepared private pages instead of allocating a third
-             * full image and copying it. The first scratch half remains a
-             * complete backup until every segment has moved successfully.
-             */
-            if ((uint32_t)syscall6(163, (long)(segment->scratch + segment->map_bytes),
+            if (segment->scratch && (uint32_t)syscall6(163, (long)(segment->scratch + segment->map_bytes),
                           segment->map_bytes, segment->map_bytes, 3,
                           segment->segment.source, 0) != segment->segment.source) break;
             /* Another camera thread may immediately reuse the vacated half.
              * Never munmap that hole when releasing the remaining backup.
              */
-            segment->scratch_bytes = segment->map_bytes;
+            if (segment->scratch) segment->scratch_bytes = segment->map_bytes;
             ++mapped_count;
         }
     }
     if (mapped_count != 3u) {
         for (uint32_t index = 0; index < mapped_count; ++index) {
-            copy_bytes((uint8_t *)prepared[index].segment.source, prepared[index].scratch,
-                       prepared[index].map_bytes);
+            if (prepared[index].scratch)
+                copy_bytes((uint8_t *)prepared[index].segment.source, prepared[index].scratch,
+                           prepared[index].map_bytes);
         }
         for (uint32_t index = 0; index < 3u; ++index) release_prepared(&prepared[index]);
         phases[3] = monotonic_ms();
@@ -406,6 +542,18 @@ void photo_scope_239_before_header(uint32_t *info) {
     image->source_exif = info[0];
     for (uint32_t index = 0; index < 3u; ++index) {
         PreparedSegment *segment = &prepared[index];
+        /* All parsing, PFN checks and potentially failing allocations are
+         * complete. Commit only consumes the already-proven small plan.
+         */
+        photo_scope_239_lossless_commit((uint8_t *)segment->segment.source, &segment->plan);
+        /* The stock writer can include the reserved thumbnail/preview area,
+         * beyond its shortened JPEG length. Leaving the old entropy there
+         * inserts stray markers into the outer file. Match the former zeroed
+         * private output, inside the fully checked owned mapping only.
+         */
+        uint8_t *payload = (uint8_t *)segment->segment.source;
+        for (uint32_t byte = segment->segment.bytes; byte < segment->map_bytes; ++byte)
+            payload[byte] = 0;
         image->segments[index] = segment->segment;
         release_prepared(segment);
     }

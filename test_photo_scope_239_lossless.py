@@ -24,6 +24,12 @@ class Result(ctypes.Structure):
                 ('source_height', ctypes.c_uint32), ('crop', Rect)]
 
 
+class Plan(ctypes.Structure):
+    _fields_ = [('result', Result), ('source_bytes', ctypes.c_uint32),
+                ('scan_offset', ctypes.c_uint32), ('sof_offset', ctypes.c_uint32),
+                ('operations', ctypes.c_uint32), ('operation', (ctypes.c_uint32 * 8) * 4)]
+
+
 class LosslessCropTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -44,6 +50,13 @@ class LosslessCropTests(unittest.TestCase):
         cls.api.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
                             ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(Result)]
         cls.api.restype = ctypes.c_int
+        cls.prepare = cls.library.photo_scope_239_lossless_prepare
+        cls.prepare.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+                               ctypes.c_uint32, ctypes.POINTER(Plan)]
+        cls.prepare.restype = ctypes.c_int
+        cls.commit = cls.library.photo_scope_239_lossless_commit
+        cls.commit.argtypes = [ctypes.c_void_p, ctypes.POINTER(Plan)]
+        cls.commit.restype = None
 
     def encode(self, mode='RGB', subsampling=1, restart=0):
         image = self.Image.new(mode, (320, 240))
@@ -259,6 +272,33 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                     self.assertEqual(status, 1)
                     self.assert_pixels(data, output, result)
 
+    def test_prepared_in_place_crop_matches_disjoint_and_refuses_without_writes(self):
+        self.assertEqual(ctypes.sizeof(Plan), 172)
+        for mode, sampling in [('L', 0), ('RGB', 0), ('RGB', 1), ('RGB', 2)]:
+            for prefix in (0, 164):
+                with self.subTest(mode=mode, sampling=sampling, prefix=prefix):
+                    data = bytes(prefix) + self.encode(mode, sampling)[2:]
+                    status, expected, result = self.crop(data, prefix, 8)
+                    self.assertEqual(status, 1)
+                    source = ctypes.create_string_buffer(data + b'guard' * 100)
+                    plan = Plan()
+                    self.assertEqual(self.prepare(source, len(data), prefix, 8, ctypes.byref(plan)), 1)
+                    self.assertEqual(source.raw[:len(data)], data)
+                    self.assertEqual(bytes(plan.result), bytes(result))
+                    self.assertLessEqual(plan.operations, 4)
+                    self.commit(source, ctypes.byref(plan))
+                    self.assertEqual(source.raw[:result.bytes], expected)
+                    self.assertEqual(source.raw[len(data):len(data) + 500], b'guard' * 100)
+        data = self.encode()
+        for rejected in (data[:-2], data[:-2] + b'\x00\xff\xd9', self.encode(restart=7)):
+            source = ctypes.create_string_buffer(rejected)
+            plan = Plan()
+            ctypes.memset(ctypes.byref(plan), 0xA5, ctypes.sizeof(plan))
+            original_plan = bytes(plan)
+            self.assertEqual(self.prepare(source, len(rejected), 0, 8, ctypes.byref(plan)), 0)
+            self.assertEqual(source.raw[:len(rejected)], rejected)
+            self.assertEqual(bytes(plan), original_plan)
+
     def test_sony_main_without_soi_and_reserved_screennail_prefix(self):
         data = self.encode()
         for prefix in (0, 0xA4):
@@ -468,10 +508,17 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                      ('metadata-alias', None, None), ('raw-exif-alias', None, None),
                      ('maps-open-failure', None, None), ('maps-read-failure', None, None),
                      ('unsupported-library', None, None)]
-        scenarios += [('mmap-failure', index, None) for index in range(3)]
-        scenarios += [('allocation-failure', None, index) for index in range(3)]
-        scenarios += [('adjacent-preview', index, None) for index in range(3)]
-        scenarios += [('adjacent-preview', None, index) for index in range(3)]
+        scenarios += [(name, None, None) for name in
+                      ('physical-thumbnail-alias', 'physical-main-alias',
+                       'unlisted-thumbnail-alias', 'unlisted-main-alias',
+                       'writeonly-main-alias',
+                       'physical-two-small-aliases', 'repeated-main-pfn',
+                       'pagemap-open-failure', 'pagemap-short-read', 'pagemap-missing-page',
+                       'pagemap-partial-eintr', 'pagemap-endless-eintr',
+                       'nonresident-other-page', 'unknown-present-pfn')]
+        scenarios += [('physical-thumbnail-alias', 0, None)]
+        scenarios += [('physical-two-small-aliases', 1, None)]
+        scenarios += [('physical-thumbnail-alias', None, index) for index in range(2)]
         scenarios += [(name, None, None) for name in ('receipt-short-write', 'receipt-eintr',
                                                      'receipt-write-failure', 'receipt-read-failure')]
         for scenario, fail_fixed, fail_allocation in scenarios:
@@ -505,6 +552,10 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                 machine.mem_write(0x700000, raw)
                 struct.pack_into('<I', info, 0xC08, 0x203000)
                 struct.pack_into('<2I', info, 0xC08 + 0xB0, 0x700000, len(raw))
+                if scenario.startswith('unlisted-') or scenario in ('nonresident-other-page', 'writeonly-main-alias'):
+                    # Actual RAW samples can live in other DMM mappings and
+                    # be absent from this header's small RAW descriptor.
+                    struct.pack_into('<2I', info, 0xC08 + 0xB0, 0, 0)
                 machine.mem_write(info_address, bytes(info))
                 machine.mem_write(exif_address + 0x5C, struct.pack('<4I', 160, 120, 160, 120))
                 if scenario == 'raw-alias':
@@ -556,10 +607,14 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                 map_ranges = [(address, extent) for address, extent in zip(source_addresses, extents)]
                 if adjacent:
                     map_ranges = [(source_addresses[0], 0x40000), (source_addresses[1], 0x20000)]
+                other_permissions = '-w-s' if scenario == 'writeonly-main-alias' else 'rw-s'
                 maps = (info_maps + ''.join(f'{address:08x}-{address + extent:08x} '
                                f'{permissions} 00000000 00:00 0\n'
-                               for address, extent in map_ranges)).encode()
+                               for address, extent in map_ranges) +
+                        f'00700000-00710000 {other_permissions} 00000000 00:00 0\n').encode()
                 maps_cursor = 0
+                pagemap_cursor = 0
+                pagemap_reads = 0
                 mem_cursor = 0
                 receipt_writes = 0
                 meminfo = b'MemTotal: 112544 kB\nMemFree: 6820 kB\n'
@@ -571,7 +626,7 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                 failure_receipt = bytearray()
 
                 def syscall(vm, _number, _data):
-                    nonlocal maps_cursor, mem_cursor, receipt_writes
+                    nonlocal maps_cursor, mem_cursor, receipt_writes, pagemap_cursor, pagemap_reads
                     number = vm.reg_read(arm.UC_ARM_REG_R7)
                     syscalls.append(number)
                     registers = [vm.reg_read(getattr(arm, f'UC_ARM_REG_R{i}')) for i in range(6)]
@@ -622,9 +677,47 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                         elif text == b'/proc/meminfo':
                             mem_cursor = 0
                             vm.reg_write(arm.UC_ARM_REG_R0, 11)
+                        elif text == b'/proc/self/pagemap' and scenario != 'pagemap-open-failure':
+                            vm.reg_write(arm.UC_ARM_REG_R0, 12)
                         else:
                             vm.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFFE)
                     elif number == 3:
+                        if registers[0] == 12:
+                            pagemap_reads += 1
+                            if scenario == 'pagemap-short-read':
+                                vm.reg_write(arm.UC_ARM_REG_R0, 0)
+                                return
+                            if scenario == 'pagemap-endless-eintr' or (
+                                    scenario == 'pagemap-partial-eintr' and pagemap_reads % 7 == 1):
+                                vm.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFFC)
+                                return
+                            entries = bytearray()
+                            end = (pagemap_cursor + registers[2] + 7) // 8
+                            for page in range(pagemap_cursor // 8, end):
+                                pfn = page
+                                if scenario in ('physical-thumbnail-alias', 'unlisted-thumbnail-alias',
+                                                'physical-two-small-aliases') and page == 0x700000 // 4096:
+                                    pfn = source_addresses[1] // 4096
+                                if scenario in ('physical-main-alias', 'unlisted-main-alias',
+                                                'writeonly-main-alias') and page == 0x700000 // 4096:
+                                    pfn = source_addresses[0] // 4096
+                                if scenario == 'physical-two-small-aliases' and page == 0x701000 // 4096:
+                                    pfn = source_addresses[2] // 4096
+                                if scenario == 'repeated-main-pfn' and page == source_addresses[0] // 4096 + 1:
+                                    pfn -= 1
+                                present = 0 if scenario == 'pagemap-missing-page' else 0x80000000
+                                if scenario == 'nonresident-other-page' and 0x700000 <= page * 4096 < 0x710000:
+                                    present = 0
+                                if scenario == 'unknown-present-pfn':
+                                    pfn = 0
+                                entries += struct.pack('<2I', pfn, present)
+                            entries = entries[pagemap_cursor % 8:pagemap_cursor % 8 + registers[2]]
+                            if scenario == 'pagemap-partial-eintr':
+                                entries = entries[:13]
+                            vm.mem_write(registers[1], bytes(entries))
+                            pagemap_cursor += len(entries)
+                            vm.reg_write(arm.UC_ARM_REG_R0, len(entries))
+                            return
                         self.assertIn(registers[0], (9, 11))
                         if scenario == 'maps-read-failure' or (
                                 scenario == 'receipt-read-failure' and registers[0] == 11):
@@ -650,8 +743,12 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                         failure_receipt.extend(vm.mem_read(registers[1], count))
                         vm.reg_write(arm.UC_ARM_REG_R0, count)
                     elif number == 6:
-                        self.assertIn(registers[0], (9, 10, 11))
+                        self.assertIn(registers[0], (9, 10, 11, 12))
                         vm.reg_write(arm.UC_ARM_REG_R0, 0)
+                    elif number == 19:
+                        self.assertEqual(registers[0], 12)
+                        pagemap_cursor = registers[1]
+                        vm.reg_write(arm.UC_ARM_REG_R0, pagemap_cursor)
                     elif number == 39:
                         vm.reg_write(arm.UC_ARM_REG_R0, 0)
                     elif number == 263:
@@ -726,7 +823,10 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                                           'raw-exif-alias': 3}
                         if scenario in expected_stage:
                             self.assertEqual(stage, expected_stage[scenario])
-                    if scenario in ('success', 'page-vma', 'padding-raw') or (
+                    if scenario in ('success', 'page-vma', 'padding-raw', 'pagemap-partial-eintr',
+                                    'nonresident-other-page') or (
+                            scenario in ('physical-thumbnail-alias', 'unlisted-thumbnail-alias',
+                                         'physical-two-small-aliases') and fail_fixed is None and fail_allocation is None) or (
                             adjacent and fail_fixed is None and fail_allocation is None):
                         self.assertEqual(struct.unpack('<I', machine.mem_read(exif_address + 0x60, 4))[0],
                                          expected_crop.height)
@@ -736,8 +836,13 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                             expected = self.crop(data, 164 if index == 2 else 0,
                                                  8 if index == 0 else 1)[1]
                             self.assertEqual(cropped, expected)
-                            if index == 0 and scenario in ('adjacent-preview', 'padding-raw'):
-                                self.assertEqual(fixed_extents[0], (source_addresses[0], main_pages))
+                            mapped = (len(data) + 4095) & ~4095
+                            if index != 1 and scenario not in ('page-vma', 'padding-raw') and not adjacent:
+                                mapped = (len(data) + 0x8000) & ~0x7fff
+                            self.assertEqual(bytes(machine.mem_read(source_addresses[index] + size,
+                                                                    mapped - size)), bytes(mapped - size))
+                            if index == 0:
+                                self.assertNotIn(source_addresses[0], fixed)
                             if scenario == 'page-vma':
                                 untouched = extents[index]
                                 self.assertEqual(bytes(machine.mem_read(source_addresses[index] + untouched,
@@ -748,7 +853,7 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                         self.assertEqual(bytes(machine.mem_read(exif_address, 0x6C)), original_exif)
                         for address, data in zip(source_addresses, originals):
                             self.assertEqual(bytes(machine.mem_read(address, len(data))), data)
-                        if scenario != 'mmap-failure' and not (adjacent and fail_fixed is not None):
+                        if fail_fixed is None:
                             self.assertEqual(fixed, [])
                         if scenario.startswith('default-off'):
                             self.assertEqual(syscalls, [])
