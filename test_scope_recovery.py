@@ -1,5 +1,6 @@
 """Offline boot and interrupted-install checks in isolated temporary directories."""
 
+import base64
 import hashlib
 import importlib.util
 import io
@@ -39,6 +40,52 @@ if name == 'sleep':
     sys.exit(0)
 os.execvp(name, [name] + args)
 '''
+
+
+class UpgradeFixtureTests(unittest.TestCase):
+    def test_recovery_rejects_faults_and_unexpected_reboots_even_after_liveview(self):
+        spec = importlib.util.spec_from_file_location('recovery_qemu', ROOT / 'integration/tools/scope_recovery_qemu.py')
+        recovery = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(recovery)
+        boot = b'[    0.000000] Machine: ARM-CXD900X0\r\n'
+        ready = b'TAB7_MLV2_BOOT_OK\n__RECOVERY_RC=0\n'
+        recovery.verify_boot_log(boot + ready)
+        for invalid in (b'', ready, boot + boot + ready, boot + b'Entering exception monitor.\n' + boot + ready,
+                        boot + b'Unhandled fault: page domain fault\n' + ready, boot + ready + b'Kernel panic'):
+            with self.subTest(log=invalid), self.assertRaises(RuntimeError):
+                recovery.verify_boot_log(invalid)
+
+    def test_staged_upgrade_requires_distinct_verified_base_and_same_hook(self):
+        spec = importlib.util.spec_from_file_location('recovery_qemu', ROOT / 'integration/tools/scope_recovery_qemu.py')
+        recovery = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(recovery)
+        with tempfile.TemporaryDirectory() as directory:
+            previous = Path(directory)
+            hook = b'same hook'
+            (previous / 'a6400-autoexec.so').write_bytes(hook)
+            boot, bundle = previous / 'boot', previous / 'bundle'
+            boot.write_bytes(b'test boot')
+            bundle.write_bytes(bytes(range(256)))
+            old = {'package_id': 'a' * 16, 'boot_tar_sha256': 'a' * 64}
+            new = {'package_id': 'b' * 16}
+            with mock.patch.object(deployer, 'read_package', return_value=(old, boot, bundle, [], [])):
+                _, _, lines, info = recovery.prepare_upgrade(deployer, previous, new, boot, bundle, hook)
+                self.assertEqual(info['from'], old['package_id'])
+                self.assertTrue(lines.endswith(b'\n'))
+                self.assertTrue(all(len(line) == 64 for line in lines.splitlines()[:-1]))
+                payload = base64.b64decode(lines)
+                self.assertEqual(info['upload_sha256'], hashlib.sha256(payload).hexdigest())
+                self.assertEqual((info['tgz_bytes'], info['encoded_bytes']), (len(payload), len(lines)))
+                with tarfile.open(fileobj=io.BytesIO(payload), mode='r:gz') as archive:
+                    self.assertEqual(archive.extractfile('new-autoexec.so').read(), hook)
+                    self.assertEqual(archive.extractfile('new-autoexec.sh').read(), boot.read_bytes())
+                    self.assertEqual(archive.extractfile('new-boot.tar').read(), bundle.read_bytes())
+                for target, replacement in ((old, hook), (new, b'other hook')):
+                    with self.assertRaisesRegex(ValueError, 'distinct bundles'):
+                        recovery.prepare_upgrade(deployer, previous, target, boot, bundle, replacement)
+                old['boot_tar_sha256'] = 'c' * 64
+                with self.assertRaisesRegex(ValueError, 'distinct bundles'):
+                    recovery.prepare_upgrade(deployer, previous, new, boot, bundle, hook)
 
 
 @unittest.skipUnless(os.name == 'posix', 'Requires an isolated POSIX shell')

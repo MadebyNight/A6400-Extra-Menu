@@ -39,7 +39,7 @@ void kernel_main(uint32_t *stack) {
     REQUIRE(fd >= 0, "input");
     long length = syscall3(3, fd, (long)data, sizeof(data));
     syscall3(6, fd, 0, 0);
-    REQUIRE(length > 16 && length < sizeof(data), "jpeg size");
+    REQUIRE(length > 16 && (uint32_t)length < sizeof(data), "jpeg size");
     uint32_t *info = allocate(0, 0x2000);
     REQUIRE(info != 0, "info mmap");
     uint32_t *exif = info + 0x400;
@@ -76,16 +76,67 @@ void kernel_main(uint32_t *stack) {
         }
     }
     if (shared_fd >= 0) syscall3(6, shared_fd, 0, 0);
+    if (budget == 995u) {
+        uint32_t baseline = mapped_pages();
+        ST->enabled = 1;
+        uint8_t *reserved = new_workspace(NORMAL_LOW_KIB);
+        REQUIRE(reserved != 0, "initial workspace reserve");
+        return_workspace(reserved);
+        REQUIRE(mapped_pages() == baseline + PAGE_BITMAP_BYTES / 4096u, "reserved once");
+        uint32_t limit[2] = {mapped_pages() * 4096u, 0xffffffffu};
+        REQUIRE(syscall3(75, 9, (long)limit, 0) == 0, "no extra virtual space");
+        for (uint32_t shot = 0; shot < 12u; ++shot) {
+            exif[0x60 / 4] = exif[0x68 / 4] = 120;
+            for (uint32_t index = 0; index < 3u; ++index) {
+                info[(0x94u + index * 16u) / 4u] = sizes[index];
+                uint8_t *address = (uint8_t *)info[(0x90u + index * 16u) / 4u];
+                copy_bytes(address, originals[index], 0x10000);
+            }
+            photo_scope_239_before_header(info);
+            REQUIRE(ST->completed == shot + 1u && ST->errors == 0 && exif[0x60 / 4] == 64,
+                    "reused workspace crop");
+            REQUIRE(ST->idle_workspace == reserved, "workspace returned");
+        }
+        uint8_t *borrowed = take_workspace();
+        photo_scope_239_off(0);
+        REQUIRE(mapped_pages() > baseline, "active workspace retained");
+        return_workspace(borrowed);
+        REQUIRE(!ST->idle_workspace && mapped_pages() == baseline, "workspace released after OFF");
+        syscall3(4, 1, (long)"KERNEL_OK\n", 10);
+        syscall3(1, 0, 0, 0);
+    }
     uint8_t *pressure = allocate(0, 8u << 20);
     REQUIRE(pressure != 0, "pressure mmap");
     for (unsigned i = 0; i < (8u << 20); ++i) pressure[i] = 0xA5;
+    uint32_t pressure_bytes = 8u << 20;
+    if (budget == 996u) {
+        uint32_t free_kib = capture_free_kib();
+        for (uint32_t step = 0; free_kib > CAPTURE_RESERVE_KIB && step < 96u; ++step) {
+            uint8_t *extra = allocate(0, 65536u);
+            REQUIRE(extra != 0, "additional pressure");
+            for (uint32_t offset = 0; offset < 65536u; offset += 4096u) extra[offset] = 0xA5;
+            free_kib = capture_free_kib();
+        }
+        REQUIRE(free_kib && free_kib < CAPTURE_RESERVE_KIB + PAGE_BITMAP_BYTES / 1024u,
+                "low memory precondition");
+    } else {
+        if (capture_free_kib() < CAPTURE_RESERVE_KIB + 384u) {
+            pressure_bytes = 4u << 20;
+            REQUIRE(syscall3(91, (long)(pressure + pressure_bytes), pressure_bytes, 0) == 0,
+                    "release pressure margin");
+            syscall3(4, 1, (long)"PRESSURE_4M\n", 12);
+        }
+        REQUIRE(capture_free_kib() >= CAPTURE_RESERVE_KIB + PAGE_BITMAP_BYTES / 1024u,
+                "normal memory precondition");
+    }
     uint32_t before_pages = mapped_pages();
-    if (budget < 997u) {
+    if (budget < 996u) {
         uint32_t limit[2] = {before_pages * 4096u + budget * 65536u, 0xffffffffu};
         REQUIRE(syscall3(75, 9, (long)limit, 0) == 0, "rlimit");
     }
     ST->enabled = 1;
     photo_scope_239_before_header(info);
+    REQUIRE(ST->memory_samples > 0, "capture memory sampled");
     if (budget == 999u || budget == 998u || budget == 2u) {
         REQUIRE(ST->completed == 1 && ST->errors == 0, "crop success");
         REQUIRE(exif[0x60 / 4] == 64, "cropped height");
@@ -112,7 +163,7 @@ void kernel_main(uint32_t *stack) {
             REQUIRE(raw_alias[j] == originals[index][j], "physical RAW alias unchanged");
     }
     REQUIRE(mapped_pages() == before_pages, "temporary mapping leak");
-    REQUIRE(pressure[0] == 0xA5 && pressure[(8u << 20) - 1] == 0xA5, "pressure intact");
+    REQUIRE(pressure[0] == 0xA5 && pressure[pressure_bytes - 1] == 0xA5, "pressure intact");
     syscall3(4, 1, (long)"KERNEL_OK\n", 10);
     syscall3(1, 0, 0, 0);
 }

@@ -1,15 +1,180 @@
 """Run the compiled movie marker extension on ARM with bounded native UI calls."""
 
 from pathlib import Path
+import json
 import os
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parent
+
+
+class RecordingTests(unittest.TestCase):
+    def test_stock_double_recording_control_excludes_loader_and_mixed_modes(self):
+        from types import SimpleNamespace
+
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from photo_scope_239_module_qemu import stock_movie_control
+        finally:
+            sys.path.pop(0)
+        options = dict(stock_movie=True, movie_check=True, movie_once=False, movie_mode='off',
+                       movie_lens='selp1650', raw_jpeg=True, native_wide=True, shots=1,
+                       diagnostic=None, ram_package=None, with_movie=False, with_lut=False,
+                       menu_check=False, off_check=False, evf_check=False, fn_check=False,
+                       playback_check=False, cold_boot_check=False)
+        self.assertFalse(stock_movie_control(SimpleNamespace(stock_movie=False)))
+        self.assertTrue(stock_movie_control(SimpleNamespace(**options)))
+        for name, value in options.items():
+            if name != 'stock_movie':
+                replacement = {'movie_lens': 'none', 'movie_mode': 'mask', 'shots': 2,
+                               'diagnostic': 'guides', 'ram_package': Path('.')}.get(name, not value)
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    stock_movie_control(SimpleNamespace(**(options | {name: replacement})))
+
+    def test_menu_navigation_rejects_liveview_or_highlight_without_menu(self):
+        from PIL import Image
+
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from movie_scope_235_qemu import first_menu_row_visible
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'display.png'
+            image = Image.new('RGB', (640, 480), (120, 120, 120))
+            image.save(path)
+            self.assertFalse(first_menu_row_visible(path))
+            image.paste((195, 75, 0), (18, 125, 622, 174))
+            image.save(path)
+            self.assertFalse(first_menu_row_visible(path))
+            image.paste((153, 153, 153), (0, 429, 640, 430))
+            image.save(path)
+            self.assertTrue(first_menu_row_visible(path))
+            image.paste((0, 0, 0), (18, 125, 622, 174))
+            image.save(path)
+            self.assertFalse(first_menu_row_visible(path))
+
+    def test_encoder_start_must_belong_to_the_current_recording(self):
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from photo_scope_239_module_qemu import encoder_ready
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'events.jsonl'
+            self.assertFalse(encoder_ready(path, 1))
+            start = '{"ev":"enc_start","valid":true}\n'
+            stop = '{"ev":"enc_stop"}\n'
+            path.write_text(start, encoding='utf-8')
+            self.assertTrue(encoder_ready(path, 1))
+            for partial in ('', start[:10], start[:-1]):
+                path.write_text(start + stop + partial, encoding='utf-8')
+                self.assertFalse(encoder_ready(path, 2))
+            path.write_text(start + stop + start, encoding='utf-8')
+            self.assertTrue(encoder_ready(path, 2))
+            for invalid in (start + start, start + stop + start.replace('true', 'false'), stop):
+                path.write_text(invalid, encoding='utf-8')
+                with self.assertRaises(ValueError):
+                    encoder_ready(path, 2)
+
+    def test_movie_row_follows_the_guide_identity_and_saved_frames_match_each_cycle(self):
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from movie_scope_235_qemu import menu_positions, movie_navigation, verify_clip_counts
+        finally:
+            sys.path.pop(0)
+        movie, guides, old = [bytes(12) + name.encode() for name in ('視頻寬銀幕', '照片 2.39:1', '超宽幅')]
+        self.assertEqual(menu_positions([movie, guides]), [1, 0])
+        self.assertEqual(menu_positions([movie, old]), [0, 1])
+        self.assertEqual(movie_navigation(1, False), ('menu', 'disp', 'drive', 'exposure', 'exposure', 'center'))
+        self.assertEqual(movie_navigation(1, True), ('menu', 'exposure', 'center'))
+        self.assertEqual(movie_navigation(0, True), ('menu', 'center'))
+        encoder = [{'frames': 30}, {'frames': 60}]
+        clips = [{'decoded_frames': 30}, {'decoded_frames': 60}]
+        verify_clip_counts(encoder, clips)
+        for invalid in ([], clips[:1], clips[::-1], [{'decoded_frames': 90}]):
+            with self.assertRaisesRegex(ValueError, 'frame counts'):
+                verify_clip_counts(encoder, invalid)
+
+    def test_decode_requires_every_video_sample(self):
+        from types import ModuleType
+        from unittest.mock import patch
+
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from movie_scope_235_qemu import verify_recorded_clips
+        finally:
+            sys.path.pop(0)
+        tables = ModuleType('tools.research.qemu_codec_report')
+        tables.mp4_track_sample_bytes = lambda data: [{'handler': 'vide', 'samples': 2}]
+        media = ModuleType('tools.research.qemu_wbi_media_flows')
+        media.validate_mp4_clip = media.validate_avchd_mts = lambda data: {'format': 'MP4'}
+        with tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules, {tables.__name__: tables, media.__name__: media}), \
+                patch.object(subprocess, 'check_output') as decode:
+            directory = Path(folder)
+            (directory / 'C0001.MP4').write_bytes(b'test')
+            decode.return_value = b'# video\n0, frame1\n'
+            with self.assertRaises(ValueError):
+                verify_recorded_clips(directory, 1)
+            decode.return_value += b'0, frame2\n'
+            self.assertEqual(verify_recorded_clips(directory, 1)[0]['decoded_frames'], 2)
+            self.assertIn('-ignore_editlist', decode.call_args.args[0])
+            with self.assertRaises(ValueError):
+                verify_recorded_clips(directory, 2)
+
+    def test_display_distinguishes_marker_modes_and_rejects_black_viewfinder(self):
+        from PIL import Image
+
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from movie_scope_235_qemu import inspect_movie_surface
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'view.png'
+            for evf, top, bottom in ((False, 62, 418), (True, 114, 366)):
+                for mode in ('lines', 'mask', 'off'):
+                    image = Image.new('L', (640, 480), 128)
+                    if mode == 'lines':
+                        image.paste(255, (0, top - 4, 640, top))
+                        image.paste(255, (0, bottom, 640, bottom + 4))
+                    if mode == 'mask':
+                        image.paste(0, (0, 0, 640, top))
+                        image.paste(0, (0, bottom, 640, 480))
+                    image.save(path)
+                    for expected in ('lines', 'mask', 'off'):
+                        self.assertEqual(inspect_movie_surface(path, expected, evf)['valid'], mode == expected)
+                    image.paste(0, (0, top, 640, bottom))
+                    image.save(path)
+                    self.assertFalse(inspect_movie_surface(path, mode, evf)['valid'])
+
+    def test_recordings_require_distinct_complete_encoder_cycles(self):
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from movie_scope_235_qemu import verify_recording_events
+        finally:
+            sys.path.pop(0)
+        start = {'ev': 'enc_start', 'valid': True, 'fps': 59.94, 'width': 1920, 'height': 1080}
+        stop = {'ev': 'enc_stop', 'why': 'final_picture', 'frames': 60, 'au_dropped': 0}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'codec.jsonl'
+            for events in ([], [start], [start, stop], [start, start, stop, stop],
+                           [start, stop, start, {**stop, 'frames': 0}],
+                           [start, stop, start, {**stop, 'au_dropped': 1}],
+                           [start, stop, start, {**stop, 'why': 'unrealize'}],
+                           [start, stop, start, {**stop, 'why': 'restart'}],
+                           [start, stop, {**start, 'valid': False}, stop]):
+                with self.subTest(events=events), self.assertRaises(ValueError):
+                    path.write_text('\n'.join(map(json.dumps, events)))
+                    verify_recording_events(path, 2)
+            path.write_text('\n'.join(map(json.dumps, [start, stop, {'ev': 'create_ch'}, start, stop])))
+            self.assertEqual([clip['frames'] for clip in verify_recording_events(path, 2)], [60, 60])
 
 
 class MovieScopeTests(unittest.TestCase):
@@ -135,6 +300,28 @@ class MovieScopeTests(unittest.TestCase):
         vm.mem_write(frame, b'\xA5' * 128)
         self.call(vm, 'movie_scope_235_adjust', (widget, frame, 0))
         self.assertEqual(bytes(vm.mem_read(frame, 128)), b'\xA5' * 128)
+        self.assertEqual([bytes(vm.mem_read(records + index * 44 + 34, 4)) for index in range(2)], list(colors))
+        colored.clear()
+        updated = b'\x30\x40\x50\x60'
+        vm.mem_write(records + 34, updated)
+        for mode, context in ((2, 1), (0, 1), (1, 0)):
+            vm.mem_write(bss, bytes([mode]))
+            self.call(vm, 'movie_scope_235_adjust', (widget, frame, context))
+            self.call(vm, 'movie_scope_235_finished')
+        self.assertEqual(colored, [])
+        self.assertEqual(bytes(vm.mem_read(records + 34, 4)), updated)
+        coords = struct.unpack('<2I', struct.pack('<2f', 0, 58))
+        self.call(vm, 'movie_scope_235_adjust', (widget, frame, 1))
+        self.call(vm, 'movie_scope_235_line', (lines, 0, *coords), struct.pack('<2f', 640, 4))
+        self.call(vm, 'movie_scope_235_finished')
+        self.call(vm, 'movie_scope_235_adjust', (widget, frame, 0))
+        self.assertEqual(colored, [(0, b'\0\0\0\xff'), (0, updated)])
+        colored.clear()
+        self.call(vm, 'movie_scope_235_adjust', (widget, frame, 1))
+        vm.mem_write(lines + 0x1EC, b'\x01')
+        self.call(vm, 'movie_scope_235_line', (lines, 0, *coords), struct.pack('<2f', 640, 4))
+        self.assertEqual(colored, [])
+        self.assertEqual(drawn[-1], (lines, 0, 0.0, 58.0, 640.0, 4.0))
 
     def test_unknown_libraries_stay_in_passthrough(self):
         import unicorn
@@ -172,8 +359,11 @@ class MovieScopeTests(unittest.TestCase):
             with self.subTest(saved=saved):
                 vm = self.machine()
                 opened, written = {}, {}
+                fault = None
+                config_writes = 0
 
                 def syscall(machine, _number, _data):
+                    nonlocal config_writes
                     number = machine.reg_read(arm.UC_ARM_REG_R7)
                     r = [machine.reg_read(getattr(arm, f'UC_ARM_REG_R{i}')) for i in range(3)]
                     result = 0
@@ -200,8 +390,24 @@ class MovieScopeTests(unittest.TestCase):
                         entry[2] += len(chunk)
                         result = len(chunk)
                     elif number == 4:
-                        written[opened[r[0]][0]].extend(machine.mem_read(r[1], r[2]))
+                        path = opened[r[0]][0]
                         result = r[2]
+                        if path.endswith('.new'):
+                            config_writes += 1
+                            if fault == 'full':
+                                result = -28
+                            elif fault == 'short':
+                                result = -4 if config_writes == 1 else min(2, r[2])
+                        if result > 0:
+                            written[path].extend(machine.mem_read(r[1], result))
+                    elif number == 38:
+                        source, destination = (bytes(machine.mem_read(pointer, 64)).split(b'\0')[0].decode()
+                                               for pointer in r[:2])
+                        self.assertEqual(source, destination + '.new')
+                        if fault == 'rename':
+                            result = -5
+                        else:
+                            written[destination] = written.pop(source)
                     elif number != 6:
                         raise AssertionError(number)
                     machine.reg_write(arm.UC_ARM_REG_R0, result & 0xFFFFFFFF)
@@ -218,6 +424,13 @@ class MovieScopeTests(unittest.TestCase):
                 vm.mem_write(bss, b'\x01')
                 self.call(vm, 'movie_scope_235_life', (0,))
                 self.assertEqual(written['/tmp/a6400-movie-scope.cfg'], b'MS23\x02')
+                for fault in ('full', 'rename', 'short'):
+                    config_writes = 0
+                    vm.mem_write(bss, b'\x01')
+                    self.call(vm, 'movie_scope_235_life', (2,))
+                    failed = fault != 'short'
+                    self.assertEqual(bytes(vm.mem_read(bss, 2)), bytes((1, failed)))
+                    self.assertEqual(written['/tmp/a6400-movie-scope.cfg'], b'MS23\x02' if failed else b'MS23\x01')
 
     def test_native_hook_windows_and_update_trampoline_preserve_the_call(self):
         root = os.environ.get('A6400_SCOPE_FIRMWARE_ROOT')

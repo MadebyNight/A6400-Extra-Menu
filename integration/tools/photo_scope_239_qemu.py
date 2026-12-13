@@ -33,7 +33,8 @@ BREAKPOINTS = (0x638C98EA, 0x638E649A, 0x638C9948, 0x638C994C, 0x638C9986,
                0x63C6178A, 0x63C64620, 0x63C613B8, 0x636A90D4,
                0x636BD0C0, 0x63C6B2EC, 0x63C6B406, 0x639FAFF4,
                0x639FAF4A,
-               0x636BD0BC, 0x636BD582, 0x63C6B3F4, 0x636BD82A)
+               0x636BD0BC, 0x636BD582, 0x63C6B3F4, 0x636BD82A, 0x636B87C2,
+               0x636B711A, 0x636B7310)
 LIBRARY_BREAKPOINTS = {
     "libObj.so": {0xDECFB4: "make_still_info", 0xDEA504: "make_jpg_info",
                   0xDE9FA4: "make_mpo_info", 0x9A3734: "obj_encode_still",
@@ -41,12 +42,114 @@ LIBRARY_BREAKPOINTS = {
     "libmpr.so": {0x539458: "fea_encode_still", 0x539E88: "make_write_still",
                   0x89BE1C: "direct_encode_still", 0x4863A6: "write_jpeg_header"},
 }
+STRIP_LIBRARY_BREAKPOINTS = {
+    0x89BE3A: "region_encode_still", 0x552798: "fea_param_encode_still",
+    0x54AE50: "fea_region_encode_still", 0x8A45E0: "set_still_size",
+    0x542B5A: "still_size_dispatch", 0x8A52B4: "set_rec_aspect",
+    0x8A1FF4: "set_target_still_size", 0x8A6048: "set_still_size_margin",
+}
+CAPTURE_STAGES = {
+    0x638B14CA: "store_cutout",
+    0x638C410C: "capture_entry", 0x638C4164: "select_source",
+    0x638C420A: "register_main", 0x638C4258: "register_preview",
+    0x638C435A: "build_capture", 0x638C4602: "send_capture",
+}
+WRITER_BREAKPOINTS = {
+    0x89BE78: "write_still_simple", 0x89BE9A: "write_still", 0x539518: "fea_write_still",
+    0x411518: "writer_write_ok", 0x411520: "writer_write_ng",
+    0x411424: "writer_stop_ok", 0x41142C: "writer_stop_ng",
+    0x413902: "rec_still_write", 0x413954: "rec_still_capture_id", 0x41396A: "rec_still_category",
+    0x414166: "rec_still_stop", 0x413F32: "rec_still_end", 0x8791A4: "monitor_write_still",
+}
 LIBC_FILE = ("0700_part_image/dev/nflasha7_unpacked/lib/libc-2.11.2.so", 984276,
              "bceb5cfb7769b54bf9c9d178b8a5f4579531c0f60e673cbcae872a8c7a3508fb")
 PREVIEW_SIZE = (688, 288)
+STOCK_PREVIEW = (1616, 1080)
+WIDE_PREVIEW = (1920, 1080)
+ENCODER_WIDTHS = [64] + [48] * 123 + [32]
+Q12 = 4096
+FULL_YC = (6000, 4000, 6000, 4000, 0, 0, 6000, 4000, 0, 0, 6000, 4000)
 PREVIEW_FORMATS = (struct.pack("<2I", 3, 3), struct.pack("<2I", 3, 5))
 PREVIEW_RESOURCE_UNIT = 0x2FA
 RESOURCE_BREAKPOINTS = (0x635DD770, 0x635DD782)
+STRIP_BREAKPOINTS = tuple(PROBE.ORIL_FUNCTIONS[name][0] for name in (
+    "tanz_ready", "tanz_encode", "strip_transfer", "ccnr_retry", "ccnr_wait_error",
+    "ccnr_drain_error", "ccnr_timeout"))
+
+
+def inspect_still_callback(data):
+    if len(data) != 72:
+        raise ValueError('Unexpected Cb_WriteStill size')
+    error = struct.unpack_from('<I', data)[0]
+    count = struct.unpack_from('<I', data, 68)[0]
+    if count > 2:
+        raise ValueError('Unexpected Cb_WriteStill entry count')
+    entries = []
+    for index in range(count):
+        status, capture, group, category, group_id, content_id, full, path = struct.unpack_from(
+            '<6IB3xI', data, 4 + index * 32)
+        entries.append({'status': status, 'capture_id': capture, 'group_type': group, 'category': category,
+                        'group_id': group_id, 'content_id': content_id, 'full': full, 'path_present': bool(path)})
+    return {'status': error, 'entries': entries, 'commit_verified': False}
+
+
+def audit_still_write(rows, raw_path, jpegs):
+    labels = ('write_still', 'fea_write_still', 'rec_still_write', 'rec_still_capture_id',
+              'rec_still_category', 'rec_still_stop', 'monitor_write_still')
+    events = [row for row in rows if row.get('label') in labels]
+    if tuple(row['label'] for row in events) != labels:
+        raise ValueError('Missing, repeated or out-of-order still writer events')
+    if any(row.get('callback_status') != 0 for row in rows if 'callback_status' in row):
+        raise ValueError('Still writer reported an error')
+    if events[2].get('callback_status') != 0 or events[5].get('callback_status') != 0:
+        raise ValueError('Missing still writer status')
+    result = events[-1].get('write_result', {})
+    decoded = inspect_still_callback(bytes.fromhex(events[-1].get('write_result_bytes', '')))
+    if (any(result.get(key) != value for key, value in decoded.items()) or decoded['status'] or
+            len(decoded['entries']) != 1):
+        raise ValueError('Unexpected still writer response')
+    entry = decoded['entries'][0]
+    if (entry['status'] or entry['full'] or not entry['path_present'] or
+            entry['capture_id'] != events[3].get('written_info') or entry['category'] != events[4].get('written_info')):
+        raise ValueError('Still capture identity or status mismatch')
+    if (not re.fullmatch(r'DCIM/\d{3}MSDCF/DSC\d{5}\.ARW', raw_path) or
+            result.get('reported_path') != 'ms:/' + raw_path or set(jpegs) != {raw_path[:-4] + '.JPG'}):
+        raise ValueError('Writer did not identify the exported synthetic pair')
+    return {'reported_path': result['reported_path'], 'capture_id': entry['capture_id'],
+            'exported_pair_matches': True, 'commit_verified': False}
+
+
+def audit_capture_lifecycle(shot, native_wide):
+    rows = shot['observations']
+    stages = [row for row in rows if row.get('label') in CAPTURE_STAGES.values() and row['label'] != 'store_cutout']
+    if [row['label'] for row in stages] != ['capture_entry', 'select_source', 'register_main', 'register_preview',
+                                            'build_capture', 'send_capture']:
+        raise ValueError('Unexpected capture construction sequence')
+    height, top, preview = (3376, 312, WIDE_PREVIEW) if native_wide else (4000, 0, STOCK_PREVIEW)
+    window = [6000, height, 0, top, 0, 0, 0, 0]
+    message = bytes.fromhex(stages[-1]['capture_message'])
+    if (stages[0]['registers'][2] != 0x280000 or stages[1]['registers'][0] != 0x2C0000 or
+            stages[2]['registration'] != [6000, 4000, 6000, 4000, 0, 0] or
+            stages[3]['registration'] != [*preview, *preview, 0, 0] or stages[4]['source_window'] != window or
+            stages[4]['main_descriptor'] != [6000, 4000, 6000, height, 0, 0] or len(message) != 32 or
+            struct.unpack_from('<2I', message) != (0x02042000, 32) or struct.unpack_from('<I', message, 20)[0] != 0xE0B00):
+        raise ValueError('Unexpected stock capture geometry or envelope')
+    requests = [index for index, row in enumerate(rows) if 'ccnr_link_record_0' in row]
+    receivers = [index for index, row in enumerate(rows) if 'api_object' in row]
+    completed = [index for index, row in enumerate(rows) if 'ccnr_complete' in row]
+    writer = audit_still_write(rows, shot['raw']['path'], shot['jpegs'])
+    write_start = next(index for index, row in enumerate(rows) if row.get('label') == 'write_still')
+    if (not requests or len(receivers) != 1 or len(completed) != 1 or rows[completed[0]]['ccnr_complete'] != 0 or
+            not rows.index(stages[-1]) < receivers[0] < requests[0] <= requests[-1] < completed[0] < write_start):
+        raise ValueError('Unexpected CCNR or writer order')
+    for index in receivers + requests:
+        offset, key = (0x78, 'api_object') if index in receivers else (0, 'ccnr_link_record_0')
+        record = bytes.fromhex(rows[index][key])
+        if (struct.unpack_from('<5I', record, offset + 12) != (height * Q12, 6000, height, *preview) or
+                struct.unpack_from('<I', record, offset + 44)[0] != top * Q12):
+            raise ValueError('CCNR window did not match the stock capture')
+    return {'source_window': window, 'request_count': len(requests), 'writer': writer,
+            'scaler': check_native_scaler(rows, native_wide, False), 'clean_strips_verified': False}
 
 
 def inspect_dmm_message(data):
@@ -129,7 +232,10 @@ def summarize_codec_log(path):
                 device = int(match[1])
             if "cxd90014-sa: tanz_ready pa=" in line:
                 entry = {"device": device, "strip_count": 0, "strip_width_sum_pixels": 0,
-                         "unclassified_strips": 0, "sorts": []}
+                         "unclassified_strips": 0, "sorts": [], "widths": []}
+                ready = re.search(r" w=1 h=(\d+) pitch=32 src_yc=0xff040000 ", line)
+                if ready:
+                    entry["ready_height"] = int(ready[1])
                 summary["tanz_passes"].append(entry)
                 active[device] = entry
             elif "cxd90014-sa: jpeg_encode op=0x1900 " in line:
@@ -141,16 +247,20 @@ def summarize_codec_log(path):
                 width, height, pitch = map(int, match.groups()[:3])
                 entry["strip_count"] += 1
                 # Only sum the observed SRAM MCU-column layout of the fixed QEMU model.
-                if int(match[4], 16) >= 0xF0000000 and width * 16 == pitch:
+                if (int(match[4], 16) >= 0xF0000000 and width * 16 == pitch and
+                        entry.setdefault("height", height) == height):
                     entry["strip_width_sum_pixels"] += pitch
+                    entry["widths"].append(pitch)
                 else:
                     entry["unclassified_strips"] += 1
-                entry["height"] = height
             elif "cxd90014-sa: tanz_sort pa=" in line:
                 if device is None or device not in active:
                     summary["unattributed_events"] += 1
                     continue
                 entry = active[device]
+                count = re.search(r" d00=(0x[0-9a-fA-F]+)\b", line)
+                if count:
+                    entry["sort_count"] = int(count[1], 16)
                 entry["sorts"].append({"strip_width_sum_pixels": (
                     None if entry["unclassified_strips"] else entry["strip_width_sum_pixels"]),
                     "strip_count": entry["strip_count"]})
@@ -208,9 +318,13 @@ def library_base(maps_text, name):
     return candidates.pop()
 
 
-def library_locations(maps_text, firmware_root):
+def library_locations(maps_text, firmware_root, trace_strips=False, trace_capture_lifecycle=False):
     locations = {}
     for name, offsets in LIBRARY_BREAKPOINTS.items():
+        if trace_strips and name == "libmpr.so":
+            offsets = offsets | STRIP_LIBRARY_BREAKPOINTS
+        if trace_capture_lifecycle and name == "libmpr.so":
+            offsets = offsets | WRITER_BREAKPOINTS
         base = library_base(maps_text, name)
         data = (firmware_root / PROBE.FIRMWARE_FILES[name][0]).read_bytes()
         for offset, label in offsets.items():
@@ -277,6 +391,218 @@ def prepare_yc_plan(library, geometry, height_alignment=8):
     return output.raw
 
 
+def native_ccnr_window(record, descriptor, native_wide, height_only=False):
+    stock_height = 3376 if native_wide else 4000
+    stock_top = (4000 - stock_height) // 2
+    stock_preview = WIDE_PREVIEW if native_wide else STOCK_PREVIEW
+    if (len(record) != 0xAC or struct.unpack_from("<5I", record, 0xC) != (
+            stock_height * Q12, 6000, stock_height, *stock_preview) or
+            struct.unpack_from("<I", record, 0x2C)[0] != stock_top * Q12):
+        raise ValueError("Unknown CCNR primary window, size or preview")
+    width, height, target_width, target_height, left, top = struct.unpack("<6H", descriptor)
+    if (width, height, target_width, target_height, left, stock_top + top) != (
+            6000, stock_height, 6000, 2512, 0, 744):
+        raise ValueError("Crop does not describe the centered full-width L window")
+    candidate = bytearray(record)
+    struct.pack_into("<I", candidate, 0x14, target_height)
+    if not height_only:
+        struct.pack_into("<I", candidate, 0xC, target_height * Q12)
+        struct.pack_into("<I", candidate, 0x2C, (stock_top + top) * Q12)
+    return bytes(candidate)
+
+
+def check_native_scaler(rows, native_wide, crop, height_only=False):
+    samples = [row["ccnr_scaler_q12"] for row in rows if "ccnr_scaler_q12" in row]
+    sources = [row["ccnr_yc_geometry"] for row in rows if "ccnr_yc_geometry" in row]
+    if not samples or len(samples) != len(sources) or any(tuple(source) != FULL_YC for source in sources):
+        raise ValueError("Missing or inconsistent full YC and scaler observations")
+    stock_top = 312 if native_wide else 0
+    stock_preview = (12800, 12803, 4781) if native_wide else (15207, 15170, 5737)
+    expected_main = (Q12, Q12, (744 if crop else stock_top) * Q12)
+    if height_only:
+        if not native_wide or not crop:
+            raise ValueError("Height-only control is calibrated for L 16:9 only")
+        expected_main = (Q12, 5504, 1279680)
+    expected_preview = (stock_preview[0], 9526, 3251) if crop else stock_preview
+    for sample in samples:
+        if len(sample) != 6 or (sample[0], sample[1], sample[4]) != expected_main:
+            raise ValueError("Unexpected CCNR main scale or origin")
+        if (sample[2], sample[3], sample[5]) != expected_preview:
+            raise ValueError("Unexpected CCNR preview scale or origin")
+    return {"centered_unit_scale": not height_only, "samples_q12": samples,
+            "preview_scaler_matches_stock": expected_preview == stock_preview,
+            "raw_preview_field_of_view_verified": False,
+            "full_yc_unchanged": True, "sensor_pixels_verified": False}
+
+
+def native_preview_source(rows, geometry, native_wide):
+    width, height = WIDE_PREVIEW if native_wide else STOCK_PREVIEW
+    expected = (width, height, width, height, 0, 0, width, height, 0, 0, width, height)
+    if tuple(geometry) != expected:
+        raise ValueError("Unexpected private preview source geometry")
+    stages = [row["ccnr_resize"] for row in rows if "ccnr_resize" in row]
+    if not any(stage["stage"] == "main" for stage in stages):
+        raise ValueError("No CCNR main resize was observed")
+    extent = None
+    for stage in stages:
+        if stage["stage"] == "main":
+            if (stage["input"][1] != 4000 or stage["output"][1] != 2512 or
+                    stage["scale_phase_q12"][1::2] != [Q12, 744 * Q12] or
+                    stage["dimensions"] != [6000, 2512, 6000, 2512]):
+                raise ValueError("CCNR main resize does not cover the native window")
+        else:
+            if (stage["stage"] != "preview" or stage["input"][1] != 2512 or
+                    stage["dimensions"] != [6000, 2512, width, height] or
+                    stage["scale_phase_q12"][1::2] != [9526, 3251] or
+                    stage["output"][:2] != [width, height]):
+                raise ValueError("CCNR preview was not derived from the cropped main image")
+            if extent is not None and extent != stage["output_extent"]:
+                raise ValueError("CCNR preview output changed during the capture")
+            extent = stage["output_extent"]
+    if not extent or not extent[0] or extent[1] != WIDE_PREVIEW[0] * WIDE_PREVIEW[1] * 2:
+        raise ValueError("No matching CCNR preview output extent")
+    return extent
+
+
+def preview_strip_coverage(rows, native_wide):
+    width, height = WIDE_PREVIEW if native_wide else STOCK_PREVIEW
+    passes = []
+    for row in rows:
+        if "ccnr_scaler_q12" in row:
+            passes.append(set())
+        request = row.get("ccnr_resize")
+        if not request or request["stage"] != "preview":
+            continue
+        left, top, columns, lines = request["output"][6:10]
+        if not passes or top or lines != height or not 0 <= left < left + columns <= width:
+            raise ValueError("Invalid preview strip or missing CCNR request")
+        passes[-1].update(range(left, left + columns))
+    counts = [len(covered) for covered in passes]
+    return {"width": width, "columns_per_pass": counts,
+            "last_pass_complete": bool(counts) and counts[-1] == width}
+
+
+def audit_strip_chain(rows, native_wide, crop):
+    height = 2512 if crop else (3376 if native_wide else 4000)
+    coverage = preview_strip_coverage(rows, native_wide)
+    preview_width = coverage["width"]
+    passes = []
+    attempt = None
+    complete = None
+    for index, row in enumerate(rows):
+        if "ccnr_scaler_q12" in row:
+            if attempt is not None or complete is not None or (passes and not passes[-1]["retry_flag"]):
+                raise ValueError("Unexpected CCNR pass boundary")
+            attempt = {"encoder_strips": 0, "encoder_columns": 0, "height": height, "ready": False,
+                       "main_columns": 0, "preview_columns": 0, "wait_errors": [], "timeouts": []}
+            pending_preview = pending_transfer = None
+            passes.append(attempt)
+        if "ccnr_complete" in row:
+            if attempt is not None or not passes or complete is not None or passes[-1]["retry_flag"]:
+                raise ValueError("Unfinished or duplicate CCNR completion")
+            complete = index
+            if row["ccnr_complete"] != 0:
+                raise ValueError("CCNR did not complete successfully")
+        if not any(key in row for key in ("ccnr_resize", "strip_transfer", "tanz_input", "ccnr_wait_error",
+                                          "ccnr_timeout", "ccnr_end")):
+            continue
+        transfer = row.get("strip_transfer")
+        if attempt is None:
+            if transfer and transfer["modes"] == [0, 0] and transfer["input"][2:4] == [16, 32]:
+                continue
+            raise ValueError("Strip outside a CCNR pass")
+        resize = row.get("ccnr_resize")
+        if resize and resize["stage"] not in ("main", "preview"):
+            raise ValueError("Unknown CCNR resize stage")
+        if resize and resize["stage"] == "main":
+            left, top, columns, lines = resize["input"][6:10]
+            if (top or lines != 4000 or not 0 <= left < left + columns <= 6000 or columns > 240 or
+                    resize["input"][:6] != [6000, 4000, 0, 0, 6000, 4000] or
+                    resize["output"] != [240, height, 0, 0, 240, height, 0, 0, columns, height]):
+                raise ValueError("Unexpected main resize strip")
+            if left <= attempt["main_columns"]:
+                attempt["main_columns"] = max(attempt["main_columns"], left + columns)
+        if resize and resize["stage"] == "preview":
+            left, _, columns, _ = resize["output"][6:10]
+            width = resize["input"][0]
+            if (not attempt["ready"] or pending_preview is not None or pending_transfer is not None or
+                    left != attempt["preview_columns"] or
+                    resize["output"][:6] != [preview_width, 1080, 0, 0, preview_width, 1080] or
+                    resize["input"] != [width, height, 0, 0, width, height, 0, 0, width, height]):
+                raise ValueError("Unexpected preview source or discontinuous preview strips")
+            pending_preview = width
+            attempt["preview_columns"] += columns
+        if transfer:
+            source, output = transfer["input"], transfer["output"]
+            ports = [source[1], output[1]]
+            width = output[10]
+            canvas, left = {32: (40, 8), 48: (64, 8), 64: (72, 0)}.get(width, (None, None))
+            if (canvas is None or pending_transfer is not None or transfer["modes"] != [2, 2] or
+                    ports not in ([1, 2], [3, 4]) or attempt.setdefault("ports", ports) != ports or
+                    (attempt["ready"] and pending_preview != canvas) or
+                    source != [0, ports[0], canvas, height, 0, 0, canvas, height, left, 0, width, height] or
+                    output != [0, ports[1], width, height, 0, 0, width, height, 0, 0, width, height]):
+                raise ValueError("Unexpected transfer mode, port or window")
+            pending_transfer = width
+        if "tanz_input" in row:
+            request = row["tanz_input"]
+            ready = request["stage"] == "ready"
+            strip = attempt["encoder_strips"]
+            if (request["stage"] not in ("ready", "encode") or ready == attempt["ready"] or
+                    strip >= len(ENCODER_WIDTHS) or pending_transfer != (32 if ready else ENCODER_WIDTHS[strip]) or
+                    request["format"] != [3, attempt["ports"][1]] or
+                    request["frame"] != [6000, height]):
+                raise ValueError("Unexpected JPEG input stage, format or frame")
+            width = pending_transfer
+            pending_preview = pending_transfer = None
+            window = [16, 0, 16, height] if ready else [0, 0, width, height]
+            if request["geometry"] != [0x30000000, width, height, 0, 0, width, height, *window]:
+                raise ValueError("Unexpected compressed JPEG input geometry")
+            if ready:
+                attempt["ready"] = True
+            else:
+                attempt["encoder_columns"] += width
+                attempt["encoder_strips"] += 1
+        if "ccnr_wait_error" in row:
+            attempt["wait_errors"].append(row["ccnr_wait_error"])
+        if "ccnr_timeout" in row:
+            attempt["timeouts"].append(row["ccnr_timeout"]["caller"])
+        if "ccnr_end" in row:
+            end = row["ccnr_end"]
+            if (not attempt["encoder_strips"] or pending_preview is not None or pending_transfer is not None or
+                    end["retry_flag"] not in (0, 1) or end["remaining"] <= 0 or
+                    end["remaining"] != (5 if len(passes) == 1 else passes[-2]["remaining"] - 1)):
+                raise ValueError("Incomplete transfer or invalid CCNR retry state")
+            attempt["retry_flag"] = end["retry_flag"]
+            attempt["remaining"] = end["remaining"]
+            attempt["full_width"] = (attempt["encoder_columns"] == 6000 and attempt["main_columns"] == 6000 and
+                                     attempt["preview_columns"] == preview_width)
+            attempt = None
+    if complete is None or [item["preview_columns"] for item in passes] != coverage["columns_per_pass"]:
+        raise ValueError("Missing CCNR completion or mismatched preview coverage")
+    return {"passes": passes, "last_pass_complete": passes[-1]["full_width"],
+            "clean_single_pass": len(passes) == 1 and passes[0]["full_width"] and
+            not passes[0]["wait_errors"] and not passes[0]["timeouts"],
+            "user_calls_before_completion": [row["label"] for row in rows[:complete] if "label" in row],
+            "user_calls_after_completion": [row["label"] for row in rows[complete + 1:] if "label" in row],
+            "pixel_coverage_verified": False}
+
+
+def check_codec_strips(chains, codec):
+    attempts = [attempt for chain in chains for attempt in chain["passes"]]
+    if codec["unattributed_events"] or len(attempts) != len(codec["tanz_passes"]):
+        raise ValueError("Codec log does not match CCNR pass count")
+    for entry, attempt in zip(codec["tanz_passes"], attempts):
+        expected = {"strip_count": attempt["encoder_strips"], "strip_width_sum_pixels": attempt["encoder_columns"]}
+        if (entry["unclassified_strips"] or entry.get("height") != attempt["height"] or
+                entry.get("ready_height") != attempt["height"] or
+                entry.get("widths") != ENCODER_WIDTHS[:attempt["encoder_strips"]] or
+                entry.get("sort_count") != (None if attempt["retry_flag"] else attempt["encoder_strips"]) or
+                any(entry[key] != value for key, value in expected.items()) or
+                entry["sorts"] != ([] if attempt["retry_flag"] else [expected])):
+            raise ValueError("Codec log differs from JPEG driver strip sequence")
+
+
 def inspect_jpeg(path):
     from PIL import Image, ImageChops, ImageStat
 
@@ -323,7 +649,60 @@ def inspect_preview_ecs(data):
             "standalone_jpeg": False}
 
 
-def capture_checks(jpegs, raw, observations, crop, crop_preview=False, synthetic_preview=False):
+def raw_metadata(data, sub_offset):
+    from PIL import TiffImagePlugin
+
+    if not 8 <= sub_offset < len(data) - 2:
+        raise ValueError("Invalid RAW SubIFD offset")
+    stream = io.BytesIO(data)
+    stream.seek(sub_offset)
+    sub = TiffImagePlugin.ImageFileDirectory_v2(data[:8])
+    sub.load(stream)
+    return {"crop_origin": list(sub[0x74C7]), "crop_size": list(sub[0x74C8]),
+            "bits_per_sample": list(sub[0x102]), "white_level": sub[0xC61D]}
+
+
+def inspect_raw_pair(root, raw, jpegs, baseline=None):
+    from PIL import Image
+
+    path = Path(raw["path"])
+    if set(jpegs) != {path.with_suffix(".JPG").as_posix()}:
+        raise ValueError("Expected exactly one matching JPEG and RAW pair")
+    data = (root / path).read_bytes()
+    exif = Image.Exif()
+    exif.load(data)
+    raw.update(raw_metadata(data, exif[0x14A]))
+    if baseline is not None and any(raw[key] != baseline.get(key) for key in ("crop_origin", "crop_size")):
+        raise ValueError("RAW crop metadata differs from the stock capture")
+    thumbnail = exif.get_ifd(-1)
+    for name, offset, length in (("raw_strip", raw["strip_offset"], raw["strip_bytes"]),
+                                 ("raw_preview", exif[0x201], exif[0x202]),
+                                 ("raw_thumbnail", thumbnail[0x201], thumbnail[0x202])):
+        if not (8 <= offset < offset + length <= len(data)):
+            raise ValueError(f"Invalid {name} extent")
+        key = name + "_sha256"
+        raw[key] = hashlib.sha256(data[offset:offset + length]).hexdigest()
+        if baseline is not None and raw[key] != baseline.get(key):
+            raise ValueError(f"Synthetic {name} differs from the stock capture")
+        if name == "raw_thumbnail":
+            with Image.open(io.BytesIO(data[offset:offset + length]), formats=("JPEG",)) as image:
+                image.load()
+                raw["thumbnail_size"] = list(image.size)
+                if image.size != (160, 120):
+                    raise ValueError("Unexpected RAW thumbnail size")
+    raw["synthetic_payloads_match_stock"] = True if baseline is not None else None
+
+
+def check_prior_media(before, exported):
+    for path in before.rglob("*"):
+        if path.is_file() and path.suffix.upper() in (".ARW", ".JPG"):
+            saved = exported / path.relative_to(before)
+            if not saved.is_file() or saved.read_bytes() != path.read_bytes():
+                raise ValueError(f"Earlier capture changed on the virtual card: {path.name}")
+
+
+def capture_checks(jpegs, raw, observations, crop, crop_preview=False, synthetic_preview=False,
+                   native_wide=False):
     checks = {"main_size_matches_plan": None, "exif_matches_main": None,
               "preview_frame_sizes": [], "raw_dimensions_unchanged": None,
               "raw_preview_size": raw.get("preview_size") if raw else None,
@@ -333,12 +712,20 @@ def capture_checks(jpegs, raw, observations, crop, crop_preview=False, synthetic
               "preview_pixels_verified": False}
     if not jpegs:
         raise ValueError("QEMU did not write a JPEG")
+    stock_preview = list(WIDE_PREVIEW if native_wide else STOCK_PREVIEW)
+    stock_size = [6000, 3376 if native_wide else 4000]
+    if not crop and any(image["frame_sizes"] != [stock_size, stock_preview] or
+                        image["exif_size"] != stock_size for image in jpegs.values()):
+        raise ValueError("Stock JPEG, EXIF or preview differs from the selected aspect")
     if crop:
+        if any(row["candidate_ccnr_crop"][:2] != stock_size for row in observations
+               if "candidate_ccnr_crop" in row):
+            raise ValueError("CCNR input differs from the selected aspect")
         plans = [row["candidate_ccnr_crop"][2:4] for row in observations
                  if "candidate_ccnr_crop" in row]
         plans += [row["candidate_size_pairs"][:2] for row in observations
                   if "candidate_size_pairs" in row]
-        if not plans:
+        if not plans or any(plan != [6000, 2512] for plan in plans):
             raise ValueError("Captured shot did not reach a verified JPEG crop path")
         expected = plans[-1]
         checks["main_size_matches_plan"] = all(
@@ -353,6 +740,8 @@ def capture_checks(jpegs, raw, observations, crop, crop_preview=False, synthetic
                      if "jpeg_private_preview" in row]
     if crop_preview and not preview_plans:
         raise ValueError("Requested private JPEG preview was not staged")
+    if not preview_plans and any(image["frame_sizes"][1:] != [stock_preview] for image in jpegs.values()):
+        raise ValueError("Unmodified JPEG preview differs from the selected aspect")
     if preview_plans:
         checks["preview_size_matches_plan"] = all(
             image["frame_sizes"][1:] == [preview_plans[-1]] for image in jpegs.values())
@@ -371,10 +760,12 @@ def capture_checks(jpegs, raw, observations, crop, crop_preview=False, synthetic
         checks["raw_dimensions_unchanged"] = (raw["width"], raw["height"]) == (6048, 4024)
         if not checks["raw_dimensions_unchanged"]:
             raise ValueError("QEMU RAW sample dimensions changed")
-        if preview_plans:
-            checks["raw_preview_size_unchanged"] = raw.get("preview_size") == [1616, 1080]
-            if not checks["raw_preview_size_unchanged"]:
-                raise ValueError("QEMU RAW preview dimensions changed")
+        checks["raw_preview_size_unchanged"] = raw.get("preview_size") == stock_preview
+        if not checks["raw_preview_size_unchanged"]:
+            raise ValueError("QEMU RAW preview dimensions changed")
+        if "crop_size" in raw and (raw["crop_size"] != stock_size or
+                                   raw.get("crop_origin") != [12, 324 if native_wide else 12]):
+            raise ValueError("RAW crop metadata differs from the selected aspect")
     return checks
 
 
@@ -382,14 +773,22 @@ class GeometryObserver:
     def __init__(self, remote, library, crop, out_dir, library_breakpoints, crop_preview=False,
                  physical_read=None, physical_mapping=None, allocator=None, trace_resources=False,
                  native_preview_memory=False, user_allocator=None, user_preview_memory=False,
-                 user_resource=None):
+                 user_resource=None, native_wide=False, native_window=False, height_only=False,
+                 trace_strips=False, trace_capture_lifecycle=False):
         self.remote = remote
         self.library = library
         self.crop = crop
         self.crop_preview = crop_preview
+        self.native_wide = native_wide
+        self.native_window = native_window
+        self.height_only = height_only
         self.out_dir = out_dir
         self.library_breakpoints = library_breakpoints
         self.breakpoints = BREAKPOINTS + (RESOURCE_BREAKPOINTS if trace_resources else ())
+        if trace_strips:
+            self.breakpoints += STRIP_BREAKPOINTS
+        if trace_capture_lifecycle:
+            self.breakpoints += tuple(CAPTURE_STAGES)
         self.trace_resources = trace_resources
         self.dmm_calls = []
         self.pending_dmm = {}
@@ -592,7 +991,8 @@ class GeometryObserver:
         if self.ccnr_crop and main_size != struct.unpack_from("<2H", self.ccnr_crop["plan"], 4):
             raise RuntimeError("Private preview does not belong to the cropped JPEG main image")
         source_size = self.memory(jpeg_exif + 0x64, 8)
-        allowed_sizes = ((1616, 1080), PREVIEW_SIZE) if self.preview_staged else ((1616, 1080),)
+        stock = WIDE_PREVIEW if self.native_wide else STOCK_PREVIEW
+        allowed_sizes = (stock, PREVIEW_SIZE) if self.preview_staged else (stock,)
         if struct.unpack("<2I", source_size) not in allowed_sizes:
             raise RuntimeError("JPEG preview source size is outside the tested contract")
         raw_preview = None
@@ -823,6 +1223,20 @@ class GeometryObserver:
                                   "lr": self.remote.read_reg(14)})
                 if pc in RESOURCE_BREAKPOINTS:
                     self.record_dmm_message(pc, registers, stack, self.rows[-1]["lr"])
+                if pc in CAPTURE_STAGES:
+                    row = self.rows[-1]
+                    row["label"] = CAPTURE_STAGES[pc]
+                    if pc in (0x638C420A, 0x638C4258):
+                        row["registration"] = list(struct.unpack("<6H", self.memory(registers[3], 12)))
+                    if pc == 0x638B14CA:
+                        row["stored_cutout"] = list(struct.unpack("<8H", self.memory(stack + 0x260, 16)))
+                    if pc == 0x638C435A:
+                        row["source_window"] = list(struct.unpack("<8H", self.memory(stack + 0x280, 16)))
+                        row["main_descriptor"] = list(struct.unpack("<6H", self.memory(stack + 0x2A8, 12)))
+                    if pc == 0x638C4602:
+                        if registers[2] != stack + 0x250:
+                            raise RuntimeError("Unexpected capture message location")
+                        row["capture_message"] = self.memory(registers[2], 32).hex()
                 if resource_result:
                     self.rows[-1]["native_preview_resource_result"] = resource_result
                     if not resource_result["released"]:
@@ -849,6 +1263,31 @@ class GeometryObserver:
                     if self.memory(pc, 8).hex() != entry["signature"]:
                         raise RuntimeError(f"QEMU library instruction mismatch at {pc:#x}")
                     self.rows[-1]["label"] = label
+                    if label.startswith("writer_"):
+                        self.rows[-1]["writer_slot"] = self.remote.read_reg(5)
+                        self.rows[-1]["callback_status"] = registers[3]
+                    if label in ("rec_still_write", "rec_still_stop", "rec_still_end"):
+                        self.rows[-1]["callback_status"] = self.remote.read_reg(8 if label == "rec_still_stop" else 6)
+                    if label in ("rec_still_capture_id", "rec_still_category"):
+                        self.rows[-1]["written_info"] = registers[1]
+                    if label == "monitor_write_still":
+                        data = self.memory(registers[1], 72)
+                        callback = inspect_still_callback(data)
+                        self.rows[-1]["write_result"] = callback
+                        self.rows[-1]["write_result_bytes"] = data.hex()
+                        pointer = struct.unpack_from("<I", data, 32)[0]
+                        if len(callback["entries"]) == 1 and 0 < pointer < 0x60000000:
+                            path = self.remote.read_mem(pointer, min(128, 4096 - (pointer & 4095)))
+                            if path and b"\0" in path:
+                                callback["reported_path"] = path.split(b"\0", 1)[0].decode("ascii", "replace")
+                    if label in PROBE.MEDIA_DISPATCH:
+                        media = registers[1]
+                        if media and not media & 3 and media < 0x60000000:
+                            table = struct.unpack("<I", self.memory(media, 4))[0]
+                            if table and not table & 3 and table < 0x60000000:
+                                self.rows[-1]["media_methods"] = {
+                                    hex(offset): hex(struct.unpack("<I", self.memory(table + offset, 4))[0])
+                                    for _, _, offset, _, _ in PROBE.MEDIA_DISPATCH.values()}
                     if label in ("make_still_info", "make_jpg_info", "make_mpo_info"):
                         self.rows[-1]["info_input"] = self.memory(registers[1], 0x50).hex()
                     if label == "make_jpg_info" and self.native_preview_memory:
@@ -955,26 +1394,88 @@ class GeometryObserver:
                                     struct.unpack_from("<2H", plan), struct.unpack_from("<2H", plan, 4))):
                                 raise RuntimeError("Repeated CCNR request changed its primary record or dimensions")
                         else:
+                            if (width, height) != (6000, 3376 if self.native_wide else 4000):
+                                raise RuntimeError("CCNR primary does not match the selected stock aspect")
                             descriptor = struct.pack("<6H", width, height, width, height, 0, 0)
                             parameters = bytearray(36)
                             struct.pack_into("<4H", parameters, 24, width, height, width, height)
                             plan = prepare_plan(self.library, descriptor, bytes(parameters))
                             self.ccnr_crop = {"plan": plan, "object": registers[0], "primary": primary}
-                        self.write(primary + 0x10, dimensions, struct.pack("<II", *struct.unpack_from(
-                            "<HH", plan, 4)))
+                        if self.native_window:
+                            original = bytes.fromhex(self.rows[-1]["ccnr_link_record_0"])
+                            if "primary_input" not in self.ccnr_crop:
+                                self.ccnr_crop["primary_input"] = original
+                            source = self.ccnr_crop["primary_input"]
+                            candidate = native_ccnr_window(source, plan[:12], self.native_wide, self.height_only)
+                            if (original[0xC:0x20], original[0x2C:0x30]) not in (
+                                    (record[0xC:0x20], record[0x2C:0x30]) for record in (source, candidate)):
+                                raise RuntimeError("CCNR retry changed the primary window")
+                            for offset in (0xC, 0x14, 0x2C):
+                                field = slice(offset, offset + 4)
+                                if original[field] != candidate[field]:
+                                    self.write(primary + offset, original[field], candidate[field])
+                            self.rows[-1]["candidate_primary_record"] = self.memory(primary, 0xAC).hex()
+                        else:
+                            self.write(primary + 0x10, dimensions, struct.pack("<II", *struct.unpack_from(
+                                "<HH", plan, 4)))
                         self.rows[-1]["candidate_ccnr_crop"] = list(struct.unpack("<6H", plan[:12]))
                 if pc == 0x636BA2D0:
                     current = self.remote.read_reg(5)
                     geometry = self.memory(current + 0x90, 24)
                     self.rows[-1]["ccnr_yc_geometry"] = list(struct.unpack("<12H", geometry))
-                    if (self.crop and self.ccnr_crop and current == self.ccnr_crop["object"] and
+                    if self.native_window:
+                        if (not self.ccnr_crop or current != self.ccnr_crop["object"] or
+                                struct.unpack("<12H", geometry) != FULL_YC):
+                            raise RuntimeError("Native window requires the verified unmodified full YC canvas")
+                    elif (self.crop and self.ccnr_crop and current == self.ccnr_crop["object"] and
                             geometry != self.ccnr_crop.get("yc_geometry")):
                         plan = prepare_yc_plan(self.library, geometry)
                         if struct.unpack_from("<4I", plan, 24) != struct.unpack_from(
                                 "<4I", self.ccnr_crop["plan"], 48):
                             raise RuntimeError("CCNR private YC crop differs from the JPEG size plan")
                         self.write(current + 0x90, geometry, plan[:24])
+                        self.rows[-1]["candidate_ccnr_yc_geometry"] = list(struct.unpack("<12H", plan[:24]))
                         self.ccnr_crop["yc_geometry"] = plan[:24]
+                if pc == 0x636B87C2:
+                    current = self.remote.read_reg(5)
+                    self.rows[-1]["ccnr_scaler_q12"] = list(struct.unpack("<6i", self.memory(current + 0x294, 24)))
+                if pc in (0x639FF31C, 0x639FEEB0):
+                    ready = pc == 0x639FF31C
+                    request = self.memory(registers[0], 0x74 if ready else 0x150)
+                    self.rows[-1]["tanz_input"] = {
+                        "stage": "ready" if ready else "encode",
+                        "geometry": list(struct.unpack_from("<11I", request)),
+                        "format": list(struct.unpack_from("<2I", request, 0x44 if ready else 0x10C)),
+                        "frame": list(struct.unpack_from("<2I", request, 0x3C if ready else 0xA0))}
+                if pc == 0x63A1A4CC and self.rows[-1]["lr"] == 0x63A19C43:
+                    request = self.memory(registers[1], 0x68)
+                    self.rows[-1]["strip_transfer"] = {
+                        "input": list(struct.unpack_from("<12I", request)),
+                        "output": list(struct.unpack_from("<12I", request, 0x30)),
+                        "modes": list(struct.unpack_from("<2I", request, 0x60))}
+                if pc in (0x636B95A4, 0x636B9118):
+                    self.rows[-1]["ccnr_wait_error"] = struct.unpack("<i", struct.pack("<I", registers[0]))[0]
+                if pc == 0x636B8B9C:
+                    self.rows[-1]["ccnr_timeout"] = {
+                        "caller": hex(self.rows[-1]["lr"]),
+                        "state": list(struct.unpack("<24I", self.memory(registers[0] + 0x490, 96)))}
+                if pc == 0x636BADBC:
+                    current = self.rows[-1]["saved_registers"][0]
+                    self.rows[-1]["ccnr_end"] = {
+                        "retry_flag": self.memory(current + 0x459, 1)[0],
+                        "remaining": struct.unpack("<I", self.memory(stack + 0x14, 4))[0],
+                        "counters": list(struct.unpack("<8I", self.memory(current + 0x46C, 32)))}
+                if pc in (0x636B711A, 0x636B7310):
+                    if registers[1] != stack + 0x10:
+                        raise RuntimeError("Unexpected CCNR resize request location")
+                    request = self.memory(registers[1], 0x124)
+                    self.rows[-1]["ccnr_resize"] = {
+                        "stage": "main" if pc == 0x636B711A else "preview",
+                        "input": list(struct.unpack_from("<10H", request, 0x4C)),
+                        "output": list(struct.unpack_from("<10H", request, 0xB8)),
+                        "output_extent": list(struct.unpack_from("<2I", request, 0x74)),
+                        "scale_phase_q12": list(struct.unpack_from("<4i", request, 0xDC)),
+                        "dimensions": list(struct.unpack_from("<4H", request, 0x110))}
                 if pc == 0x63C58E2A:
                     self.rows[-1]["api_object"] = self.memory(self.remote.read_reg(4), 0x380).hex()
                 if pc in (0x63C5DAC2, 0x63C5DB80):
@@ -992,7 +1493,13 @@ class GeometryObserver:
                     if self.crop_preview and self.ccnr_crop and pc == 0x63C6178A:
                         geometry = struct.unpack_from("<12H", attribute, 0x14)
                         self.rows[-1]["producer_preview_geometry"] = list(geometry)
-                        plan = prepare_yc_plan(self.library, attribute[0x14:0x2C])
+                        if self.native_window:
+                            self.ccnr_crop["preview_extent"] = native_preview_source(
+                                self.rows, geometry, self.native_wide)
+                            plan = attribute[0x14:0x2C]
+                        else:
+                            plan = prepare_yc_plan(self.library, attribute[0x14:0x2C])
+                        self.rows[-1]["candidate_preview_geometry"] = list(struct.unpack("<12H", plan[:24]))
                         self.ccnr_crop["preview_plan"] = plan
                 if pc == 0x636BD82A:
                     self.rows[-1]["preview_open_object"] = self.memory(registers[0], 0xB8).hex()
@@ -1010,7 +1517,13 @@ class GeometryObserver:
                         pointer = registers[1]
                         source = self.memory(pointer + 0x4C, 20)
                         plan = self.ccnr_crop["preview_plan"]
-                        self.write(pointer + 0x4C, source, plan[4:24])
+                        if self.native_window:
+                            extent = list(struct.unpack("<2I", self.memory(pointer + 8, 8)))
+                            if source != plan[4:24] or extent != self.ccnr_crop["preview_extent"]:
+                                raise RuntimeError("Private resize source is not the observed CCNR output")
+                            self.rows[-1]["full_preview_resampled"] = True
+                        else:
+                            self.write(pointer + 0x4C, source, plan[4:24])
                         target = self.memory(pointer + 0xC4, 20)
                         packed = struct.pack("<10H", width, height, 0, 0, width, height, 0, 0, width, height)
                         self.write(pointer + 0xC4, target, packed)
@@ -1206,16 +1719,31 @@ def run(args):
         raise ValueError("Choose a new report directory")
     args.out_dir.mkdir(parents=True)
     breakpoints = BREAKPOINTS + (RESOURCE_BREAKPOINTS if args.trace_resources else ())
+    if args.trace_strips:
+        breakpoints += STRIP_BREAKPOINTS
+    if args.trace_capture_lifecycle:
+        breakpoints += tuple(CAPTURE_STAGES)
     report = {"mode": "qemu-private-crop-experiment" if args.crop else "qemu-stock-observation",
               "camera_accessed": False, "deployable": False, "sensor_pixels": False,
+              "native_wide": args.native_wide, "crop_preview": args.crop_preview,
+              "native_window": args.native_window, "height_only_control": args.height_only,
+              "repeat_crop": args.repeat_crop,
               "native_preview_memory": args.native_preview_memory,
               "user_resource_probe_requested": args.probe_user_resources,
               "user_preview_memory": args.user_preview_memory,
               "priming_capture_requested": args.prime_capture or args.user_preview_memory,
               "codec_trace_requested": args.trace_codec,
+              "strip_trace_requested": args.trace_strips,
+              "capture_lifecycle_requested": args.trace_capture_lifecycle,
+              "keep_priming_card": args.keep_priming_card,
               "bionz_commit": commit, "breakpoints": [hex(address) for address in breakpoints]}
     packaged.DEFAULT_ULOGIO = args.data_dir / "ulogio.bin"
     try:
+        qemu_root = Path(os.environ.get("A6400_QEMU_DIR", packaged.DEFAULT_QEMU_DIR))
+        for name, path in (("qemu_binary", qemu_root / "build/qemu-system-arm"),
+                           ("qemu_sa_model", qemu_root / "hw/misc/cxd90014_sa.c"),
+                           ("fixture", Path(__file__))):
+            report[name + "_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
         with tempfile.TemporaryDirectory(prefix="photo-scope-qemu-") as temporary:
             scratch = Path(temporary)
             library_path = scratch / "photo_scope.so"
@@ -1231,7 +1759,7 @@ def run(args):
             packaged.create_sdhc_fat32_image(sd, size_gib=4)
             exported = scratch / "exported"
             before = scratch / "before"
-            before.mkdir()
+            middle = scratch / "middle"
             remote = None
             observer = None
             codec_log = scratch / "codec.log"
@@ -1239,6 +1767,8 @@ def run(args):
                 with packaged.PackagedSession(scratch / "run", args.data_dir, sd_image=sd,
                                                timeout_s=120) as session:
                     def sample_uptime():
+                        if observer and observer.errors:
+                            raise RuntimeError(observer.errors[0])
                         for attempt in range(3):
                             text = session.sh("cat /proc/uptime")
                             try:
@@ -1249,15 +1779,7 @@ def run(args):
                                 time.sleep(0.5)
 
                     def wait_guest(seconds):
-                        start = sample_uptime()
-                        deadline = time.monotonic() + 90
-                        while time.monotonic() < deadline:
-                            if observer and observer.errors:
-                                raise RuntimeError(observer.errors[0])
-                            if sample_uptime() >= start + seconds:
-                                return
-                            time.sleep(0.5)
-                        raise TimeoutError("QEMU guest clock did not advance")
+                        wait_guest_clock(sample_uptime, seconds)
 
                     report["boot"] = session.wait_liveview(120)
                     print("QEMU liveview ready", flush=True)
@@ -1282,6 +1804,13 @@ def run(args):
                                     "type": "qcode", "data": rear_panel.KEYS[name]}], **{"hold-time": 120})
                                 wait_guest(settle + 0.5)
                                 menu_steps.append({"key": name, **snapshot(f"menu-{len(menu_steps)}-{name}")})
+                            if args.native_wide:
+                                for index, name in enumerate(("menu", "exposure", "exposure", "exposure",
+                                                              "center", "exposure", "center", "menu")):
+                                    session.qmp.command("send-key", keys=[{
+                                        "type": "qcode", "data": rear_panel.KEYS[name]}], **{"hold-time": 120})
+                                    wait_guest(3)
+                                    menu_steps.append({"key": name, **snapshot(f"native-wide-{index}-{name}")})
                         finally:
                             report["menu_steps"] = menu_steps
 
@@ -1310,7 +1839,8 @@ def run(args):
                     if not report["gdb_stop"] or not report["gdb_stop"].startswith(("S", "T")):
                         raise RuntimeError("QEMU did not stop before installing observation breakpoints")
                     report["gdb_threads"] = remote.threads()
-                    library_breakpoints = library_locations(maps_text, args.firmware_root)
+                    library_breakpoints = library_locations(maps_text, args.firmware_root, args.trace_strips,
+                                                             args.trace_capture_lifecycle)
                     report["library_breakpoints"] = {hex(address): entry for address, entry
                                                      in library_breakpoints.items()}
                     allocator = preview_allocator(maps_text, args.firmware_root) if args.crop_preview else None
@@ -1384,6 +1914,38 @@ def run(args):
                         if observer.errors:
                             raise RuntimeError(observer.errors[0])
 
+                    def observe_next_shot():
+                        stop = remote.interrupt()
+                        if not stop or not stop.startswith(("S", "T")):
+                            raise RuntimeError("Could not pause the guest before observing the next shot")
+                        for address in (*breakpoints, *library_breakpoints):
+                            if not remote.insert_breakpoint(address, kind=2):
+                                raise RuntimeError("Could not observe the next shot")
+
+                    def check_shot(shot, previous, root):
+                        check_prior_media(previous, root)
+                        shot["jpegs"] = {str(path.relative_to(root)): inspect_jpeg(path)
+                                         for path in root.rglob("*.JPG")
+                                         if not (previous / path.relative_to(root)).is_file()}
+                        if args.raw_jpeg:
+                            shot["raw"] = verify_arw(previous, root)
+                            inspect_raw_pair(root, shot["raw"], shot["jpegs"],
+                                             report.get("priming_capture", {}).get("raw"))
+                        shot["checks"] = capture_checks(shot["jpegs"], shot.get("raw"), shot["observations"],
+                                                       args.crop, args.crop_preview, synthetic_preview=True,
+                                                       native_wide=args.native_wide)
+                        if args.trace_capture_lifecycle:
+                            shot["capture_lifecycle"] = audit_capture_lifecycle(shot, args.native_wide)
+                        if args.trace_strips:
+                            shot["strip_chain"] = audit_strip_chain(shot["observations"], args.native_wide, args.crop)
+                        if args.native_window or args.trace_strips:
+                            shot["scaler"] = check_native_scaler(shot["observations"], args.native_wide,
+                                                                 args.crop, args.height_only)
+                            shot["preview_strips"] = preview_strip_coverage(shot["observations"], args.native_wide)
+                            if args.crop_preview and not any(row.get("full_preview_resampled")
+                                                             for row in shot["observations"]):
+                                raise ValueError("Private preview did not use the full CCNR output")
+
                     user_resource = None
                     if args.prime_capture or args.user_preview_memory:
                         # Obtain a proven user-mode caller with a stock priming capture. Keep its
@@ -1393,7 +1955,9 @@ def run(args):
                         observer = GeometryObserver(remote, library, False, priming_dir,
                                                     library_breakpoints, trace_resources=args.trace_resources,
                                                     user_allocator=user_allocator if args.user_preview_memory else None,
-                                                    user_preview_memory=args.user_preview_memory)
+                                                    user_preview_memory=args.user_preview_memory,
+                                                    trace_strips=args.trace_strips,
+                                                    trace_capture_lifecycle=args.trace_capture_lifecycle)
                         capture_once("priming-")
                         user_resource = observer.user_resource
                         report["priming_capture"] = {"observations": observer.rows,
@@ -1405,43 +1969,71 @@ def run(args):
                         if args.user_preview_memory and (not user_resource or
                                 not user_resource["allocated"] or user_resource["released"]):
                             raise RuntimeError("Stock priming capture did not retain its user DMM lease")
-                        session.eject_sd()
+                        if not args.keep_priming_card:
+                            session.eject_sd()
                         report["priming_capture"]["files"] = packaged.export_sd_tree(sd, before)
                         report["priming_capture"]["jpegs"] = {
                             str(path.relative_to(before)): inspect_jpeg(path) for path in before.rglob("*.JPG")}
-                        if not report["priming_capture"]["jpegs"] or any(
-                                image["frame_sizes"] != [[6000, 4000], [1616, 1080]]
-                                for image in report["priming_capture"]["jpegs"].values()):
-                            raise RuntimeError("Priming JPEG did not preserve the stock image and preview")
-                        report["priming_capture"]["checks"] = capture_checks(
-                            report["priming_capture"]["jpegs"], None, observer.rows, False,
-                            synthetic_preview=True)
+                        priming = report["priming_capture"]
+                        if args.raw_jpeg:
+                            empty = scratch / "empty"
+                            empty.mkdir()
+                            priming["raw"] = verify_arw(empty, before)
+                            inspect_raw_pair(before, priming["raw"], priming["jpegs"])
+                        priming["checks"] = capture_checks(priming["jpegs"], priming.get("raw"), observer.rows,
+                                                          False, synthetic_preview=True, native_wide=args.native_wide)
+                        if args.trace_capture_lifecycle:
+                            priming["capture_lifecycle"] = audit_capture_lifecycle(priming, args.native_wide)
+                        if args.trace_strips:
+                            priming["strip_chain"] = audit_strip_chain(observer.rows, args.native_wide, False)
+                        if args.native_window or args.trace_strips:
+                            priming["scaler"] = check_native_scaler(observer.rows, args.native_wide, False)
+                            priming["preview_strips"] = preview_strip_coverage(observer.rows, args.native_wide)
                         for path in before.rglob("*"):
                             if path.is_file() and path.suffix.upper() in (".JPG", ".ARW"):
                                 destination = args.out_dir / "priming" / path.relative_to(before)
                                 destination.parent.mkdir(parents=True, exist_ok=True)
                                 shutil.copyfile(path, destination)
-                        if not session.insert_sd():
+                        if not args.keep_priming_card and not session.insert_sd():
                             raise RuntimeError("QEMU virtual SD did not remount after priming")
                         wait_guest(12)
                         report["before_shutter"] = snapshot("before_test_shutter")
                         report["sequencer_before"] = session.read_sequencer()
                         report["uptime_before"] = session.sh("cat /proc/uptime")
-                        stop = remote.interrupt()
-                        if not stop or not stop.startswith(("S", "T")):
-                            raise RuntimeError("Could not pause the primed guest before observing the test shot")
-                        for address in (*breakpoints, *library_breakpoints):
-                            if not remote.insert_breakpoint(address, kind=2):
-                                raise RuntimeError("Could not observe the primed test shot")
+                        observe_next_shot()
+                    else:
+                        before.mkdir()
                     if args.trace_codec:
                         session.qmp.command("human-monitor-command", **{
                             "command-line": f"logfile {codec_log}"})
                         session.qmp.command("human-monitor-command", **{"command-line": "log unimp"})
-                    observer = GeometryObserver(remote, library, args.crop, args.out_dir,
-                                                library_breakpoints, args.crop_preview, physical_read,
-                                                physical_mapping, allocator, args.trace_resources,
-                                                args.native_preview_memory, user_allocator,
-                                                args.user_preview_memory, user_resource)
+                    def test_observer(directory):
+                        return GeometryObserver(remote, library, args.crop, directory, library_breakpoints,
+                                                args.crop_preview, physical_read, physical_mapping, allocator,
+                                                args.trace_resources, args.native_preview_memory, user_allocator,
+                                                args.user_preview_memory, user_resource, args.native_wide,
+                                                args.native_window, args.height_only, args.trace_strips,
+                                                args.trace_capture_lifecycle)
+
+                    if args.repeat_crop:
+                        first_dir = args.out_dir / "first-crop"
+                        first_dir.mkdir()
+                        observer = test_observer(first_dir)
+                        capture_once("first-crop-")
+                        report["first_crop"] = {"observations": observer.rows,
+                                                "native_preview_resource": observer.preview_resource}
+                        if report.get("main_yc_timeout") or not any(
+                                "header_preview_input" in row for row in observer.rows):
+                            raise RuntimeError("First crop did not reach the JPEG writer")
+                        if args.native_preview_memory and not (observer.preview_resource and
+                                                               observer.preview_resource["released"]):
+                            raise RuntimeError("First crop did not release the native preview resource")
+                        wait_guest(4)
+                        report["between_crops"] = snapshot("between_crops")
+                        report["first_crop"]["files"] = packaged.export_sd_tree(sd, middle)
+                        check_shot(report["first_crop"], before, middle)
+                        observe_next_shot()
+                    observer = test_observer(args.out_dir)
                     capture_once()
                     session.eject_sd()
             finally:
@@ -1479,23 +2071,25 @@ def run(args):
                     destination = args.out_dir / "capture" / path.relative_to(exported)
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(path, destination)
-            report["jpegs"] = {str(path.relative_to(exported)): inspect_jpeg(path)
-                                for path in exported.rglob("*.JPG")
-                                if not (before / path.relative_to(exported)).is_file()}
             if report.get("main_yc_timeout"):
                 raise TimeoutError(f"QEMU capture did not complete within {args.timeout}s; "
                                    f"{len(observer.rows)} encoding observations")
-            if args.raw_jpeg:
-                report["raw"] = verify_arw(before, exported)
-            report["checks"] = capture_checks(report["jpegs"], report.get("raw"), observer.rows,
-                                              args.crop, args.crop_preview, synthetic_preview=True)
+
+            check_shot(report, middle if args.repeat_crop else before, exported)
+            if args.trace_strips:
+                shots = [report["first_crop"], report] if args.repeat_crop else [report]
+                chains = [shot["strip_chain"] for shot in shots]
+                if args.trace_codec:
+                    check_codec_strips(chains, report["codec_summary"])
+                report["all_strips_clean"] = all(chain["clean_single_pass"] for chain in (
+                    report["priming_capture"]["strip_chain"], *chains))
             if args.native_preview_memory and not (observer.preview_resource and
                                                     observer.preview_resource["released"]):
                 raise RuntimeError("Private preview did not finish its native DMM resource lifecycle")
             if (args.probe_user_resources or args.user_preview_memory) and not (observer.user_resource and all(
                     observer.user_resource.get(key) for key in ("allocated", "released", "reply_freed"))):
                 raise RuntimeError("User DMM probe did not complete allocation, close/free and reply release")
-            report["result"] = "captured"
+            report["result"] = "captured" if report.get("all_strips_clean", True) else "incomplete-strips"
     except Exception as error:
         report["result"] = "error"
         report["error"] = f"{type(error).__name__}: {error}"
@@ -1517,7 +2111,21 @@ def main():
     parser.add_argument("--crop", action="store_true")
     parser.add_argument("--crop-preview", action="store_true")
     parser.add_argument("--raw-jpeg", action="store_true")
+    parser.add_argument("--native-wide", action="store_true",
+                        help="Select stock L 16:9 in the guest menu and verify a stock RAW+JPEG pair first")
+    parser.add_argument("--native-window", action="store_true",
+                        help="Change the CCNR primary Q12 window, leaving full YC attributes untouched")
+    parser.add_argument("--height-only", action="store_true",
+                        help="Negative control: change output height without changing the CCNR input window")
+    parser.add_argument("--repeat-crop", action="store_true",
+                        help="Observe two individual crops without a virtual card remount between them")
     parser.add_argument("--trace-resources", action="store_true")
+    parser.add_argument("--trace-capture-lifecycle", action="store_true",
+                        help="Observe CCNR construction and writer callbacks without changing stock geometry")
+    parser.add_argument("--trace-strips", action="store_true",
+                        help="Observe stock JPEG strip driver inputs and CCNR retry boundaries")
+    parser.add_argument("--keep-priming-card", action="store_true",
+                        help="Keep the same virtual card mounted after the stock priming shot")
     parser.add_argument("--trace-codec", action="store_true",
                         help="Keep QEMU codec diagnostics for the test shot; temporary logs use /tmp")
     parser.add_argument("--native-preview-memory", action="store_true")
@@ -1530,6 +2138,21 @@ def main():
         parser.error("Run inside the existing Linux analysis container; no camera transport is supported")
     if args.crop_preview and not args.crop:
         parser.error("--crop-preview requires --crop and is an incomplete offline experiment")
+    if args.trace_capture_lifecycle and (args.crop or not args.raw_jpeg):
+        parser.error("--trace-capture-lifecycle requires stock RAW+JPEG")
+    if args.native_wide and not (args.raw_jpeg and args.prime_capture):
+        parser.error("--native-wide requires --raw-jpeg --prime-capture")
+    if args.trace_strips and not (args.raw_jpeg and args.prime_capture and (not args.crop or args.native_window)):
+        parser.error("--trace-strips requires primed RAW+JPEG with stock or native-window geometry")
+    if args.keep_priming_card and not args.trace_strips:
+        parser.error("--keep-priming-card requires --trace-strips")
+    if args.native_window and not (args.crop and args.raw_jpeg and args.prime_capture):
+        parser.error("--native-window requires --crop --raw-jpeg --prime-capture")
+    if args.height_only and (not args.native_window or not args.native_wide or args.crop_preview):
+        parser.error("--height-only requires --native-window --native-wide without --crop-preview")
+    if args.repeat_crop and (not args.native_window or args.height_only or args.user_preview_memory or
+                             args.probe_user_resources or (args.crop_preview and not args.native_preview_memory)):
+        parser.error("--repeat-crop requires --native-window and excludes diagnostic/borrowed preview resources")
     if args.native_preview_memory and not args.crop_preview:
         parser.error("--native-preview-memory requires --crop-preview")
     if args.probe_user_resources and not args.native_preview_memory:

@@ -12,6 +12,13 @@ typedef struct {
 } Huffman;
 
 typedef struct {
+    Huffman tables[2][4];
+    uint16_t ac_runs[2][2048];
+} LosslessWorkspace;
+
+_Static_assert(sizeof(LosslessWorkspace) <= PHOTO_SCOPE_239_WORKSPACE_BYTES, "JPEG workspace overflow");
+
+typedef struct {
     const uint8_t *data;
     uint32_t size, position;
     uint32_t bits, available, consumed;
@@ -200,7 +207,7 @@ static int32_t extend_value(uint32_t value, uint32_t count) {
  * carries their total coefficient advance, consumed bits and optional EOB.
  * Near a block boundary the ordinary one-symbol decoder remains authoritative.
  */
-static void build_ac_runs(const Huffman *table, uint32_t runs[2048]) {
+static void build_ac_runs(const Huffman *table, uint16_t runs[2048]) {
     for (uint32_t prefix = 0; prefix < 2048u; ++prefix) {
         uint32_t used = 0, advance = 0, end = 0;
         while (used < 11u && !end) {
@@ -221,12 +228,12 @@ static void build_ac_runs(const Huffman *table, uint32_t runs[2048]) {
             }
             if (!matched) break;
         }
-        runs[prefix] = used | advance << 5u | end << 13u;
+        runs[prefix] = (uint16_t)(used | advance << 5u | end << 13u);
     }
 }
 
 static inline __attribute__((always_inline)) void scan_ac_block(Reader *reader, const Huffman *ac,
-                                                               const uint32_t runs[2048]) {
+                                                               const uint16_t runs[2048]) {
     uint32_t coefficient = 1;
     while (reader->valid && coefficient < 64u) {
         fill_bits(reader, 24u);
@@ -259,7 +266,7 @@ static inline __attribute__((always_inline)) void scan_ac_block(Reader *reader, 
 
 static void rewrite_block(Reader *reader, Writer *writer, Component *component,
                           const Huffman *dc, const Huffman *ac, int keep,
-                          Reader *copy_start, const uint32_t runs[2048]) {
+                          Reader *copy_start, const uint16_t runs[2048]) {
     Reader dc_start = *reader;
     uint32_t category = read_symbol(reader, dc);
     if (category > 11u) {
@@ -324,18 +331,17 @@ static int lossless(const uint8_t *source, uint32_t source_bytes,
                              uint32_t header_bytes, uint8_t *output,
                              uint32_t capacity, uint32_t height_alignment,
                              PhotoScope239LosslessResult *result,
-                             PhotoScope239LosslessPlan *plan) {
+                             PhotoScope239LosslessPlan *plan, LosslessWorkspace *workspace) {
     if (!source || (!output && !plan) || !result || source_bytes < 16u ||
         (header_bytes != 0 && header_bytes != 0xA4u) || header_bytes >= source_bytes ||
         (output && !disjoint(source, source_bytes, output, capacity)) ||
         !disjoint(result, sizeof(*result), source, source_bytes) ||
         (output && !disjoint(result, sizeof(*result), output, capacity))) return 0;
 
-    Huffman tables[2][4];
-    uint32_t ac_runs[2][2048];
+    Huffman (*tables)[4] = workspace->tables;
     Component components[3];
     volatile uint8_t *clear_tables = (volatile uint8_t *)tables;
-    for (uint32_t index = 0; index < sizeof(tables); ++index) clear_tables[index] = 0;
+    for (uint32_t index = 0; index < sizeof(workspace->tables); ++index) clear_tables[index] = 0;
     volatile uint8_t *clear_components = (volatile uint8_t *)components;
     for (uint32_t index = 0; index < sizeof(components); ++index) clear_components[index] = 0;
     uint32_t component_count = 0, width = 0, height = 0, max_h = 0, max_v = 0;
@@ -409,7 +415,7 @@ static int lossless(const uint8_t *source, uint32_t source_bytes,
     if (plan && (restart || !crop.y)) return 0;
     if (!restart) {
         for (uint32_t index = 0; index < 2u; ++index)
-            if (tables[1][index].count) build_ac_runs(&tables[1][index], ac_runs[index]);
+            if (tables[1][index].count) build_ac_runs(&tables[1][index], workspace->ac_runs[index]);
     }
     if (output) {
         for (uint32_t index = 0; index < scan_offset; ++index) output[index] = source[index];
@@ -459,7 +465,7 @@ static int lossless(const uint8_t *source, uint32_t source_bytes,
                     rewrite_block(&reader, &writer, component,
                                   &tables[0][component->dc_table], &tables[1][component->ac_table], keep,
                                   restart ? (Reader *)0 : &copy_start,
-                                  component->ac_table < 2u ? ac_runs[component->ac_table] : (const uint32_t *)0);
+                                  component->ac_table < 2u ? workspace->ac_runs[component->ac_table] : (const uint16_t *)0);
                     if (!reader.valid || !writer.valid) return 0;
                 }
             }
@@ -491,19 +497,31 @@ int photo_scope_239_lossless(const uint8_t *source, uint32_t source_bytes,
                              uint32_t header_bytes, uint8_t *output,
                              uint32_t capacity, uint32_t height_alignment,
                              PhotoScope239LosslessResult *result) {
+    LosslessWorkspace workspace;
     return lossless(source, source_bytes, header_bytes, output, capacity,
-                     height_alignment, result, (PhotoScope239LosslessPlan *)0);
+                     height_alignment, result, (PhotoScope239LosslessPlan *)0, &workspace);
 }
 
 int photo_scope_239_lossless_prepare(const uint8_t *source, uint32_t source_bytes,
                                      uint32_t header_bytes, uint32_t height_alignment,
                                      PhotoScope239LosslessPlan *plan) {
-    if (!plan || !disjoint(plan, sizeof(*plan), source, source_bytes)) return 0;
+    LosslessWorkspace workspace;
+    return photo_scope_239_prepare_with_workspace(source, source_bytes, header_bytes, height_alignment,
+                                                  plan, &workspace);
+}
+
+int photo_scope_239_prepare_with_workspace(const uint8_t *source, uint32_t source_bytes,
+                                           uint32_t header_bytes, uint32_t height_alignment,
+                                           PhotoScope239LosslessPlan *plan, void *workspace) {
+    if (!plan || !workspace || (uintptr_t)workspace % _Alignof(LosslessWorkspace) ||
+        !disjoint(plan, sizeof(*plan), source, source_bytes) ||
+        !disjoint(workspace, sizeof(LosslessWorkspace), source, source_bytes) ||
+        !disjoint(workspace, sizeof(LosslessWorkspace), plan, sizeof(*plan))) return 0;
     PhotoScope239LosslessPlan prepared;
     volatile uint8_t *clear = (volatile uint8_t *)&prepared;
     for (uint32_t index = 0; index < sizeof(prepared); ++index) clear[index] = 0;
     if (!lossless(source, source_bytes, header_bytes, (uint8_t *)0, source_bytes,
-                   height_alignment, &prepared.result, &prepared)) return 0;
+                   height_alignment, &prepared.result, &prepared, workspace)) return 0;
     volatile uint8_t *destination = (volatile uint8_t *)plan;
     const uint8_t *bytes = (const uint8_t *)&prepared;
     for (uint32_t index = 0; index < sizeof(prepared); ++index) destination[index] = bytes[index];

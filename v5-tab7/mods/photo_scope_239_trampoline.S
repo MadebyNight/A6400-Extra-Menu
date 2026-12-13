@@ -2,6 +2,7 @@
 .thumb
 .section .text
 
+#ifndef PHOTO_GUIDES_ONLY
 /* Header helper arguments include stack values. Preserve them and every argument
  * register while the crop runs. The original prologue is replayed verbatim.
  */
@@ -34,6 +35,7 @@ photo_scope_239_original_header:
     mov r5, r1
     ldr.w pc, [pc, #0]
     .word 0x075c14b1
+#endif
 
 .balign 4
 .global photo_scope_239_original_grid

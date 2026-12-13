@@ -20,6 +20,12 @@ typedef struct {
     uint32_t operation[4][8];
 } PhotoScope239LosslessPlan;
 
+#define PHOTO_SCOPE_239_WORKSPACE_BYTES 0x7000u
+
+int photo_scope_239_prepare_with_workspace(const uint8_t *source, uint32_t source_bytes,
+                                           uint32_t header_bytes, uint32_t height_alignment,
+                                           PhotoScope239LosslessPlan *plan, void *workspace);
+
 int photo_scope_239_lossless_prepare(const uint8_t *source, uint32_t source_bytes,
                                      uint32_t header_bytes, uint32_t height_alignment,
                                      PhotoScope239LosslessPlan *plan);

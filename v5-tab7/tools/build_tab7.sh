@@ -15,6 +15,14 @@ MODS_SRC="$V5_ROOT/mods"
 OUT="${OUT_DIR:-$V5_ROOT/build}"
 MLV2_OUT="$OUT/mlv2"
 PY="${PY:-python3}"
+diagnostic=''
+if (( $# )); then
+    if [[ $# != 2 || $1 != --photo-diagnostic || ! ${2:-} =~ ^(guides|parse|trace|copy)$ || -z ${OUT_DIR:-} || -e $OUT ]]; then
+        echo 'Use --photo-diagnostic guides|parse|trace|copy with a new OUT_DIR' >&2
+        exit 2
+    fi
+    diagnostic=$2
+fi
 
 if command -v zig >/dev/null 2>&1; then
     zig_cc() { zig cc "$@"; }
@@ -74,6 +82,66 @@ common=(-target thumb-linux-gnueabi -mcpu=cortex_a5-neon -mfpu=vfpv3-d16 -mfloat
         -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables -fomit-frame-pointer
         -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-command-line-argument)
 
+build_photo() {
+    local source target=PhotoScope239.mod label=超宽幅 bss=8192
+    local -a sources=(photo_scope_239 photo_scope_239_lossless photo_scope_239_geometry photo_scope_239_guides)
+    local -a options=() objects=() link=(--no-gc-sections)
+    local -a header=(--hook '0x075c14a4:2de9f04f83b0044602af0d46:photo_scope_239_header')
+    if [[ -n $diagnostic ]]; then
+        target="PhotoScope239.$diagnostic.smod-test"
+        label='照片 2.39:1'
+        options=(-ffunction-sections -fdata-sections -fstack-usage -Wno-unused-function)
+        link=(--gc-sections -u photo_scope_239_on -u photo_scope_239_off -u photo_scope_239_grid -u photo_scope_239_grid_delete)
+        case $diagnostic in
+            guides) options+=(-DPHOTO_GUIDES_ONLY); sources=(photo_scope_239 photo_scope_239_guides); header=(); bss=4096 ;;
+            copy)
+                options+=(-DPHOTO_GUIDES_ONLY -DPHOTO_AFTER_COMMIT -fno-jump-tables)
+                sources=(photo_scope_239 photo_scope_239_guides)
+                bss=4096
+                header=(--hook '0x079dfe9a:b0b582b000af044608463a60:scope_start'
+                        --reloc-allowlist "$MODS_SRC/photo_scope_239_copy_reloc.json"
+                        --hook '0x075dc43a:0721054620462a46fcf7e3fd:scope_open_result'
+                        --hook '0x075dc462:0821044628462246fcf7cffd:scope_close_result'
+                        --hook '0x0755794c:d4f8c804d6f8f815b7f31efc:scope_record_result'
+                        --hook '0x079bd1a4:2de9f0410d4600af04464049:scope_write_result'
+                        --hook '0x079bb770:2de9f041044600af88462549:scope_flush_result'
+                        --hook '0x04cf5ac8:2de9f04f0e46a24989b00546:scope_unmount'
+                        --hook '0x15b90188:f8b500f5ae363f4b00f57844:scope_menu_delete')
+                zig_cc "${common[@]}" "${options[@]}" -fpie -fvisibility=hidden -c "$MODS_SRC/photo_scope_239_after.S" -o "$OUT/after.o"
+                zig_cc "${common[@]}" "${options[@]}" -Xclang -target-feature -Xclang -neon -fpie -fvisibility=hidden -c "$V5_ROOT/../integration/tools/photo_scope_239_picture.c" -o "$OUT/picture.o"
+                zig_cc "${common[@]}" "${options[@]}" -Xclang -target-feature -Xclang -neon -fpie -fvisibility=hidden -c "$V5_ROOT/../integration/tools/photo_scope_239_preview.c" -o "$OUT/preview.o"
+                check_relocs_and_syms "$OUT/after.o"
+                check_relocs_and_syms "$OUT/picture.o"
+                check_relocs_and_syms "$OUT/preview.o"
+                objects+=("$OUT/after.o" "$OUT/picture.o" "$OUT/preview.o")
+                link+=(-u scope_start)
+                ;;
+            parse) options+=(-DPHOTO_PARSE_ONLY); link+=(-u photo_scope_239_header); bss=4096 ;;
+            trace) options+=(-DPHOTO_TRACE_ONCE); link+=(-u photo_scope_239_header) ;;
+        esac
+    fi
+    for source in "${sources[@]}"; do
+        zig_cc "${common[@]}" "${options[@]}" -Xclang -target-feature -Xclang -neon -fpie -fvisibility=hidden -I"$MODS_SRC" -c "$MODS_SRC/$source.c" -o "$OUT/$source.o"
+        check_relocs_and_syms "$OUT/$source.o"
+        objects+=("$OUT/$source.o")
+    done
+    zig_cc "${common[@]}" "${options[@]}" -fpie -fvisibility=hidden -I"$MODS_SRC" -c "$MODS_SRC/photo_scope_239_trampoline.S" -o "$OUT/photo_scope_239_trampoline.o"
+    check_relocs_and_syms "$OUT/photo_scope_239_trampoline.o"
+    zig_ld --build-id=none "${link[@]}" -T "$MLV2_SRC/mod_v2.ld" "${objects[@]}" "$OUT/photo_scope_239_trampoline.o" -o "$OUT/photo_scope_239.elf"
+    check_elf_syms "$OUT/photo_scope_239.elf"
+    "$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/photo_scope_239.elf" --name "$label" \
+        --on photo_scope_239_on --off photo_scope_239_off --bss "$bss" "${header[@]}" \
+        --hook "0x15ad5058:90b599b002af0446002107f12c00:photo_scope_239_grid" \
+        --hook "0x15ac0f4a:13f009fa284678f4c2e92046:photo_scope_239_grid_delete" \
+        --reloc-layout "$MLV2_SRC/reference_layout_ilce6400.txt" \
+        --out "$OUT/$target" > "$OUT/photo_scope_239_pack.json"
+}
+
+if [[ -n $diagnostic ]]; then
+    build_photo
+    if [[ $diagnostic != copy ]]; then exit 0; fi
+fi
+
 # 1. Build mlv2 core, shims, mlv2.req & mlv2_guard_compact.elf
 RELOC_SHIM="0x05663800u"
 RELOC_VIEW="0x155f6000u"
@@ -90,7 +158,9 @@ zig_cc "${common[@]}" -fno-pic -DMLV2_SHIM_ADDR="$RELOC_SHIM" -DMLV2_VIEW_BASE="
 zig_ld --build-id=none --no-gc-sections -T "$MLV2_OUT/shim-reloc.ld" \
     "$MLV2_OUT/shim-reloc.o" "$MLV2_OUT/mlv2_trampoline-reloc.o" -o "$MLV2_OUT/shim-reloc.elf"
 
-zig_cc "${common[@]}" -fpie -fvisibility=hidden -I"$MODS_SRC" -I"$MLV2_SRC" -c "$MLV2_SRC/core_qemu.c" -o "$MLV2_OUT/core.o"
+core_options=()
+if [[ $diagnostic == copy ]]; then core_options+=(-DMLV2_PHOTO_ALBUM); fi
+zig_cc "${common[@]}" "${core_options[@]}" -fpie -fvisibility=hidden -I"$MODS_SRC" -I"$MLV2_SRC" -c "$MLV2_SRC/core_qemu.c" -o "$MLV2_OUT/core.o"
 check_relocs_and_syms "$MLV2_OUT/core.o"
 zig_ld --build-id=none --no-gc-sections -T "$MLV2_SRC/core.ld" "$MLV2_OUT/core.o" -o "$MLV2_OUT/core.elf"
 check_elf_syms "$MLV2_OUT/core.elf"
@@ -99,6 +169,13 @@ check_elf_syms "$MLV2_OUT/core.elf"
 zig_cc -target arm-linux-musleabi -static -Os -s -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -Wall -Wextra -Werror -mcpu=cortex_a5-neon -mfpu=vfpv3-d16 -mfloat-abi=softfp \
     "$MLV2_SRC/mlv2_guard.c" -o "$MLV2_OUT/mlv2_guard_compact.elf"
+
+if [[ $diagnostic == copy ]]; then
+    mkdir "$OUT/loader"
+    cp "$MLV2_OUT/core.bin" "$MLV2_OUT/mlv2.req" "$OUT/loader/"
+    cp "$MLV2_OUT/mlv2_guard_compact.elf" "$OUT/loader/mlv2_guard_arm"
+    exit 0
+fi
 
 # 2. Generate SD LUT packs & Chinese '模組' tab icon RLE
 "$PY" "$TOOLS_DIR/gen_data.py" --packs-only --pack-dir "$OUT/lut_packs"
@@ -284,24 +361,7 @@ check_elf_syms "$OUT/cine422.elf"
     --out "$OUT/Cine422.mod" > "$OUT/cine422_pack.json"
 
 # PhotoScope239.mod (2019 FW 2.00, default OFF, lossless JPEG crop)
-for source in photo_scope_239 photo_scope_239_lossless photo_scope_239_geometry photo_scope_239_guides; do
-    zig_cc "${common[@]}" -Xclang -target-feature -Xclang -neon -fpie -fvisibility=hidden -I"$MODS_SRC" -c "$MODS_SRC/$source.c" -o "$OUT/$source.o"
-    check_relocs_and_syms "$OUT/$source.o"
-done
-zig_cc "${common[@]}" -fpie -fvisibility=hidden -I"$MODS_SRC" -c "$MODS_SRC/photo_scope_239_trampoline.S" -o "$OUT/photo_scope_239_trampoline.o"
-check_relocs_and_syms "$OUT/photo_scope_239_trampoline.o"
-zig_ld --build-id=none --no-gc-sections -T "$MLV2_SRC/mod_v2.ld" \
-    "$OUT/photo_scope_239.o" "$OUT/photo_scope_239_lossless.o" \
-    "$OUT/photo_scope_239_geometry.o" "$OUT/photo_scope_239_guides.o" \
-    "$OUT/photo_scope_239_trampoline.o" -o "$OUT/photo_scope_239.elf"
-check_elf_syms "$OUT/photo_scope_239.elf"
-"$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/photo_scope_239.elf" --name "超宽幅" \
-    --on photo_scope_239_on --off photo_scope_239_off --bss 8192 \
-    --hook "0x075c14a4:2de9f04f83b0044602af0d46:photo_scope_239_header" \
-    --hook "0x15ad5058:90b599b002af0446002107f12c00:photo_scope_239_grid" \
-    --hook "0x15ac0f4a:13f009fa284678f4c2e92046:photo_scope_239_grid_delete" \
-    --reloc-layout "$MLV2_SRC/reference_layout_ilce6400.txt" \
-    --out "$OUT/PhotoScope239.mod" > "$OUT/photo_scope_239_pack.json"
+build_photo
 
 # MovieScope235.mod (2019 FW 2.00, saved display mode, initially OFF)
 for source in movie_scope_235.c movie_scope_235_trampoline.S; do

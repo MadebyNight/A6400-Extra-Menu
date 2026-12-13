@@ -22,7 +22,15 @@
 #include "mods_tab_look_layout.h"
 
 #define CTX_MAGIC    0x58544332u  /* "2CTX" */
+#ifdef MLV2_PHOTO_ALBUM
+#define CTX_VERSION  0x2390002u
+#define CORE_HOOKS 10u
+#define ALBUM_VIEW (-2)
+#define ALBUM_ROW (-32767)
+#else
 #define CTX_VERSION  6u
+#define CORE_HOOKS SMOD_MAX_HOOKS
+#endif
 #define MAX_MODS     16u
 #define MAX_PAGES    3u
 #define MAX_FOLDERS  4u
@@ -61,7 +69,7 @@ typedef struct {
     uint32_t state_addr;   /* v1 only */
     uint32_t on_off, off_off;
     uint32_t data_off;     /* file offset of the code bytes */
-    Hook     hooks[SMOD_MAX_HOOKS];
+    Hook     hooks[CORE_HOOKS];
     uint8_t  sub_count, sub_bss_off, sub_pad[2];
     uint8_t  sub_vals[SMOD_SUBMENU_MAX_ITEMS];
     uint32_t sub_cfg_off;
@@ -639,7 +647,7 @@ static int parse_mod(const char *path, Mod *m) {
             ml_memcpy(m->hooks[i].patch, hk.hook_bytes, SMOD_MAX_PATCH);
         }
         m->data_off = 68u + m->hook_count * 40u;
-    } else if (ok && h2->magic == SMOD_MAGIC && h2->version == 2u && h2->hook_count <= SMOD_MAX_HOOKS &&
+    } else if (ok && h2->magic == SMOD_MAGIC && h2->version == 2u && h2->hook_count <= CORE_HOOKS &&
                h2->code_size && !(h2->code_size & 3u) && h2->code_size <= 1024u * 1024u &&
                h2->bss_size <= 1024u * 1024u - h2->code_size &&
                (!h2->on_off || ((h2->on_off & 1u) && h2->on_off < h2->code_size)) &&
@@ -751,6 +759,12 @@ static void scan_mods_in(Ctx *c, const char *dir, const char *folder) {
 static void scan_dir(Ctx *c, const char *dir) { scan_mods_in(c, dir, 0); }
 
 /* Rescan every folder and merge: enabled mods always stay; disabled ones follow the files. */
+static int keep_hooks_when_off(const Mod *m);
+
+static int resident_off(const Mod *mod) {
+    return mod->kind == KIND_V2 && mod->addr && mod->off_called && keep_hooks_when_off(mod);
+}
+
 static void rescan(Ctx *c) {
     /* Folders in priority order, NUL-separated (built at run time; no pointer table). */
     const char *dirs = "/mnt/mmca1/mods\0/media/mmca1/mods\0/mnt/sd/mods\0/tmp_bt/mods\0";
@@ -771,11 +785,16 @@ static void rescan(Ctx *c) {
     /* Pass 1: enabled mods stay, refreshed with presence / staleness. */
     for (uint32_t i = 0; i < c->mod_count; i++) {
         Mod *m = &c->mods[i];
-        if (!m->enabled) continue;
+        if (!m->enabled && !resident_off(m)) continue;
         m->present = 0;
         m->stale = 0;
         for (uint32_t j = 0; j < c->scan_count; j++)
-            if (!ml_strcmp(out[j].path, m->path)) { m->present = 1; m->stale = out[j].fnv != m->fnv; out[j].present = 2; }
+            if (!ml_strcmp(out[j].path, m->path)) {
+                m->present = 1;
+                m->stale = out[j].fnv != m->fnv || out[j].code_size != m->code_size ||
+                           out[j].extra_size != m->extra_size || out[j].invalid;
+                out[j].present = 2;
+            }
         ml_memcpy(&keep[keep_n++], m, sizeof(Mod));
     }
     /* Pass 2: disabled entries are replaced by the current files (keeping any v2 mapping). */
@@ -823,6 +842,36 @@ static int is_popup_mod(const Mod *m) {
     return has_submenu(m) && m->sub_count == 1u;
 }
 
+#ifdef MLV2_PHOTO_ALBUM
+static int album_module(const Mod *mod) {
+    return mod->kind == KIND_V2 && mod->hook_count == CORE_HOOKS && mod->on_off && mod->off_off &&
+           mod->extra_size == 4096u && !ml_strcmp(mod->name, "照片 2.39:1");
+}
+
+static Mod *album_find(Ctx *context) {
+    for (uint32_t index = 0; index < context->mod_count; ++index)
+        if (album_module(&context->mods[index])) return &context->mods[index];
+    return 0;
+}
+
+static uint32_t album_status(const Mod *mod) {
+    return __atomic_load_n((uint32_t *)(mod->addr + mod->code_size + 16u), __ATOMIC_ACQUIRE) & 255u;
+}
+
+static int album_available(const Mod *mod) {
+    return mod && mod->enabled && !mod->invalid && !mod->stale && mod->present && mod->addr &&
+           album_status(mod) != 1u;
+}
+
+static int album_call(Ctx *context, uint32_t menu, uint32_t command) {
+    Mod *mod = album_find(context);
+    if (!mod || !mod->addr || (!mod->enabled && !resident_off(mod)) || mod->invalid ||
+        (command && !album_available(mod))) return 0;
+    uint32_t args[3] = {menu, (uint32_t)get_ui_lang(context), command};
+    return ((int (*)(int))(mod->addr + mod->on_off))((int)args);
+}
+#endif
+
 /* ---------------- menu tree ---------------- */
 static void rebuild_view(Ctx *c) {
     c->folder_count = 0;
@@ -848,11 +897,18 @@ static void rebuild_view(Ctx *c) {
         for (uint32_t i = 0; i < c->mod_count && n < MAX_MODS; i++)
             if (!ml_strcmp(c->mods[i].folder, fname)) c->view_map[n++] = (int16_t)i;
     }
+#ifdef MLV2_PHOTO_ALBUM
+    if (!c->in_folder && n < MAX_MODS && album_find(c)) c->view_map[n++] = ALBUM_ROW;
+#endif
     c->view_count = n;
 }
 
 static void build_tree(Ctx *c) {
     uint32_t n_items;
+#ifdef MLV2_PHOTO_ALBUM
+    if (c->sub_mod == ALBUM_VIEW) n_items = 2u;
+    else
+#endif
     if (c->sub_mod >= 0 && (uint32_t)c->sub_mod < c->mod_count && has_submenu(&c->mods[c->sub_mod])) {
         n_items = 2u + (uint32_t)c->mods[c->sub_mod].sub_count;
     } else {
@@ -938,6 +994,9 @@ static uint32_t core_before_set_root(uint32_t menu, uint32_t root_addr) {
         (uint32_t)root->children < 0x00100000u) return root_addr;
     Ctx *c = ctx_get();
     if (!c) return root_addr;
+#ifdef MLV2_PHOTO_ALBUM
+    if (c->sub_mod == ALBUM_VIEW) album_call(c, 0, 0);
+#endif
     if (sd_disabled(c)) {
         if (root == c->orig_root && root->children == c->root_children && c->original_children) {
             root->children = c->original_children;
@@ -1011,6 +1070,22 @@ static const char *state_text(const Mod *m, int lang) {
 }
 
 static const char *state_text_top(const Mod *m, int lang) {
+    if (resident_off(m) && (m->stale || !m->present))
+        return lang == LANG_ZH_TW ? "請重啟" : (lang == LANG_ZH_CN ? "请重启" : "Restart");
+#ifdef MLV2_PHOTO_ALBUM
+    if (album_module(m) && m->enabled && !m->invalid && !m->stale && m->present && m->addr) {
+        uint32_t status = album_status(m);
+        if (status == 1u) return lang == LANG_EN ? "Guides only" : (lang == LANG_ZH_CN ? "仅构图" : "僅構圖");
+        if (status == 2u) return lang == LANG_EN ? "Low memory" : (lang == LANG_ZH_CN ? "内存不足" : "記憶體不足");
+        if (status == 3u) return lang == LANG_EN ? "Saving" : (lang == LANG_ZH_CN ? "保存中" : "儲存中");
+        if (status == 4u) return lang == LANG_EN ? "No copy" : (lang == LANG_ZH_CN ? "未另存" : "未另存");
+        if (status == 5u) return lang == LANG_EN ? "ON / Saved" : (lang == LANG_ZH_CN ? "开启 / 已另存" : "開啟 / 已另存");
+        if (status == 6u) return lang == LANG_EN ? "Check card" : (lang == LANG_ZH_CN ? "请检查卡" : "請檢查卡");
+    }
+#endif
+    if (!m->invalid && m->addr && (m->enabled || resident_off(m)) && m->extra_size >= 2u &&
+        !ml_strcmp(m->name, "視頻寬銀幕") && *(volatile uint8_t *)(m->addr + m->code_size + 1u))
+        return lang == LANG_ZH_TW ? "未儲存" : (lang == LANG_ZH_CN ? "未保存" : "Not saved");
     if (is_popup_mod(m) && !m->invalid && (!m->enabled || m->present)) {
         uint8_t nopt = m->sub_items[0].opt_count;
         if (!m->enabled)
@@ -1071,6 +1146,19 @@ static void refresh_rows(Ctx *c, uint32_t menu, int clear_unused) {
     uint32_t page = *(volatile uint32_t *)(menu + 0x1f4u);
     if (!page) page = 1;
     uint32_t base = (page - 1u) * 6u;
+#ifdef MLV2_PHOTO_ALBUM
+    if (c->sub_mod == ALBUM_VIEW) {
+        set_text((void *)(menu + 0x5470u), lang == LANG_EN ? "2.39:1 copies" : "2.39:1 副本");
+        for (uint32_t row = 0; row < 6u; ++row) {
+            uint32_t button = menu + 0x9350u + row * 0x1118u;
+            set_text((void *)(button + 0x7c8u), row == 0u ? s_back : row == 1u ?
+                     (lang == LANG_EN ? "Previous" : (lang == LANG_ZH_CN ? "上一张" : "上一張")) : "");
+            set_text((void *)(button + 0xb60u), "");
+        }
+        album_call(c, menu, 1);
+        return;
+    }
+#endif
     if (c->sub_mod >= 0 && (uint32_t)c->sub_mod < c->mod_count && has_submenu(&c->mods[c->sub_mod])) {
         const Mod *m = &c->mods[c->sub_mod];
         uint32_t total = 2u + (uint32_t)m->sub_count;
@@ -1102,6 +1190,16 @@ static void refresh_rows(Ctx *c, uint32_t menu, int clear_unused) {
         uint32_t btn = menu + 0x9350u + r * 0x1118u, idx = base + r;
         if (idx < c->view_count) {
             int16_t v = c->view_map[idx];
+#ifdef MLV2_PHOTO_ALBUM
+            if (v == ALBUM_ROW) {
+                Mod *photo = album_find(c);
+                set_text((void *)(btn + 0x7c8u), lang == LANG_EN ? "2.39:1 copies" : "2.39:1 副本回放");
+                set_text((void *)(btn + 0xb60u), album_available(photo) ? ">" : photo && photo->enabled ?
+                         (lang == LANG_EN ? "Unavailable" : "不可用") :
+                         (lang == LANG_EN ? "Enable first" : (lang == LANG_ZH_CN ? "请先开启" : "請先開啟")));
+                continue;
+            }
+#endif
             if (v == -1) {
                 set_text((void *)(btn + 0x7c8u), s_back);
                 set_text((void *)(btn + 0xb60u), "");
@@ -1137,6 +1235,13 @@ static void core_after_refresh(uint32_t menu) {
         c->orig_root->child_count = 7;
     }
     if (!menu || *(volatile uint32_t *)(menu + 0x1f0u) != 7u) {
+#ifdef MLV2_PHOTO_ALBUM
+        if (c->sub_mod == ALBUM_VIEW) {
+            album_call(c, 0, 0);
+            c->sub_mod = -1;
+            build_tree(c);
+        }
+#endif
         if (c->sub_mod >= 0) {
             c->sub_mod = -1;
             build_tree(c);
@@ -1348,7 +1453,8 @@ static void toggle_ex(Mod *m, int on_arg) {
     if (!m->enabled) {
         if (m->invalid) return;
         if (m->stale) { m->invalid = 1; return; }
-        if (keep_hook && m->addr != 0u) {
+        if (resident_off(m)) {
+            if (!m->present) return;
             /* Hook is already permanently installed in passthrough mode; just re-enable! */
             sync_sub_config(m);
             if (!start_lifecycle(m, on_arg)) return;
@@ -1428,6 +1534,7 @@ static void reload_mod(Ctx *c, const char *name) {
     if (i >= c->mod_count || !c->mods[i].enabled) { reload_result("reload_scan", i < c->mod_count); return; }
     Mod *m = &c->mods[i], *n = &c->tmp;
     if (m->invalid) { reload_result("reload_err_state", 0); return; }
+    if (keep_hooks_when_off(m)) { reload_result("reload_restart", m->addr); return; }
     if (!parse_mod(m->path, n)) { reload_result("reload_err_file", 0); return; }
     if (n->kind != KIND_V2) { reload_result("reload_err_kind", n->kind); return; }
     n->addr = 0;
@@ -1487,14 +1594,19 @@ static void popup_apply_option(Ctx *c, uint32_t opt_idx) {
     if (c->popup_mod < 0 || (uint32_t)c->popup_mod >= c->mod_count) return;
     Mod *m = &c->mods[c->popup_mod];
     if (!is_popup_mod(m) || opt_idx >= m->sub_items[0].opt_count) return;
+    if (resident_off(m) && (m->stale || !m->present)) return;
     uint32_t off_idx = m->sub_items[0].opt_count - 1u; /* last option = 原廠預設 (disable) */
     m->sub_vals[0] = (uint8_t)opt_idx;
     if (opt_idx == off_idx) {
         if (m->enabled) toggle(m);
+        else if (resident_off(m) && !m->invalid && !ml_strcmp(m->name, "視頻寬銀幕") &&
+                 m->extra_size >= 2u && *(volatile uint8_t *)(m->addr + m->code_size + 1u) && m->off_off)
+            call_entry(m->addr + m->off_off, 0);
     } else {
         if (!m->enabled) {
             toggle(m);
-            if (m->enabled && m->kind == KIND_V2 && m->addr && m->sub_cfg_off)
+            if (m->enabled && m->kind == KIND_V2 && m->addr && m->sub_cfg_off &&
+                (m->sub_cfg_off != m->on_off || ml_strcmp(m->name, "視頻寬銀幕")))
                 call_entry(m->addr + m->sub_cfg_off, 2);
         } else if (m->kind == KIND_V2 && m->addr) {
             sync_sub_config(m);
@@ -1526,6 +1638,21 @@ static int core_before_enter(uint32_t menu, uint32_t leaf) {
     uint32_t idx = 0;
     while (idx < MAX_MODS && (uint32_t)&c->items[idx] != leaf) idx++;
     typedef void (*set_text_t)(void *, const char *);
+#ifdef MLV2_PHOTO_ALBUM
+    if (c->sub_mod == ALBUM_VIEW) {
+        if (!idx) {
+            album_call(c, menu, 0);
+            menu_switch_view(c, menu, -1, c->view_count - 1u);
+        } else if (idx == 1u) album_call(c, menu, 2);
+        return 0;
+    }
+    if (c->sub_mod == -1 && idx < c->view_count && c->view_map[idx] == ALBUM_ROW) {
+        Mod *photo = album_find(c);
+        if (album_available(photo))
+            menu_switch_view(c, menu, ALBUM_VIEW, 1u);
+        return 0;
+    }
+#endif
     if (c->sub_mod >= 0 && (uint32_t)c->sub_mod < c->mod_count && has_submenu(&c->mods[c->sub_mod])) {
         uint32_t mi = (uint32_t)c->sub_mod;
         Mod *m = &c->mods[mi];
@@ -1716,6 +1843,9 @@ int core_init(ShimState *s) {
     core_view_bias = layout ? s->view_bias : 0u;
     core_slot = MLV2_REF_SHIM_ADDR + (layout ? s->testcmd_bias : 0u);
     Ctx *c = (Ctx *)s->ctx;
+#ifdef MLV2_PHOTO_ALBUM
+    if (c && c->version != CTX_VERSION) return -1;
+#endif
     if (c && (c->magic != CTX_MAGIC || c->version != CTX_VERSION)) {
 #if !defined(MLV2_TARGET_ILCE6400A) && !defined(MLV2_TARGET_A6100)
         if (c->magic == CTX_MAGIC && c->version == 2u) {

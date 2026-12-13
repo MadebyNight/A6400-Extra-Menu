@@ -3,6 +3,7 @@
 import ctypes
 from fractions import Fraction
 import importlib.util
+import io
 import os
 from pathlib import Path
 import shutil
@@ -240,6 +241,7 @@ class PhotoScopeGeometryTests(unittest.TestCase):
 
     def test_yc_geometry_preserves_canvas_and_agrees_with_jpeg_plan(self):
         for canvas, valid, offset in (((6016, 4032), (6000, 4000), (8, 16)),
+                                      ((6000, 4000), (6000, 3376), (0, 312)),
                                       ((6000, 4000), (6000, 4000), (0, 0)),
                                       ((4288, 2832), (4240, 2832), (0, 0)),
                                       ((1616, 1080), (1616, 1080), (0, 0))):
@@ -500,9 +502,69 @@ class PhotoScopeProbeTests(unittest.TestCase):
         self.assertEqual(len(report["native_jpeg_padding_cases"]), 3)
         self.assertFalse(report["user_dmm_interface"]["runtime_allocation_verified"])
         self.assertEqual(len(report["native_crop_cases"]), 12)
+        self.assertEqual([case["native_offsets_q12"] for case in report["native_ccnr_window_cases"]],
+                         [[0, 5737], [312 << 12, 4781], [1279680, 3251], [744 << 12, 3251]])
+        transport = report["ccnr_transport"]
+        self.assertEqual(transport["message"], report["jpeg_transport"]["message"])
+        self.assertEqual((transport["command"], transport["bytes"], transport["unit_type"], transport["payload_bytes"]),
+                         ("0x02042000", 32, "0xe0b00", 244))
+        self.assertEqual(report["jpeg_transport"]["bytes"], 84)
+        self.assertFalse(transport["stage_hit_verified"] or transport["user_entry_verified"])
+        stages = report["native_capture_stage_cases"]
+        self.assertEqual([(case["case"], case["aspect"], case["flags"], case["aspect_tag"], case["main"],
+                           case["preview"], case["source_top_q12"]) for case in stages], [
+            ("stock-32", 2, "0x280000", 1, [6000, 4000], [1616, 1080], 0),
+            ("stock-169", 0, "0x280000", 2, [6000, 3376], [1920, 1080], 312 << 12),
+            ("window-239", 0, "0x280000", 2, [6000, 2512], [1920, 1080], 744 << 12),
+            ("window-239-32", 2, "0x280000", 1, [6000, 2512], [1616, 1080], 744 << 12),
+            ("zero-flags", 0, "0x0", 2, [6000, 4000], [1920, 1080], 0),
+            ("alternate-preview", 2, "0x280000", 1, [6000, 3376], [1616, 1080], 312 << 12),
+            ("fractional", 0, "0x280000", 2, [6000, 3375], [1920, 1080], (312 << 12) + 2048),
+        ])
+        for case in stages:
+            self.assertTrue(case["synthetic_cutout"])
+            self.assertEqual(case["selection_flags_fixture"], "0x0" if case["flags"] == "0x0" else "0x2c0000")
+            self.assertFalse(case["flag_adjustment_executed"])
+            self.assertFalse(case["transport_executed"] or case["preview_field_of_view_verified"])
+            self.assertEqual(case["source_height_q12"], case["main"][1] << 12)
+            self.assertEqual(case["preview_bytes"], case["preview"][0] * 1080 * 2)
+            if case["case"].startswith("window-239"):
+                scaler = report["native_ccnr_window_cases"][-1]
+                self.assertEqual(case["source_top_q12"], scaler["native_offsets_q12"][0])
+                self.assertEqual(case["source_height_q12"], scaler["window_rows"][1] << 12)
+        callbacks = report["native_writer_callback_cases"]
+        self.assertEqual([(case["command"], case["status"], case["branch"], case["state"]) for case in callbacks],
+                         [(command, status, branch, state) for command, state in (("Write", 2), ("Stop", 0))
+                          for status, branch in ((0, "OK"), (1, "NG"), (0xFFFFFFFF, "NG"))])
+        self.assertTrue(all(case["synthetic_callback"] and not case["commit_verified"] for case in callbacks))
+        strips = report["native_strip_window_cases"]
+        self.assertEqual(len(strips), 14)
+        self.assertEqual(sum(case["compressed_geometry_accepted"] for case in strips), 6)
+        for ports in ([1, 2], [3, 4]):
+            cases = {(case["input_height"], case["target_height"], case["target_top"]): case
+                     for case in strips if case["ports"] == ports}
+            for height in (4000, 3376, 2512):
+                self.assertTrue(cases[height, height, 0]["compressed_geometry_accepted"])
+            for height, top in ((4000, 744), (3376, 432)):
+                centered = cases[height, 2512, top]
+                aligned = cases[height, 2512, 0]
+                self.assertFalse(centered["compressed_geometry_accepted"] or aligned["compressed_geometry_accepted"])
+                self.assertFalse(centered["pixels_verified"])
+                for key, length in (("input_block", 64 * height * 2), ("output_block", 48 * 2512 * 2)):
+                    self.assertEqual(centered[key], aligned[key])
+                    self.assertEqual(struct.unpack_from("<I", bytes.fromhex(centered[key]), 12)[0], length)
+        self.assertEqual(report["media_dispatch"]["set_target_still_size"]["slot"], "0x12c")
+        self.assertEqual([(case["record_type"], case["index"], case["status"])
+                          for case in report["native_media_selection_cases"] if case["synthetic_table"]],
+                         [(1, 8, 0), (1, 20, 0), (1, 21, 1), (1, 2512, 1), (1, 65535, 0), (2, 8, 1)])
         self.assertEqual(len(report["native_jpeg_parameter_cases"]), 4)
         self.assertEqual(len(report["native_yc_geometry_cases"]), 20)
         self.assertEqual(len(report["native_classifier_cases"]), 7)
+        self.assertIn('SetRecAspect', report['movie_setup_imports']['0x8f5bee'])
+        self.assertFalse(report['still_list_aspect_conversion']['capture_path_verified'])
+        mapped = {case['content']: case['still'] for case in report['native_still_aspect_cases']}
+        self.assertEqual(mapped, {'0x0': 0, '0x1': 2, '0x2': 1, '0x3': 0, '0xffffffff': 0, '0xef': 0})
+        self.assertEqual([mapped[case['result']] for case in report['native_classifier_cases'][:5]], [1, 2, 0, 0, 0])
         self.assertFalse(report["deployable"])
         self.assertFalse(report["camera_accessed"])
         self.assertFalse(report["jpeg_encoding_executed"])
@@ -514,6 +576,294 @@ class PhotoScopeProbeTests(unittest.TestCase):
 
 
 class PhotoScopeQemuToolTests(unittest.TestCase):
+    def test_writer_report_keeps_individual_errors_and_is_not_a_commit(self):
+        data = struct.pack('<I16II', 0, 0, 314, 1, 2, 100, 1, 0, 0x1234, 9, 315, 1, 2, 100, 2, 1, 0, 2)
+        callback = QEMU.inspect_still_callback(data)
+        self.assertFalse(callback['commit_verified'])
+        self.assertEqual(callback['status'], 0)
+        self.assertEqual([(entry['capture_id'], entry['status'], entry['content_id'], entry['path_present'])
+                          for entry in callback['entries']], [(314, 0, 1, True), (315, 9, 2, False)])
+        self.assertEqual(QEMU.inspect_still_callback(struct.pack('<I', 8) + bytes(68)),
+                         {'status': 8, 'entries': [], 'commit_verified': False})
+        for invalid in (data[:-1], data + bytes(4), data[:-4] + struct.pack('<I', 3)):
+            with self.assertRaises(ValueError):
+                QEMU.inspect_still_callback(invalid)
+
+    def test_still_lifecycle_requires_the_same_shot_through_every_stage(self):
+        from copy import deepcopy
+
+        name = 'DCIM/100MSDCF/DSC00001'
+        message = struct.pack('<8I', 0x02042000, 32, 0, 0, 0, 0xE0B00, 1, 0)
+        callback = struct.pack('<9I', 0, 0, 314, 0, 0, 1, 1, 0, 0x1234) + bytes(32) + struct.pack('<I', 1)
+        result = QEMU.inspect_still_callback(callback) | {'reported_path': 'ms:/' + name + '.ARW'}
+        record = bytearray(0xAC)
+        struct.pack_into('<5I', record, 12, 3376 << 12, 6000, 3376, 1920, 1080)
+        struct.pack_into('<I', record, 44, 312 << 12)
+        rows = [
+            {'label': 'capture_entry', 'registers': [0, 0, 0x280000]},
+            {'label': 'select_source', 'registers': [0x2C0000]},
+            {'label': 'register_main', 'registration': [6000, 4000, 6000, 4000, 0, 0]},
+            {'label': 'register_preview', 'registration': [1920, 1080, 1920, 1080, 0, 0]},
+            {'label': 'build_capture', 'source_window': [6000, 3376, 0, 312, 0, 0, 0, 0],
+             'main_descriptor': [6000, 4000, 6000, 3376, 0, 0]},
+            {'label': 'send_capture', 'capture_message': message.hex()},
+            {'api_object': (bytes(0x78) + record).hex()}, {'ccnr_link_record_0': record.hex()},
+            {'ccnr_yc_geometry': QEMU.FULL_YC}, {'ccnr_scaler_q12': [4096, 4096, 12800, 12803, 312 << 12, 4781]},
+            {'ccnr_complete': 0}, {'label': 'write_still'}, {'label': 'fea_write_still'},
+            {'label': 'rec_still_write', 'callback_status': 0}, {'label': 'rec_still_capture_id', 'written_info': 314},
+            {'label': 'rec_still_category', 'written_info': 0}, {'label': 'rec_still_stop', 'callback_status': 0},
+            {'label': 'monitor_write_still', 'write_result': result, 'write_result_bytes': callback.hex()},
+        ]
+        shot = {'observations': rows, 'raw': {'path': name + '.ARW'}, 'jpegs': {name + '.JPG': {}}}
+        receipt = QEMU.audit_capture_lifecycle(shot, True)
+        self.assertTrue(receipt['writer']['exported_pair_matches'])
+        self.assertFalse(receipt['writer']['commit_verified'] or receipt['clean_strips_verified'])
+        for index, key, replacement in [(4, 'source_window', [0] * 8), (5, 'capture_message', bytes(84).hex()),
+                                        (7, 'ccnr_link_record_0', bytes(0xAC).hex()), (10, 'ccnr_complete', 1),
+                                        (13, 'callback_status', 1), (14, 'written_info', 315), (16, 'callback_status', 9),
+                                        (17, 'write_result', result | {'reported_path': 'ms:/' + name + '.JPG'}),
+                                        (17, 'write_result_bytes', bytes(72).hex())]:
+            changed = deepcopy(shot)
+            changed['observations'][index][key] = replacement
+            with self.subTest(index=index, key=key), self.assertRaises(ValueError):
+                QEMU.audit_capture_lifecycle(changed, True)
+        for broken in (rows[:-1], rows + rows[-1:], rows[:10] + rows[11:] + rows[10:11]):
+            with self.assertRaises(ValueError):
+                QEMU.audit_capture_lifecycle(shot | {'observations': broken}, True)
+        with self.assertRaises(ValueError):
+            QEMU.audit_capture_lifecycle(shot | {'jpegs': {}}, True)
+
+    def test_native_window_matches_stock_fixed_point_units_without_modifying_shared_geometry(self):
+        for wide, height, top, preview in ((True, 3376, 312, 1920), (False, 4000, 0, 1616)):
+            record = bytearray([0xA5] * 0xAC)
+            struct.pack_into("<5I", record, 12, height << 12, 6000, height, preview, 1080)
+            struct.pack_into("<I", record, 44, top << 12)
+            descriptor = struct.pack("<6H", 6000, height, 6000, 2512, 0, 744 - top)
+            original = bytes(record)
+            for control in (False, True):
+                expected = bytearray(original)
+                struct.pack_into("<I", expected, 20, 2512)
+                if not control:
+                    struct.pack_into("<I", expected, 12, 2512 << 12)
+                    struct.pack_into("<I", expected, 44, 744 << 12)
+                with self.subTest(wide=wide, control=control):
+                    self.assertEqual(QEMU.native_ccnr_window(record, descriptor, wide, control), expected)
+                    self.assertEqual(bytes(record), original)
+            for offset in (12, 16, 20, 24, 28, 44):
+                invalid = bytearray(record)
+                invalid[offset] ^= 1
+                with self.subTest(offset=offset), self.assertRaises(ValueError):
+                    QEMU.native_ccnr_window(invalid, descriptor, wide)
+            with self.assertRaises(ValueError):
+                QEMU.native_ccnr_window(record, descriptor, not wide)
+            with self.assertRaises(ValueError):
+                QEMU.native_ccnr_window(record, descriptor[:10] + bytes(2), wide)
+
+    def test_native_wide_refuses_wrong_aspect_and_raw_preview(self):
+        image = {"width": 6000, "height": 2512, "exif_size": [6000, 2512],
+                 "frame_sizes": [[6000, 2512], [1920, 1080]]}
+        raw = {"width": 6048, "height": 4024, "preview_size": [1920, 1080]}
+        observations = [{"candidate_ccnr_crop": [6000, 3376, 6000, 2512, 0, 432]}]
+        result = QEMU.capture_checks({"test.JPG": image}, raw, observations, True, native_wide=True)
+        self.assertTrue(result["raw_preview_size_unchanged"])
+        self.assertFalse(result["pixel_crop_verified"])
+        with self.assertRaisesRegex(ValueError, "CCNR input"):
+            QEMU.capture_checks({"test.JPG": image}, raw, observations, True)
+        with self.assertRaisesRegex(ValueError, "RAW preview"):
+            QEMU.capture_checks({"test.JPG": image}, dict(raw, preview_size=[1616, 1080]), observations,
+                                True, native_wide=True)
+        with self.assertRaisesRegex(ValueError, "Stock JPEG"):
+            QEMU.capture_checks({"test.JPG": image}, raw, [], False, native_wide=True)
+
+    def test_native_scaler_rejects_resizing_and_mixed_retries_even_at_correct_output_size(self):
+        source = {"ccnr_yc_geometry": list(QEMU.FULL_YC)}
+        centered = {"ccnr_scaler_q12": [4096, 4096, 12800, 9526, 744 << 12, 3251]}
+        scaled = {"ccnr_scaler_q12": [4096, 5504, 12800, 9526, 1279680, 3251]}
+        stock = {"ccnr_scaler_q12": [4096, 4096, 12800, 12803, 312 << 12, 4781]}
+        self.assertTrue(QEMU.check_native_scaler([source, stock], True, False)["preview_scaler_matches_stock"])
+        result = QEMU.check_native_scaler([source, centered] * 2, True, True)
+        self.assertTrue(result["centered_unit_scale"])
+        self.assertFalse(result["preview_scaler_matches_stock"])
+        self.assertFalse(result["raw_preview_field_of_view_verified"])
+        self.assertFalse(QEMU.check_native_scaler([source, scaled], True, True, True)["centered_unit_scale"])
+        for invalid in ([], [source], [centered], [source, scaled], [source, stock],
+                        [source, centered, source, scaled], [{"ccnr_yc_geometry": [6000, 2512]}, centered],
+                        [source, {"ccnr_scaler_q12": [4096, 4096, 12800, 12803, 744 << 12, 4781]}]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                QEMU.check_native_scaler(invalid, True, True)
+
+    def test_raw_pair_checks_metadata_payloads_and_all_previous_files(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow unavailable; use the existing analysis image")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            before, after = root / "before", root / "after"
+            before.mkdir()
+            after.mkdir()
+            raw = {"path": "test.ARW", "strip_offset": 196, "strip_bytes": 4}
+            images = {"test.JPG": {}}
+            buffer = io.BytesIO()
+            Image.new("RGB", (160, 120)).save(buffer, format="JPEG")
+            thumbnail = buffer.getvalue()
+            data = bytearray(200 + len(thumbnail))
+            struct.pack_into("<2sHI", data, 0, b"II", 42, 8)
+            for offset, entries, next_ifd in (
+                    (8, [(330, 4, 1, 88), (513, 4, 1, 192), (514, 4, 1, 4)], 52),
+                    (52, [(513, 4, 1, 200), (514, 4, 1, len(thumbnail))], 0),
+                    (88, [(258, 3, 1, 14), (0x74C7, 4, 2, 144), (0x74C8, 4, 2, 152),
+                          (0xC61D, 4, 1, 16383)], 0)):
+                struct.pack_into("<H", data, offset, len(entries))
+                for index, entry in enumerate(entries):
+                    struct.pack_into("<HHII", data, offset + 2 + 12 * index, *entry)
+                struct.pack_into("<I", data, offset + 2 + 12 * len(entries), next_ifd)
+            struct.pack_into("<4I", data, 144, 12, 324, 6000, 3376)
+            data[192:] = b"jpegdata" + thumbnail
+            for folder in (before, after):
+                (folder / "test.ARW").write_bytes(data)
+                (folder / "test.JPG").write_bytes(b"example")
+            QEMU.inspect_raw_pair(before, raw, images)
+            self.assertEqual(raw["crop_origin"], [12, 324])
+            self.assertEqual(raw["crop_size"], [6000, 3376])
+            self.assertEqual(raw["thumbnail_size"], [160, 120])
+            QEMU.inspect_raw_pair(after, dict(raw), images, raw)
+            QEMU.check_prior_media(before, after)
+            with self.assertRaisesRegex(ValueError, "matching JPEG"):
+                QEMU.inspect_raw_pair(after, dict(raw), {"other.JPG": {}}, raw)
+            for offset, message in ((148, "crop metadata"), (156, "crop metadata"), (196, "raw_strip"),
+                                    (192, "raw_preview"), (205, "raw_thumbnail")):
+                damaged = bytearray(data)
+                damaged[offset] ^= 1
+                (after / "test.ARW").write_bytes(damaged)
+                with self.assertRaisesRegex(ValueError, message):
+                    QEMU.inspect_raw_pair(after, dict(raw), images, raw)
+                with self.assertRaisesRegex(ValueError, "Earlier capture"):
+                    QEMU.check_prior_media(before, after)
+
+    def test_native_preview_uses_full_extent_from_already_cropped_main(self):
+        main = {"stage": "main", "input": [6000, 4000], "output": [240, 2512],
+                "scale_phase_q12": [4096, 4096, 0, 744 << 12], "dimensions": [6000, 2512, 6000, 2512]}
+        for wide, width in ((True, 1920), (False, 1616)):
+            geometry = [width, 1080, width, 1080, 0, 0, width, 1080, 0, 0, width, 1080]
+            extent = [420702208, 1920 * 1080 * 2]
+            preview = {"stage": "preview", "input": [72, 2512], "output": [width, 1080],
+                       "scale_phase_q12": [12800 if wide else 15207, 9526, 4352, 3251],
+                       "dimensions": [6000, 2512, width, 1080], "output_extent": extent}
+            rows = [{"ccnr_resize": main}, {"ccnr_resize": preview}]
+            self.assertEqual(QEMU.native_preview_source(rows, geometry, wide), extent)
+            smaller = dict(preview, output_extent=[extent[0], 1616 * 1080 * 2])
+            with self.assertRaisesRegex(ValueError, "output extent"):
+                QEMU.native_preview_source([rows[0], {"ccnr_resize": smaller}], geometry, wide)
+            recropped = list(geometry)
+            recropped[5] = 140
+            with self.assertRaisesRegex(ValueError, "source geometry"):
+                QEMU.native_preview_source(rows, recropped, wide)
+            for changed in (dict(preview, input=[72, 3376]), dict(main, output=[240, 3376]),
+                            dict(preview, output_extent=[extent[0] + 32, extent[1]]),
+                            dict(preview, scale_phase_q12=[12800, 12803, 4352, 4781])):
+                with self.subTest(wide=wide, changed=changed), self.assertRaises(ValueError):
+                    QEMU.native_preview_source(rows + [{"ccnr_resize": changed}], geometry, wide)
+
+    def test_preview_coverage_keeps_retries_separate_and_counts_each_column_once(self):
+        def strip(left, columns):
+            return {"ccnr_resize": {"stage": "preview", "output": [1920, 1080, 0, 0, 1920, 1080,
+                                                                   left, 0, columns, 1080]}}
+
+        start = {"ccnr_scaler_q12": [4096, 4096, 12800, 9526, 744 << 12, 3251]}
+        rows = [start, strip(0, 1920), start, strip(0, 1000), strip(900, 1010)]
+        result = QEMU.preview_strip_coverage(rows, True)
+        self.assertEqual(result["columns_per_pass"], [1920, 1910])
+        self.assertFalse(result["last_pass_complete"])
+        self.assertTrue(QEMU.preview_strip_coverage(rows + [strip(1910, 10)], True)["last_pass_complete"])
+        for invalid in ([strip(0, 1920)], [start, strip(1910, 11)], [start, strip(0, 0)]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                QEMU.preview_strip_coverage(invalid, True)
+
+    @staticmethod
+    def strip_pass(count=125, retry=False, remaining=5):
+        rows = [{"ccnr_scaler_q12": [4096, 4096, 15207, 15170, 0, 5737]}]
+        for left in range(0, 6000, 240):
+            rows.append({"ccnr_resize": {"stage": "main", "input": [6000, 4000, 0, 0, 6000, 4000, left, 0, 240, 4000],
+                                         "output": [240, 4000, 0, 0, 240, 4000, 0, 0, 240, 4000]}})
+        left = 0
+        preview_widths = [18] + [12, 14] * 57 + [12] * 9 + [8]
+        for index, width in enumerate(([32, 64] + [48] * 123 + [32])[:count + 1]):
+            canvas, offset = {32: (40, 8), 48: (64, 8), 64: (72, 0)}[width]
+            if index:
+                columns = preview_widths[index - 1]
+                rows.append({"ccnr_resize": {"stage": "preview",
+                             "input": [canvas, 4000, 0, 0, canvas, 4000, 0, 0, canvas, 4000],
+                             "output": [1616, 1080, 0, 0, 1616, 1080, left, 0, columns, 1080]}})
+                left += columns
+            rows.append({"strip_transfer": {"modes": [2, 2],
+                         "input": [0, 1, canvas, 4000, 0, 0, canvas, 4000, offset, 0, width, 4000],
+                         "output": [0, 2, width, 4000, 0, 0, width, 4000, 0, 0, width, 4000]}})
+            window = [0, 0, width, 4000] if index else [16, 0, 16, 4000]
+            rows.append({"tanz_input": {"stage": "encode" if index else "ready", "format": [3, 2],
+                         "frame": [6000, 4000], "geometry": [0x30000000, width, 4000, 0, 0, width, 4000, *window]}})
+        if retry:
+            rows.extend([{"ccnr_wait_error": -50}, {"ccnr_timeout": {"caller": "0x636b97d3"}}])
+        rows.append({"ccnr_end": {"retry_flag": int(retry), "remaining": remaining}})
+        if not retry:
+            rows.append({"ccnr_complete": 0})
+        return rows
+
+    def test_strip_chain_separates_ready_retry_and_user_call_order(self):
+        rows = self.strip_pass()
+        chain = QEMU.audit_strip_chain(rows + [{"label": "make_still_info"}], False, False)
+        self.assertTrue(chain["clean_single_pass"])
+        self.assertEqual(chain["passes"][0]["encoder_columns"], 6000)
+        self.assertEqual(chain["passes"][0]["encoder_strips"], 125)
+        self.assertEqual(chain["user_calls_before_completion"], [])
+        self.assertEqual(chain["user_calls_after_completion"], ["make_still_info"])
+        self.assertFalse(chain["pixel_coverage_verified"])
+        first = self.strip_pass(124, retry=True)
+        chain = QEMU.audit_strip_chain(first + self.strip_pass(123, remaining=4), False, False)
+        self.assertFalse(chain["clean_single_pass"] or chain["last_pass_complete"])
+        self.assertEqual([(item["encoder_columns"], item["preview_columns"]) for item in chain["passes"]],
+                         [(5968, 1608), (5920, 1596)])
+        self.assertEqual(chain["passes"][0]["wait_errors"], [-50])
+        self.assertEqual(chain["passes"][0]["timeouts"], ["0x636b97d3"])
+        recovered = QEMU.audit_strip_chain(first + self.strip_pass(remaining=4), False, False)
+        self.assertTrue(recovered["last_pass_complete"])
+        self.assertFalse(recovered["clean_single_pass"])
+        self.assertFalse(QEMU.audit_strip_chain(rows[:1] + rows[2:], False, False)["clean_single_pass"])
+
+    def test_strip_chain_rejects_missing_transfers_foreign_geometry_and_false_completion(self):
+        rows = self.strip_pass()
+        for invalid in (rows[:-1], rows[:-2] + rows[-1:], rows + rows[-1:], rows[:-4] + rows[-3:],
+                        rows[:-5] + rows[-4:], self.strip_pass(124, retry=True) + rows,
+                        rows[:-2] + [{"ccnr_end": {"retry_flag": 2, "remaining": 5}}] + rows[-1:],
+                        rows[:-2] + [{"ccnr_resize": {"stage": "unknown"}}] + rows[-2:]):
+            with self.assertRaises(ValueError):
+                QEMU.audit_strip_chain(invalid, False, False)
+        for event, field, index, value in (("strip_transfer", "input", 8, 0), ("strip_transfer", "output", 1, 4),
+                                           ("tanz_input", "geometry", 1, 48), ("tanz_input", "frame", 1, 2512),
+                                           ("tanz_input", "format", 0, 1), ("ccnr_resize", "output", 1, 3376)):
+            changed = self.strip_pass()
+            next(row[event] for row in changed if event in row)[field][index] = value
+            with self.subTest(event=event, field=field), self.assertRaises(ValueError):
+                QEMU.audit_strip_chain(changed, False, False)
+
+    def test_codec_cross_check_rejects_missing_height_wrong_order_and_wrong_sort_count(self):
+        chain = QEMU.audit_strip_chain(self.strip_pass(), False, False)
+        ready = ("cxd90014-sa0: wr +0x110 = 0x01001800\n"
+                 "cxd90014-sa: tanz_ready pa=0x15ef8000 w=1 h=4000 pitch=32 src_yc=0xff040000 rpt=0\n")
+        strips = [f"cxd90014-sa: jpeg_encode op=0x1900 w={width // 16} h=4000 pitch={width} src_yc=0xff040000\n"
+                  for width in [64] + [48] * 123 + [32]]
+        sort = "cxd90014-sa: tanz_sort pa=0x15ef8980 d00=0x0000007d\n"
+        log = ready + "".join(strips) + sort
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "codec.log"
+            path.write_text(log, encoding="utf-8")
+            QEMU.check_codec_strips([chain], QEMU.summarize_codec_log(path))
+            for invalid in (log.replace(" h=4000", "", 1), log.replace("7d", "7b"), ready + "".join(strips),
+                            ready + "".join(reversed(strips)) + sort, log.replace("h=4000", "h=2512", 2), log * 2):
+                path.write_text(invalid, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    QEMU.check_codec_strips([chain], QEMU.summarize_codec_log(path))
+
     def test_codec_summary_tracks_retries_devices_and_the_width_before_preview_encoding(self):
         first = "cxd90014-sa: jpeg_encode op=0x1900 pa=0x15ef8000 w=4 h=2512 pitch=64 src_yc=0xff040000\n"
         middle = first.replace("w=4", "w=3").replace("pitch=64", "pitch=48")
@@ -1147,6 +1497,19 @@ class PhotoScopeQemuToolTests(unittest.TestCase):
             with self.subTest(length=len(invalid)), self.assertRaises(ValueError):
                 QEMU.inspect_preview_ecs(invalid)
 
+    def test_native_wide_preview_staging_requires_selected_aspect_before_first_write(self):
+        observer, memory, still_info = self.preview_fixture()
+        observer.native_wide = True
+        original = bytes(memory)
+        with self.assertRaisesRegex(RuntimeError, "source size"):
+            observer.stage_jpeg_preview(still_info)
+        self.assertEqual(bytes(memory), original)
+        struct.pack_into("<2I", memory, 0x3064, 1920, 1080)
+        for attempt in range(2):
+            result = observer.stage_jpeg_preview(still_info)
+            self.assertTrue(result["raw_buffer_unchanged"])
+            self.assertEqual(result["candidate_size"], [688, 288])
+
     def test_preview_staging_preserves_native_layout_and_raw_buffer(self):
         for with_raw in (False, True):
             with self.subTest(with_raw=with_raw):
@@ -1316,7 +1679,8 @@ class PhotoScopeQemuToolTests(unittest.TestCase):
                 path = root / PROBE.FIRMWARE_FILES[name][0]
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with path.open("wb") as stream:
-                    for offset in offsets:
+                    extra = QEMU.STRIP_LIBRARY_BREAKPOINTS | QEMU.WRITER_BREAKPOINTS if name == "libmpr.so" else {}
+                    for offset in offsets.keys() | extra.keys():
                         stream.seek(offset)
                         stream.write(bytes([index + 1]) * 8)
                 base = 0x1000000 * (index + 1)
@@ -1324,6 +1688,13 @@ class PhotoScopeQemuToolTests(unittest.TestCase):
                 expected.update({base + offset: {"label": label, "signature": (bytes([index + 1]) * 8).hex()}
                                  for offset, label in offsets.items()})
             self.assertEqual(QEMU.library_locations("\n".join(lines), root), expected)
+            expected.update({0x2000000 + offset: {"label": label, "signature": "02" * 8}
+                             for offset, label in QEMU.STRIP_LIBRARY_BREAKPOINTS.items()})
+            self.assertEqual(QEMU.library_locations("\n".join(lines), root, trace_strips=True), expected)
+            expected.update({0x2000000 + offset: {"label": label, "signature": "02" * 8}
+                             for offset, label in QEMU.WRITER_BREAKPOINTS.items()})
+            self.assertEqual(QEMU.library_locations("\n".join(lines), root, trace_strips=True,
+                                                    trace_capture_lifecycle=True), expected)
             with self.assertRaises(ValueError):
                 QEMU.library_locations("\n".join(lines[:1]), root)
             lines.append("03000000-03001000 r-xp 00000000 00:00 2 /other/libObj.so")

@@ -201,6 +201,14 @@ def reloc_table(code: bytes, elf: bytes, layout: dict[str, tuple[int, int]], hoo
     return blob, report, {n: [hex(layout[n][0]), hex(layout[n][1])] for n in used}
 
 
+def check_reloc_allowlist(report, libraries, allowed):
+    if set(libraries) != set(allowed):
+        raise ValueError(f"unexpected relocation libraries: {set(libraries) ^ set(allowed)}")
+    for word in report:
+        if word['value'] not in allowed.get(word['lib'], ()):
+            raise ValueError(f"unreviewed relocation: {word}")
+
+
 def thumb_abs_template(target: int, entry_off: int, length: int) -> tuple[bytes, int]:
     """Absolute Thumb jump into the mod: ldr.w pc, [pc, #k]; .word (base + entry_off).
 
@@ -244,6 +252,7 @@ def main():
     ap.add_argument("--hook", action="append", default=[], help="TARGET:ORIGHEX:SYMBOL (absolute Thumb jump)")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--reloc-layout", type=Path, help="reference /proc/PID/maps capture (adds a relocation table)")
+    ap.add_argument("--reloc-allowlist", type=Path, help="require the reviewed libraries and literal addresses in JSON")
     ap.add_argument("--no-reloc", action="append", default=[], help="literal value that must not be relocated")
     ap.add_argument("--auto-on", action="store_true", help="the core switches the mod ON when it first lists it")
     ap.add_argument("--action", action="store_true",
@@ -279,6 +288,10 @@ def main():
             raise SystemExit(f"unknown --data-symbol {missing}")
         table, report, libs = reloc_table(code, elf, read_layout(a.reloc_layout), [h[0] for h in hooks],
                                           {int(v, 0) for v in a.no_reloc}, a.data_symbol)
+    if a.reloc_allowlist:
+        if not a.reloc_layout:
+            raise ValueError("--reloc-allowlist requires --reloc-layout")
+        check_reloc_allowlist(report, libs, json.loads(a.reloc_allowlist.read_text(encoding='utf-8')))
     submenu_blob = b""
     if a.submenu_item:
         parsed_items = []

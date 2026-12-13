@@ -14,7 +14,10 @@ typedef struct {
     uint8_t records[32u * 44u];
 } GuideState;
 
-_Static_assert(sizeof(GuideState) + 1024u <= 8192u, "PhotoScope239 masks exceed bss");
+_Static_assert(sizeof(GuideState) + 1024u <= 4096u, "PhotoScope239 masks overlap page buffer");
+#ifdef PHOTO_AFTER_COMMIT
+_Static_assert(sizeof(GuideState) + 1024u <= 2560u, "PhotoScope239 masks overlap copy state");
+#endif
 #define GS ((GuideState *)(__smod_bss + 1024u))
 
 static void copy(uint8_t *to, const uint8_t *from, uint32_t bytes) {

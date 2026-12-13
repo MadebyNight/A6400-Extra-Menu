@@ -8,15 +8,16 @@ typedef struct { float x, y; } Point;
 extern void movie_scope_235_original_line(void *, uint32_t, Point, float, float);
 
 typedef struct {
-    uint8_t choice, pad[3]; /* 0 = stock line, 1 = opaque mask, 2 = off */
+    uint8_t choice, save_failed, pad[2];
     uint32_t verified, active_lines, last_lines, records;
     uint32_t colors[2], draws;
     float bounds[4];
-    uint32_t last_context, reported_draw;
+    uint32_t last_context, reported_draw, dirty;
 } MovieScopeState;
 _Static_assert(sizeof(MovieScopeState) <= 128u, "Movie scope exceeds SMOD bss");
 #define ST ((MovieScopeState *)__smod_bss)
 #define CFG_PATH "/tmp/a6400-movie-scope.cfg"
+#define MASK_COLOR 0xff000000u
 
 static long sc3(long number, long a, long b, long c) {
     register long r0 __asm__("r0") = a, r1 __asm__("r1") = b, r2 __asm__("r2") = c;
@@ -59,19 +60,23 @@ static void save_status(const uint32_t *status, uint32_t bytes) {
     sc3(6, fd, 0, 0);
 }
 
-static void remember_colors(uint32_t lines) {
+static uint32_t line_color(uint32_t records, uint32_t index) {
+    const uint8_t *color = (const uint8_t *)(records + index * 0x2cu + 0x22u);
+    uint32_t value = 0;
+    for (uint32_t byte = 0; byte < 4u; ++byte) value |= (uint32_t)color[byte] << (byte * 8u);
+    return value;
+}
+
+static void restore_colors(uint32_t lines, uint32_t records, uint32_t count) {
     MovieScopeState *state = ST;
-    uint32_t records = *(const uint32_t *)(lines + 0x1e4u);
-    if (!records || ((const uint8_t *)lines)[0x1ecu] != 2u ||
-        (state->last_lines == lines && state->records == records)) return;
-    state->last_lines = lines;
-    state->records = records;
-    for (uint32_t index = 0; index < 2u; ++index) {
-        const uint8_t *color = (const uint8_t *)(records + index * 0x2cu + 0x22u);
-        uint32_t value = 0;
-        for (uint32_t byte = 0; byte < 4u; ++byte) value |= (uint32_t)color[byte] << (byte * 8u);
-        state->colors[index] = value;
+    if (!state->dirty) return;
+    if (lines == state->last_lines && records == state->records && count == 2u) {
+        for (uint32_t index = 0; index < 2u; ++index) {
+            if ((state->dirty & (1u << index)) && line_color(records, index) == MASK_COLOR)
+                set_color(lines, index, state->colors[index]);
+        }
     }
+    state->dirty = 0;
 }
 
 /* Runs on the stock UI thread after the five marker values have been read.
@@ -92,10 +97,7 @@ void movie_scope_235_adjust(uint32_t widget, uint8_t *frame, uint32_t movie) {
         save_status(status, sizeof(status));
         state->last_context = movie + 1u;
     }
-    if (records && count == 2u) {
-        remember_colors(lines);
-        for (uint32_t index = 0; index < 2u; ++index) set_color(lines, index, state->colors[index]);
-    }
+    restore_colors(lines, records, count);
     if (state->choice >= 2u || movie != 1u) return;
     frame[0x47] = 1; /* display markers */
     frame[0x45] = 7; /* stock 2.35:1 aspect marker (1.85:1 is option 6) */
@@ -120,8 +122,10 @@ void movie_scope_235_finished(void) {
  */
 void movie_scope_235_line(void *lines, uint32_t index, Point point, float width, float height) {
     MovieScopeState *state = ST;
-    if (state->verified && state->choice == 1u && state->active_lines == (uint32_t)lines && index < 2u) {
-        remember_colors((uint32_t)lines);
+    if (lines && state->verified && state->choice == 1u && state->active_lines == (uint32_t)lines &&
+        index < 2u && ((const uint8_t *)lines)[0x1ecu] == 2u &&
+        *(const uint32_t *)((uint32_t)lines + 0x1e4u)) {
+        uint32_t records = *(const uint32_t *)((uint32_t)lines + 0x1e4u);
         uint32_t vtable = *(const uint32_t *)lines;
         float (*get_height)(void *) = *(void **)(vtable + 0x28u);
         float canvas_height = get_height(lines);
@@ -135,11 +139,31 @@ void movie_scope_235_line(void *lines, uint32_t index, Point point, float width,
             } else {
                 height = canvas_height - point.y;
             }
-            set_color((uint32_t)lines, index, 0xff000000u); /* native RGBA bytes */
+            if (state->last_lines != (uint32_t)lines || state->records != records) state->dirty = 0;
+            state->last_lines = (uint32_t)lines;
+            state->records = records;
+            if (!(state->dirty & (1u << index))) state->colors[index] = line_color(records, index);
+            state->dirty |= 1u << index;
+            set_color((uint32_t)lines, index, MASK_COLOR);
             ++state->draws;
         }
     }
     movie_scope_235_original_line(lines, index, point, width, height);
+}
+
+static int save_choice(uint8_t choice) {
+    uint8_t saved[5] = {'M', 'S', '2', '3', choice};
+    long fd = sc3(5, (long)CFG_PATH ".new", 0x241, 0644);
+    if (fd < 0) return 0;
+    uint32_t used = 0;
+    for (uint32_t attempt = 0; used < sizeof(saved) && attempt < 12u; ++attempt) {
+        long count = sc3(4, fd, (long)(saved + used), sizeof(saved) - used);
+        if (count == -4) continue;
+        if (count <= 0 || (uint32_t)count > sizeof(saved) - used) break;
+        used += (uint32_t)count;
+    }
+    return sc3(6, fd, 0, 0) == 0 && used == sizeof(saved) &&
+           sc3(38, (long)CFG_PATH ".new", (long)CFG_PATH, 0) == 0;
 }
 
 void movie_scope_235_life(int reason) {
@@ -157,16 +181,13 @@ void movie_scope_235_life(int reason) {
             sc3(6, fd, 0, 0);
         }
     }
-    state->verified = supported_library("/usr/lib/libObj.so", 20860436u, 0xeb44c6e7u) &&
-                      supported_library("/usr/lib/viewUnified2.so", 11530552u, 0xe6bfb74fu);
+    if (reason == 3 || !state->verified)
+        state->verified = supported_library("/usr/lib/libObj.so", 20860436u, 0xeb44c6e7u) &&
+                          supported_library("/usr/lib/viewUnified2.so", 11530552u, 0xe6bfb74fu);
     if (!state->verified || state->choice > 2u) state->choice = 2;
     state->last_context = 0;
     state->reported_draw = 0;
-    uint32_t status[3] = {state->choice, state->verified, (uint32_t)reason};
+    state->save_failed = reason != 3 && state->verified && !save_choice(state->choice);
+    uint32_t status[4] = {state->choice, state->verified, (uint32_t)reason, state->save_failed};
     save_status(status, sizeof(status));
-    if (reason != 3) {
-        uint8_t saved[5] = {'M', 'S', '2', '3', state->choice};
-        long fd = sc3(5, (long)CFG_PATH, 0x241, 0644);
-        if (fd >= 0) { sc3(4, fd, (long)saved, sizeof(saved)); sc3(6, fd, 0, 0); }
-    }
 }

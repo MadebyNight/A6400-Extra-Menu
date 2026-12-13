@@ -2,6 +2,7 @@
 
 import ctypes
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -54,6 +55,9 @@ class LosslessCropTests(unittest.TestCase):
         cls.prepare.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
                                ctypes.c_uint32, ctypes.POINTER(Plan)]
         cls.prepare.restype = ctypes.c_int
+        cls.prepare_shared = cls.library.photo_scope_239_prepare_with_workspace
+        cls.prepare_shared.argtypes = cls.prepare.argtypes + [ctypes.c_void_p]
+        cls.prepare_shared.restype = ctypes.c_int
         cls.commit = cls.library.photo_scope_239_lossless_commit
         cls.commit.argtypes = [ctypes.c_void_p, ctypes.POINTER(Plan)]
         cls.commit.restype = None
@@ -162,6 +166,28 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
         self.assertTrue(inspect_guides(path, (106, 373), (10, 630))['visible'])
         self.assertFalse(inspect_guides(path)['visible'])
 
+    def test_album_screen_requires_real_copy_content_at_the_expected_position(self):
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from photo_scope_239_module_qemu import verify_album_screen
+        finally:
+            sys.path.pop(0)
+        picture = self.Image.new('RGB', (6000, 2512))
+        picture.paste((232, 172, 222), (0, 0, 3000, 2512))
+        duplicate = Path(self.temporary.name) / 'duplicate.jpg'
+        picture.save(duplicate)
+        screen = self.Image.new('RGB', (640, 480))
+        capture = Path(self.temporary.name) / 'album.png'
+        screen.save(capture)
+        with self.assertRaises(ValueError):
+            verify_album_screen(capture, duplicate)
+        screen.paste(picture.resize((336, 188)), (152, 231))
+        screen.save(capture)
+        self.assertLess(max(verify_album_screen(capture, duplicate)['rgb_mean_absolute_errors']), 2)
+        screen.transpose(self.Image.Transpose.FLIP_LEFT_RIGHT).save(capture)
+        with self.assertRaises(ValueError):
+            verify_album_screen(capture, duplicate)
+
     def test_mask_receipt_requires_opaque_bands_and_visible_center(self):
         sys.path.insert(0, str(ROOT / 'integration/tools'))
         try:
@@ -223,9 +249,16 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
     def test_capture_receipt_requires_every_file_and_matching_preview_geometry(self):
         sys.path.insert(0, str(ROOT / 'integration/tools'))
         try:
-            from photo_scope_239_module_qemu import verify_outputs
+            from photo_scope_239_module_qemu import verify_outputs, verify_raw_names
         finally:
             sys.path.pop(0)
+        export = Path(self.temporary.name)
+        folder = export / 'DCIM/100MSDCF'
+        raw_files = [folder / f'DSC{number:05}.ARW' for number in (1, 2, 3)]
+        verify_raw_names(raw_files[:2], export, 2)
+        for wrong in (raw_files[:1], raw_files[1:], raw_files):
+            with self.assertRaises(ValueError):
+                verify_raw_names(wrong, export, 2)
         cropped = {'width': 6000, 'height': 2512, 'exif_size': [6000, 2512],
                    'frame_sizes': [[6000, 2512], [1616, 676]], 'thumbnail_size': [160, 67],
                    'preview_rgb_mae': [[1, 2, 3]]}
@@ -253,7 +286,7 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
     def test_recording_receipt_requires_red_rec_in_the_native_hud_region(self):
         sys.path.insert(0, str(ROOT / 'integration/tools'))
         try:
-            from photo_scope_239_module_qemu import recording_visible
+            from photo_scope_239_module_qemu import photo_hud_restored, recording_visible
         finally:
             sys.path.pop(0)
         path = Path(self.temporary.name) / 'recording.png'
@@ -267,6 +300,17 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
         image.paste((220, 20, 20), (70, 350, 115, 375))
         image.save(path)
         self.assertTrue(recording_visible(path))
+        reference = Path(self.temporary.name) / 'still.png'
+        image.paste((255, 255, 255), (70, 350, 115, 375))
+        image.paste((0, 0, 0), (300, 3, 340, 28))
+        image.save(reference)
+        self.assertTrue(photo_hud_restored(reference, reference))
+        self.assertFalse(photo_hud_restored(reference, path))
+        image.paste((235, 235, 235), (0, 0, 640, 480))
+        image.save(path)
+        self.assertFalse(recording_visible(path))
+        self.assertFalse(photo_hud_restored(reference, path))
+        self.assertFalse(photo_hud_restored(path, path))
 
     def assert_pixels(self, source, output, result):
         from PIL import ImageChops
@@ -289,6 +333,24 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                     status, output, result = self.crop(data)
                     self.assertEqual(status, 1)
                     self.assert_pixels(data, output, result)
+
+    def test_workspace_must_be_separate_and_reusable(self):
+        data = self.encode()
+        source = ctypes.create_string_buffer(data)
+        workspace = ctypes.create_string_buffer(b'\x5a' * 0x7004)
+        plan = Plan()
+        plan.operations = 99
+        for pointer in (None, ctypes.byref(workspace, 1), source, ctypes.byref(plan)):
+            self.assertEqual(self.prepare_shared(source, len(data), 0, 8, ctypes.byref(plan), pointer), 0)
+            self.assertEqual(plan.operations, 99)
+            self.assertEqual(source.raw[:-1], data)
+        for sample in (self.encode('L', 0), data, self.encode(subsampling=2)):
+            source = ctypes.create_string_buffer(sample)
+            self.assertEqual(self.prepare_shared(source, len(sample), 0, 8, ctypes.byref(plan), workspace), 1)
+            self.assertEqual(source.raw[:-1], sample)
+            self.assertEqual(workspace.raw[0x7000:0x7004], b'\x5a' * 4)
+            self.commit(source, ctypes.byref(plan))
+            self.assertEqual(source.raw[:plan.result.bytes], self.crop(sample)[1])
 
     def test_prepared_in_place_crop_matches_disjoint_and_refuses_without_writes(self):
         self.assertEqual(ctypes.sizeof(Plan), 172)
@@ -475,6 +537,133 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                 self.assertEqual(bytes(machine.mem_read(0x240000, ctypes.sizeof(result))), bytes(result))
                 self.assertEqual(bytes(machine.mem_read(0x220000, len(expected))), expected)
 
+    def test_menu_navigation_follows_module_names_not_insertion_order(self):
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from photo_scope_239_module_qemu import menu_positions
+        finally:
+            sys.path.pop(0)
+        photo, diagnostic, movie, lut = [bytes(12) + name.encode().ljust(32, b'\0') for name in
+                                          ('超宽幅', '照片 2.39:1', '視頻寬銀幕', '膠片模擬 LUT')]
+        self.assertEqual(menu_positions([photo, movie, lut]), [2, 1, 0])
+        self.assertEqual(menu_positions([diagnostic, movie, lut]), [0, 2, 1])
+        self.assertEqual(menu_positions([diagnostic, movie]), [0, 1])
+        with self.assertRaises(ValueError):
+            menu_positions([movie, movie])
+
+    def load_desktop_export(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location('scope_export', ROOT / 'tools/photo_scope_239_export.py')
+        export = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(export)
+        return export
+
+    def test_desktop_export_does_not_publish_partial_or_overwrite_existing_file(self):
+        from unittest.mock import patch
+
+        export = self.load_desktop_export()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch.object(export.os, 'fsync', side_effect=OSError('disk full')):
+                with self.assertRaisesRegex(OSError, 'disk full'):
+                    export.save_verified(root / 'full.jpg', b'jpeg')
+            with patch.object(Path, 'read_bytes', return_value=b'truncated'):
+                with self.assertRaisesRegex(OSError, '回读'):
+                    export.save_verified(root / 'short.jpg', b'jpeg')
+            self.assertFalse(list(root.glob('*.jpg')))
+            existing = root / 'already.jpg'
+            existing.write_bytes(b'original')
+            with self.assertRaises(FileExistsError):
+                export.save_verified(existing, b'jpeg')
+            self.assertEqual(existing.read_bytes(), b'original')
+
+    def test_desktop_export_keeps_sources_and_discards_stale_preview_metadata(self):
+        export = self.load_desktop_export()
+        codec = ctypes.CDLL(self.library._name).photo_scope_239_lossless
+        codec.argtypes = self.api.argtypes[:-1] + [ctypes.POINTER(export.CropResult)]
+        codec.restype = ctypes.c_int
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for height in (3376, 4000):
+                image = self.Image.linear_gradient('L').resize((6000, height)).convert('RGB')
+                exif = self.Image.Exif()
+                exif[0x0110] = 'ILCE-6400'
+                exif[0x8769] = {0xA002: 6000, 0xA003: height, 0x9003: '2026:12:12 12:34:56'}
+                image.save(root / f'照片-{height}.JPG', quality=94, subsampling=1, exif=exif)
+            exif[0x0112] = 6
+            image.save(root / 'rotated.jpg', subsampling=1, exif=exif)
+            (root / 'damaged.JPEG').write_bytes(b'\xff\xd8\xff\xd9')
+            (root / 'never-open.ARW').write_bytes(b'raw')
+            before = {path: path.read_bytes() for path in root.iterdir()}
+            _, failures = export.export_folder(root, codec)
+            self.assertEqual(failures, 2)
+            output = root / 'Scope239'
+            self.assertEqual(len(list(output.glob('*.jpg'))), 2)
+            for height in (3376, 4000):
+                with self.Image.open(output / f'照片-{height}.JPG.239.jpg') as cropped:
+                    self.assertEqual(cropped.size, (6000, 2512))
+                    self.assertEqual(cropped.format, 'JPEG')
+                    self.assertEqual(cropped.getexif()[0x0110], 'ILCE-6400')
+                    self.assertEqual(cropped.getexif().get_ifd(0x8769)[0xA003], 2512)
+                    self.assertEqual(cropped.getexif().get_ifd(0x8769)[0x9003], '2026:12:12 12:34:56')
+                    self.assertFalse(cropped.getexif().get_ifd(-1))
+            with self.assertRaises(FileExistsError):
+                export.export_folder(root, codec)
+            self.assertEqual(before, {path: path.read_bytes() for path in before})
+
+    def test_diagnostic_builds_and_read_only_transactions(self):
+        if not shutil.which('zig') or not shutil.which('bash'):
+            self.skipTest('Diagnostic toolchain unavailable')
+        from elftools.elf.elffile import ELFFile
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from photo_scope_239_module_qemu import verify_diagnostic
+        finally:
+            sys.path.pop(0)
+        script = ROOT / 'v5-tab7/tools/build_tab7.sh'
+        with tempfile.TemporaryDirectory() as work:
+            for mode in ('guides', 'parse', 'trace', 'copy'):
+                output = Path(work) / mode
+                command = ['bash', str(script), '--photo-diagnostic', mode]
+                environment = dict(os.environ, OUT_DIR=str(output))
+                subprocess.run(command, check=True, env=environment, capture_output=True)
+                self.assertNotEqual(subprocess.run(command, env=environment, capture_output=True).returncode, 0)
+                self.assertFalse((output / 'PhotoScope239.mod').exists())
+                module = (output / f'PhotoScope239.{mode}.smod-test').read_bytes()
+                self.assertEqual(struct.unpack_from('<I', module, 8)[0], 4)
+                self.assertEqual(len(verify_diagnostic(module, mode)), {'guides': 2, 'copy': 10}.get(mode, 3))
+                with self.assertRaises(ValueError):
+                    verify_diagnostic(module, 'parse' if mode != 'parse' else 'trace')
+                with (output / 'photo_scope_239.elf').open('rb') as stream:
+                    elf = ELFFile(stream)
+                    symbols = {entry.name: entry['st_value'] for entry in elf.get_section_by_name('.symtab').iter_symbols()}
+                    code = elf.get_section_by_name('.text').data()
+                self.assertIn(code, module)
+                self.assertEqual('photo_scope_239_before_header' in symbols, mode in ('parse', 'trace'))
+                self.assertEqual('photo_scope_239_prepare_with_workspace' in symbols, mode in ('parse', 'trace'))
+                self.assertEqual('photo_scope_239_lossless_commit' in symbols, mode == 'trace')
+                self.assertEqual(b'/tmp/photo239-443.once' in module, mode == 'trace')
+                if mode == 'copy':
+                    self.assertTrue({'scope_start', 'photo_scope_239_picture', 'photo_scope_239_preview',
+                                     'scope_menu_close', 'scope_view_poll'}.issubset(symbols))
+                    self.assertTrue((output / 'loader/core.bin').is_file())
+                    self.assertEqual(symbols['__smod_bss'], len(code))
+                    pack = json.loads((output / 'photo_scope_239_pack.json').read_bytes())
+                    self.assertEqual(set(pack['reloc_libs']), {'libmpr.so', 'viewUnified2.so', 'libObj.so',
+                                                             'libInfraFsys.so', 'libpthread-2.11.2.so'})
+                    self.assertTrue(all(word['value'] not in ('0x57b0008', '0x57b057b') for word in pack['reloc_words']))
+                if mode == 'parse':
+                    self.exercise_transactions(code, symbols, ['parse-valid', 'parse-busy', 'parse-bad', 'parse-low'])
+                if mode == 'trace':
+                    self.exercise_transactions(code, symbols, ['trace-ok', 'trace-short', 'trace-eintr', 'trace-eio',
+                        'trace-locked', 'trace-unarmed', 'trace-mismatch', 'trace-stale', 'trace-truncated',
+                        'trace-torn', 'trace-late-error', 'trace-sync-failed', 'trace-low', 'trace-restart'])
+            bad = Path(work) / 'bad'
+            self.assertNotEqual(subprocess.run(['bash', str(script), '--photo-diagnostic', 'typo'],
+                                env=dict(os.environ, OUT_DIR=str(bad)), capture_output=True).returncode, 0)
+            self.assertFalse(bad.exists())
+
     def test_compiled_module_keeps_raw_intact_and_rolls_back_failed_remaps(self):
         if not shutil.which('zig'):
             self.skipTest('ARM compiler unavailable')
@@ -500,6 +689,14 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
             elf = ELFFile(stream)
             symbols = {s.name: s['st_value'] for s in elf.get_section_by_name('.symtab').iter_symbols()}
             code = elf.get_section_by_name('.text').data()
+        self.exercise_transactions(code, symbols)
+        self.exercise_native_grid(code, symbols)
+
+    def exercise_transactions(self, code, symbols, diagnostics=None):
+        import unicorn
+        from unicorn import arm_const as arm
+        from integration.tools.photo_scope_239_trace import blank_receipt, decode_trace
+
         small = io.BytesIO()
         self.Image.open(io.BytesIO(self.encode())).resize((160, 120)).save(small, format='JPEG', quality=90)
         image = small.getvalue()
@@ -533,14 +730,23 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                        'physical-two-small-aliases', 'repeated-main-pfn',
                        'pagemap-open-failure', 'pagemap-short-read', 'pagemap-missing-page',
                        'pagemap-partial-eintr', 'pagemap-endless-eintr',
-                       'nonresident-other-page', 'unknown-present-pfn')]
+                       'nonresident-other-page', 'unknown-present-pfn', 'low-memory',
+                       'missing-memfree', 'invalid-memfree', 'capture-memory', 'memory-drop',
+                       'memory-boundary', 'impossible-free', 'empty-rescan', 'missing-preview-map',
+                       'workspace-null', 'unverified-high-map', 'movie-poster',
+                       'reserved-reuse', 'reserved-drop', 'reserved-critical', 'reserved-small-alias',
+                       'reserved-large-alias', 'reserved-large-drop', 'reserved-large-boundary',
+                       'raw-exif-partial', 'raw-data-over-exif', 'raw-data-over-length')]
         scenarios += [('physical-thumbnail-alias', 0, None)]
         scenarios += [('physical-two-small-aliases', 1, None)]
         scenarios += [('physical-thumbnail-alias', None, index) for index in range(2)]
         scenarios += [(name, None, None) for name in ('receipt-short-write', 'receipt-eintr',
                                                      'receipt-write-failure', 'receipt-read-failure')]
+        if diagnostics:
+            scenarios = [(name, None, None) for name in diagnostics]
         for scenario, fail_fixed, fail_allocation in scenarios:
             with self.subTest(scenario=scenario, fail_fixed=fail_fixed, fail_allocation=fail_allocation):
+                main = image[2:]
                 machine = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_THUMB)
                 machine.mem_map(0x10000, 0x10000)
                 machine.mem_write(0x10000, code)
@@ -551,6 +757,14 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                 machine.reg_write(arm.UC_ARM_REG_FPEXC, 0x40000000)
                 bss = 0x10000 + symbols['__smod_bss']
                 machine.mem_write(bss, struct.pack('<I', not scenario.startswith('default-off')))
+                if scenario == 'parse-busy':
+                    machine.mem_write(bss + 4, struct.pack('<I', 1))
+                reserved = scenario.startswith('reserved-')
+                if reserved:
+                    machine.mem_map(0x1800000, 0x20000)
+                    machine.mem_write(0x1800000, b'\xff' * 0x20000)
+                    machine.mem_write(bss + 24, struct.pack('<I', 0x1800000))
+                machine.mem_write(0x21D000, b'\xa5' * 256)
                 info_address, exif_address = 0x200000, 0x202000
                 info = bytearray(0xD48)
                 struct.pack_into('<I', info, 0, exif_address)
@@ -587,7 +801,7 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                 elif scenario == 'padding-raw':
                     struct.pack_into('<2I', info, 0xC08 + 0xB0, source_addresses[0] + main_pages, len(raw))
                     machine.mem_write(source_addresses[0] + main_pages, raw)
-                elif scenario == 'malformed' or scenario.startswith('receipt-'):
+                elif scenario in ('malformed', 'parse-bad') or scenario.startswith('receipt-'):
                     machine.mem_write(source_addresses[2] + 164, b'\xff\xc2')
                 elif scenario == 'unmapped-exif':
                     struct.pack_into('<I', info, 0, 0x300000)
@@ -595,6 +809,8 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                     struct.pack_into('<I', info, 0, exif_address + 1)
                 elif scenario == 'exif-dimension-mismatch':
                     machine.mem_write(exif_address + 0x5C, struct.pack('<I', 161))
+                elif scenario == 'movie-poster':
+                    machine.mem_write(exif_address + 0x5C, struct.pack('<2I', 1280, 720))
                 elif scenario == 'unmapped-main':
                     struct.pack_into('<I', info, 0x90, 0x300000)
                 elif scenario == 'unaligned-main':
@@ -609,6 +825,12 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                     struct.pack_into('<I', info, 0xB0, exif_address)
                 elif scenario == 'raw-exif-alias':
                     struct.pack_into('<I', info, 0xC08, source_addresses[2])
+                elif scenario == 'raw-exif-partial':
+                    struct.pack_into('<I', info, 0xC08, exif_address + 4)
+                elif scenario == 'raw-data-over-exif':
+                    struct.pack_into('<2I', info, 0xC08 + 0xB0, exif_address + 0x60, 4)
+                elif scenario == 'raw-data-over-length':
+                    struct.pack_into('<2I', info, 0xC08 + 0xB0, info_address + 0x94, 4)
                 machine.mem_write(info_address, bytes(info))
                 originals = [bytes(machine.mem_read(address, 0x20000)) for address in source_addresses]
                 original_exif = bytes(machine.mem_read(exif_address, 0x6C))
@@ -633,18 +855,48 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                 maps_cursor = 0
                 pagemap_cursor = 0
                 pagemap_reads = 0
+                pagemap_opened = False
                 mem_cursor = 0
                 receipt_writes = 0
                 meminfo = b'MemTotal: 112544 kB\nMemFree: 6820 kB\n'
+                memory_reads = 0
+                if scenario in ('low-memory', 'trace-low', 'parse-low'):
+                    meminfo = b'MemFree: 1916 kB\nCached: 42792 kB\n'
+                elif scenario == 'memory-boundary':
+                    meminfo = b'MemFree: 1920 kB\n'
+                elif scenario in ('reserved-large-drop', 'reserved-large-boundary'):
+                    meminfo = b'MemFree: 1056 kB\n'
+                elif reserved:
+                    meminfo = b'MemFree: 252 kB\n' if scenario == 'reserved-critical' else b'MemFree: 536 kB\n'
+                elif scenario == 'impossible-free':
+                    meminfo = b'MemFree: 912544 kB\n'
+                elif scenario == 'missing-memfree':
+                    meminfo = b'Cached: 42792 kB\n'
+                elif scenario == 'invalid-memfree':
+                    meminfo = b'MemFree: 5212x kB\n'
+                elif scenario in ('capture-memory', 'memory-drop'):
+                    meminfo = b'MemTotal:         112544 kB\nMemFree:            5212 kB\n'
                 allocations = []
                 fixed = []
                 fixed_extents = []
                 allocation_calls = []
                 syscalls = []
                 failure_receipt = bytearray()
+                events = bytearray()
+                ticket = b'abc12345'
+                trace = bytearray(blank_receipt(ticket))
+                if scenario == 'trace-stale':
+                    trace[-1] = 1
+                elif scenario == 'trace-truncated':
+                    trace = trace[:-1]
+                trace_initial = bytes(trace)
+                trace_offset = trace_writes = syncs = 0
+                trace_open = False
 
                 def syscall(vm, _number, _data):
                     nonlocal maps_cursor, mem_cursor, receipt_writes, pagemap_cursor, pagemap_reads
+                    nonlocal memory_reads, meminfo, pagemap_opened
+                    nonlocal trace_offset, trace_writes, trace_open, syncs
                     number = vm.reg_read(arm.UC_ARM_REG_R7)
                     syscalls.append(number)
                     registers = [vm.reg_read(getattr(arm, f'UC_ARM_REG_R{i}')) for i in range(6)]
@@ -658,18 +910,18 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                             if index == fail_fixed:
                                 vm.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFF4)
                                 return
+                            self.assertEqual(vm.mem_read(source, size), vm.mem_read(address, size))
                             vm.mem_write(address, bytes(vm.mem_read(source, size)))
-                            # Track the split VMA: only the backup half remains
-                            # at scratch after mremap moves its output pages.
-                            allocation = next(item for item in allocations
-                                              if item == (source - size, size * 2))
                             vm.mem_unmap(source, size)
-                            allocations[allocations.index(allocation)] = (source - size, size)
+                            allocations.remove((source, size))
                         else:
                             address, size = registers[:2]
                             self.assertEqual(address, 0)
                             index = len(allocation_calls)
                             allocation_calls.append(size)
+                            if scenario == 'workspace-null':
+                                vm.reg_write(arm.UC_ARM_REG_R0, 0)
+                                return
                             if index == fail_allocation:
                                 vm.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFF4)
                                 return
@@ -685,7 +937,19 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                         vm.reg_write(arm.UC_ARM_REG_R0, 0)
                     elif number == 5:
                         text = bytes(vm.mem_read(registers[0], 64)).split(b'\0')[0]
-                        if text == b'/proc/self/maps' and scenario != 'maps-open-failure':
+                        if text == b'/tmp_bt/mods/photo_scope_239.log' and diagnostics:
+                            vm.reg_write(arm.UC_ARM_REG_R0, 13)
+                        elif text == b'/tmp_bt/mods/photo239-443.arm':
+                            self.assertTrue(scenario.startswith('trace-'))
+                            self.assertEqual(registers[1:3], [0o104000, 0])
+                            vm.reg_write(arm.UC_ARM_REG_R0, 0xfffffffe if scenario == 'trace-unarmed' else 14)
+                        elif text == b'/tmp/photo239-443.once':
+                            self.assertTrue(scenario.startswith('trace-'))
+                            self.assertEqual(registers[1:3], [0o104002, 0])
+                            self.assertFalse(trace_open)
+                            trace_open = True
+                            vm.reg_write(arm.UC_ARM_REG_R0, 15)
+                        elif text == b'/proc/self/maps' and scenario != 'maps-open-failure':
                             maps_cursor = 0
                             vm.reg_write(arm.UC_ARM_REG_R0, 9)
                         elif text == b'/tmp_bt/mods/photo_scope_239.failure':
@@ -693,13 +957,30 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                             failure_receipt.clear()
                             vm.reg_write(arm.UC_ARM_REG_R0, 10)
                         elif text == b'/proc/meminfo':
+                            memory_reads += 1
+                            if scenario == 'memory-drop' and memory_reads > 1:
+                                meminfo = b'MemFree: 1788 kB\n'
+                            if scenario == 'reserved-drop' and memory_reads > 1:
+                                meminfo = b'MemFree: 252 kB\n'
+                            if scenario in ('reserved-large-drop', 'reserved-large-boundary') and memory_reads > 2:
+                                meminfo = b'MemFree: 1020 kB\n' if scenario == 'reserved-large-drop' else b'MemFree: 1024 kB\n'
                             mem_cursor = 0
                             vm.reg_write(arm.UC_ARM_REG_R0, 11)
                         elif text == b'/proc/self/pagemap' and scenario != 'pagemap-open-failure':
+                            pagemap_opened = True
                             vm.reg_write(arm.UC_ARM_REG_R0, 12)
                         else:
                             vm.reg_write(arm.UC_ARM_REG_R0, 0xFFFFFFFE)
                     elif number == 3:
+                        if registers[0] in (14, 15):
+                            if registers[0] == 14:
+                                chunk = b'bad12345' if scenario == 'trace-mismatch' else ticket
+                            else:
+                                chunk = bytes(trace[trace_offset:trace_offset + registers[2]])
+                                trace_offset += len(chunk)
+                            vm.mem_write(registers[1], chunk)
+                            vm.reg_write(arm.UC_ARM_REG_R0, len(chunk))
+                            return
                         if registers[0] == 12:
                             pagemap_reads += 1
                             if scenario == 'pagemap-short-read':
@@ -714,8 +995,12 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                             for page in range(pagemap_cursor // 8, end):
                                 pfn = page
                                 if scenario in ('physical-thumbnail-alias', 'unlisted-thumbnail-alias',
-                                                'physical-two-small-aliases') and page == 0x700000 // 4096:
+                                                'physical-two-small-aliases', 'reserved-small-alias') and page == 0x700000 // 4096:
                                     pfn = source_addresses[1] // 4096
+                                if scenario.startswith('reserved-large-') and page == 0x700000 // 4096:
+                                    pfn = source_addresses[2] // 4096
+                                if reserved and page == source_addresses[0] // 4096:
+                                    pfn = 0xf0000
                                 if scenario in ('physical-main-alias', 'unlisted-main-alias',
                                                 'writeonly-main-alias') and page == 0x700000 // 4096:
                                     pfn = source_addresses[0] // 4096
@@ -746,11 +1031,43 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                             chunk = meminfo[mem_cursor:mem_cursor + min(29, registers[2])]
                             mem_cursor += len(chunk)
                         else:
-                            chunk = maps[maps_cursor:maps_cursor + min(29, registers[2])]
+                            snapshot = maps
+                            if scenario == 'unverified-high-map':
+                                snapshot += b'70000000-70001000 rw-p 00000000 00:00 0\n'
+                            if pagemap_opened:
+                                if scenario == 'empty-rescan':
+                                    snapshot = b''
+                                if scenario == 'missing-preview-map':
+                                    snapshot = b''.join(maps.splitlines(keepends=True)[:3])
+                            chunk = snapshot[maps_cursor:maps_cursor + min(29, registers[2])]
                             maps_cursor += len(chunk)
                         vm.mem_write(registers[1], chunk)
                         vm.reg_write(arm.UC_ARM_REG_R0, len(chunk))
                     elif number == 4:
+                        if registers[0] == 13:
+                            events.extend(vm.mem_read(registers[1], registers[2]))
+                            vm.reg_write(arm.UC_ARM_REG_R0, registers[2])
+                            return
+                        if registers[0] == 15:
+                            trace_writes += 1
+                            self.assertTrue(trace_open)
+                            self.assertGreaterEqual(trace_offset, 512)
+                            self.assertLessEqual(trace_offset % 512 + registers[2], 48)
+                            if scenario == 'trace-eintr' and trace_writes == 1:
+                                vm.reg_write(arm.UC_ARM_REG_R0, 0xfffffffc)
+                                return
+                            if ((scenario == 'trace-eio' and trace_writes == 3) or
+                                    (scenario == 'trace-late-error' and trace_writes == 6) or
+                                    (scenario == 'trace-torn' and trace_writes == 4)):
+                                vm.reg_write(arm.UC_ARM_REG_R0, 0xfffffffb)
+                                return
+                            count = registers[2]
+                            if scenario == 'trace-short' or scenario == 'trace-torn' and trace_writes == 3:
+                                count = min(count, 13)
+                            trace[trace_offset:trace_offset + count] = vm.mem_read(registers[1], count)
+                            trace_offset += count
+                            vm.reg_write(arm.UC_ARM_REG_R0, count)
+                            return
                         self.assertEqual(registers[0], 10)
                         receipt_writes += 1
                         if (scenario == 'receipt-eintr' and receipt_writes == 1 or
@@ -761,14 +1078,28 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                         failure_receipt.extend(vm.mem_read(registers[1], count))
                         vm.reg_write(arm.UC_ARM_REG_R0, count)
                     elif number == 6:
-                        self.assertIn(registers[0], (9, 10, 11, 12))
+                        self.assertIn(registers[0], (9, 10, 11, 12, 13, 14, 15))
+                        if registers[0] == 15:
+                            self.assertTrue(trace_open)
+                            trace_open = False
                         vm.reg_write(arm.UC_ARM_REG_R0, 0)
                     elif number == 19:
+                        if registers[0] == 15:
+                            trace_offset = len(trace) if registers[2] == 2 else registers[1]
+                            vm.reg_write(arm.UC_ARM_REG_R0, trace_offset)
+                            return
                         self.assertEqual(registers[0], 12)
                         pagemap_cursor = registers[1]
                         vm.reg_write(arm.UC_ARM_REG_R0, pagemap_cursor)
                     elif number == 39:
                         vm.reg_write(arm.UC_ARM_REG_R0, 0)
+                    elif number == 143:
+                        self.assertEqual(registers[:2], [15, 6])
+                        vm.reg_write(arm.UC_ARM_REG_R0, 0xfffffff5 if scenario == 'trace-locked' else 0)
+                    elif number == 118:
+                        self.assertEqual(registers[0], 15)
+                        syncs += 1
+                        vm.reg_write(arm.UC_ARM_REG_R0, 0xfffffffb if scenario == 'trace-sync-failed' else 0)
                     elif number == 263:
                         self.assertEqual(registers[0], 1)
                         vm.mem_write(registers[1], struct.pack('<2I', 100, 0))
@@ -777,12 +1108,31 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                         raise AssertionError(f'Unexpected syscall {number}')
 
                 machine.hook_add(unicorn.UC_HOOK_INTR, syscall)
-                for call in range(2 if scenario == 'success' else 1):
+                calls = 5 if scenario == 'success' else 3 if scenario == 'trace-restart' else 1
+                for call in range(calls):
+                    mismatch = scenario == 'success' and call == 2
+                    if call == 3:
+                        alternate = io.BytesIO()
+                        self.Image.new('RGB', (160, 120), (90, 30, 10)).save(alternate, format='JPEG')
+                        main = alternate.getvalue()[2:]
+                        struct.pack_into('<I', info, 0x94, len(main))
+                        for address, segment in zip(source_addresses, (main, thumbnail, preview)):
+                            machine.mem_write(address, segment)
+                        machine.mem_write(exif_address, original_exif)
                     if call:
                         # The stock writer reconstructs JpgInfo for its second pass.
                         machine.mem_write(info_address, bytes(info))
                         # OFF must finish an already-cropped file's second header pass.
-                        machine.mem_write(bss, struct.pack('<I', 0))
+                        machine.mem_write(bss, struct.pack('<I', int(call == 3)))
+                        if mismatch:
+                            machine.mem_write(info_address + 0x94, struct.pack('<I', len(main) + 1))
+                        if scenario == 'trace-restart':
+                            machine.mem_write(exif_address, original_exif)
+                            for address, data in zip(source_addresses, originals):
+                                machine.mem_write(address, data)
+                            if call == 2:
+                                machine.mem_write(bss, bytes(8192))
+                            machine.mem_write(bss, struct.pack('<I', 1))
                     argument = {'null-info': 0, 'default-off-invalid-info': 0,
                                 'unmapped-info': 0x300000,
                                 'unaligned-info': info_address + 1}.get(scenario, info_address)
@@ -802,6 +1152,37 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                         self.assertEqual(machine.reg_read(arm.UC_ARM_REG_R0), 0xFFFFFFFF)
                         self.assertEqual(bytes(machine.mem_read(bss, 4)), bytes(4))
                     actual = bytes(machine.mem_read(info_address, len(info)))
+                    trace_committed = False
+                    if scenario.startswith('parse-'):
+                        self.assertFalse(pagemap_opened or fixed or failure_receipt)
+                        self.assertNotIn(162, syscalls)
+                        self.assertEqual(events.count(b'parse-ok\n'), int(scenario == 'parse-valid'))
+                        self.assertEqual(allocation_calls, [] if scenario in ('parse-low', 'parse-busy') else [131072])
+                        self.assertEqual(b'crop-failed' in events, scenario in ('parse-low', 'parse-bad'))
+                    if scenario.startswith('trace-'):
+                        self.assertFalse(trace_open)
+                        self.assertLessEqual(syncs, 7)
+                        trace_committed = not call and scenario in ('trace-ok', 'trace-short', 'trace-eintr',
+                                                                     'trace-late-error', 'trace-restart')
+                        if scenario in ('trace-unarmed', 'trace-locked', 'trace-mismatch', 'trace-stale', 'trace-truncated'):
+                            self.assertEqual(trace_writes, 0)
+                            self.assertEqual(trace, trace_initial)
+                            self.assertFalse(allocation_calls)
+                        else:
+                            decoded = decode_trace(bytes(trace), ticket)
+                            expected_trace = {'trace-eio': ('partial', 2), 'trace-torn': ('invalid-tail', 2),
+                                              'trace-late-error': ('partial', 5), 'trace-low': ('rejected', 2),
+                                              'trace-sync-failed': ('partial', 1)}
+                            self.assertEqual((decoded['status'], len(decoded['records'])),
+                                             expected_trace.get(scenario, ('committed', 7)))
+                            if scenario == 'trace-restart':
+                                self.assertEqual(trace_writes, 7)
+                                self.assertEqual(events.count(b'jpeg-cropped'), 1)
+                            with self.assertRaises(ValueError):
+                                decode_trace(bytes(trace), b'deadbeef')
+                    if mismatch:
+                        self.assertEqual(struct.unpack_from('<I', actual, 0x94)[0], len(main) + 1)
+                        continue
                     if failure_receipt:
                         magic, saved_info, saved_exif, saved_raw, segment, stage, raw_bytes = struct.unpack_from(
                             '<7I', failure_receipt)
@@ -841,13 +1222,33 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                                           'raw-exif-alias': 3}
                         if scenario in expected_stage:
                             self.assertEqual(stage, expected_stage[scenario])
-                    if scenario in ('success', 'page-vma', 'padding-raw', 'pagemap-partial-eintr',
-                                    'nonresident-other-page') or (
+                    if scenario in ('low-memory', 'missing-memfree', 'invalid-memfree', 'impossible-free'):
+                        self.assertFalse(allocation_calls)
+                    if scenario == 'movie-poster':
+                        self.assertEqual(memory_reads, 0)
+                        self.assertFalse(allocation_calls)
+                        self.assertEqual(bytes(machine.mem_read(bss + 8, 8)), bytes(8))
+                    if scenario in ('empty-rescan', 'missing-preview-map', 'unverified-high-map'):
+                        self.assertTrue(pagemap_opened)
+                    if reserved:
+                        self.assertEqual(struct.unpack('<I', machine.mem_read(bss + 24, 4))[0], 0x1800000)
+                        if scenario == 'reserved-small-alias':
+                            self.assertEqual(allocation_calls, [(len(thumbnail) + 4095) & ~4095])
+                        elif scenario in ('reserved-large-drop', 'reserved-large-boundary'):
+                            self.assertEqual(allocation_calls, [32768])
+                            self.assertEqual(memory_reads, 3)
+                        else:
+                            self.assertFalse(allocation_calls)
+                    if trace_committed or scenario in ('success', 'page-vma', 'padding-raw', 'pagemap-partial-eintr', 'capture-memory',
+                                    'nonresident-other-page', 'memory-boundary', 'reserved-reuse', 'reserved-small-alias',
+                                    'reserved-large-boundary') or (
                             scenario in ('physical-thumbnail-alias', 'unlisted-thumbnail-alias',
                                          'physical-two-small-aliases') and fail_fixed is None and fail_allocation is None) or (
                             adjacent and fail_fixed is None and fail_allocation is None):
                         self.assertEqual(struct.unpack('<I', machine.mem_read(exif_address + 0x60, 4))[0],
                                          expected_crop.height)
+                        self.assertLessEqual(sum(allocation_calls), 0x50000)
+                        self.assertEqual(bytes(machine.mem_read(0x21D000, 256)), b'\xa5' * 256)
                         for index, data in enumerate((main, thumbnail, preview)):
                             size = struct.unpack_from('<I', actual, 0x94 + index * 16)[0]
                             cropped = bytes(machine.mem_read(source_addresses[index], size))
@@ -875,6 +1276,10 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                             self.assertEqual(fixed, [])
                         if scenario.startswith('default-off'):
                             self.assertEqual(syscalls, [])
+
+    def exercise_native_grid(self, code, symbols):
+        import unicorn
+        from unicorn import arm_const as arm
 
         firmware = os.environ.get('A6400_SCOPE_FIRMWARE_ROOT')
         if not firmware:
@@ -1095,8 +1500,15 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
                            '    mod.code_size = 0x1000; mod.map_size = 0x2000;\n'
                            '    const char *name = label == 0 ? "超宽幅" :\n'
                            '                       label == 1 ? "照片 2.39:1" :\n'
-                           '                       label == 4 ? "視頻寬銀幕" : "OtherMod";\n'
+                           '                       label >= 4 ? "視頻寬銀幕" : "OtherMod";\n'
                            '    for (unsigned i = 0; name[i]; ++i) mod.name[i] = name[i];\n'
+                           '    if (label == 5) { toggle_ex(&mod, 1); return mod.enabled; }\n'
+                           '    if (label == 6) {\n'
+                           '        mod.present = 1; mod.off_called = 1; mod.extra_size = 128;\n'
+                           '        mod.flags = SMOD_V2_FLAG_SUBMENU; mod.sub_count = 1;\n'
+                           '        mod.sub_items[0].opt_count = 3;\n'
+                           '        return !ml_strcmp(state_text_top(&mod, LANG_ZH_CN), "未保存");\n'
+                           '    }\n'
                            '    int started = start_lifecycle(&mod, 1);\n'
                            '    return started | mod.enabled << 1 | mod.invalid << 2 | mod.off_called << 3;\n'
                            '}\n', encoding='utf-8')
@@ -1135,10 +1547,12 @@ uint32_t geometry(const uint8_t *input, size_t bytes, uint32_t payload_offset,
 
         machine.hook_add(unicorn.UC_HOOK_INTR, syscall)
         for label, enabled, expected in ((0, 0, 12), (1, 0, 12), (0, 1, 3), (1, 1, 3),
-                                         (2, 0, 3), (3, 0, 3), (4, 0, 12), (4, 1, 3)):
+                                         (2, 0, 3), (3, 0, 3), (4, 0, 12), (4, 1, 3),
+                                         (5, 1, 0), (6, 1, 1), (6, 0, 0)):
             with self.subTest(label=label, enabled=enabled):
-                machine.mem_write(0x401000, struct.pack('<2I', enabled if label != 4 else 2,
-                                                       enabled if label == 4 else 0))
+                machine.mem_write(0x401000, struct.pack('<2I', enabled if label < 4 else
+                                                       2 | (enabled << 8 if label == 6 else 0),
+                                                       enabled if label >= 4 else 0))
                 machine.reg_write(arm.UC_ARM_REG_R0, label)
                 machine.reg_write(arm.UC_ARM_REG_SP, 0x50F000)
                 machine.reg_write(arm.UC_ARM_REG_LR, 0x600001)
