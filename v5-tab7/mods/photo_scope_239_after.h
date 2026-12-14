@@ -49,20 +49,29 @@ void scope_note_write(uint32_t owner, const uint32_t *response) {
     scope_written(SCOPE_GATE, owner, response, response ? (const char *)response[8] : 0);
 }
 
+static void scope_queued(uint32_t generation) {
+    scope_status(generation, 3u);
+}
+
 void scope_note_flush(uint32_t owner, const uint32_t *response) {
-    scope_flushed(SCOPE_GATE, owner, response);
+    scope_flushed(SCOPE_GATE, owner, response, scope_queued);
 }
 
 void scope_note_unmount(void) {
     uint32_t generation = scope_cancel(SCOPE_GATE);
+    __atomic_store_n(&SCOPE_GATE->history_volume, generation << 1, __ATOMIC_RELEASE);
     if (scope_current(SCOPE_GATE, generation)) __atomic_store_n(&ST->next_image, generation << 8, __ATOMIC_RELEASE);
 }
 
-static int scope_allowed(uint32_t generation) {
+static __attribute__((noinline)) int scope_allowed(uint32_t generation) {
     uint32_t (*movie_mode)(void) = (void *)0x1573a2d0u;
     if (!scope_current(SCOPE_GATE, generation)) return 0;
     if (!movie_mode()) return 1;
-    scope_cancel(SCOPE_GATE);
+    uint32_t saving = (generation << 8) | 3u;
+    __atomic_compare_exchange_n(&ST->next_image, &saving, (generation << 8) | 4u, 0,
+                                __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    __atomic_compare_exchange_n(&SCOPE_GATE->generation, &generation, generation + 1u, 0,
+                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     return 0;
 }
 
@@ -86,10 +95,13 @@ static void scope_process(const ScopeJob *job, uint8_t *scratch, ScopeRecent *re
         return;
     }
     ScopeIo io;
-    scope_status(job->generation, 3u);
     uint32_t started = monotonic_ms();
     int status = scope_copy(job, &io, scratch, SCOPE_CAPACITY);
+    uint32_t volume = __atomic_load_n(&SCOPE_GATE->history_volume, __ATOMIC_ACQUIRE);
     if (!status && scope_current(SCOPE_GATE, job->generation)) {
+        uint32_t updated = (volume & ~1u) | (job->path[0] == 'B');
+        __atomic_compare_exchange_n(&SCOPE_GATE->history_volume, &volume, updated, 0,
+                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
         scope_target(recent->path, job->path);
         recent->generation = job->generation;
         recent->checksum = io.checksum;

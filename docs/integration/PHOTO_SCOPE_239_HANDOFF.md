@@ -1,6 +1,44 @@
 # PhotoScope239 当前交接
 
-## 469 当前状态（2026-12-14）
+## 471 当前状态（2026-12-14）
+
+**机身仍是仅照片 467，本地提交 `c248cb3`。保留 467、461 和 444 A。** 470 改进另存、保存等待和历史盘符；471 改离线工具，未改实机、未生成安装包。不要接触设备、USB、原卡、驱动或照片库；不推进原厂相册登记。不要把工作区当成已实拍版本。未另行授权不安装、推送、发布或关闭 Issue。
+
+1. 先看 [照片 471](PHOTO_SCOPE_239.md) 和 [视频 471](MOVIE_SCOPE_235.md)。新证据根 `artifacts/test-reports/scope-offline-471/`。`verified-pack.json` 最终照片模块 SHA-256 `4b902e1d102c84a63fe36f3ae851adce3ece2f0f6efcbcafcd8b5bab7dc0b648`，与 470 最终构建相同；旧 `history470`、`single470b` 和 `double470` 不是此模块。
+2. 初查 Windows 116 项，113 通过、3 跳过。获准后在断网容器复建，最终 `regression-menu.log` 263 项全部通过。`SHA256SUMS` 共 357 项，在容器和 Windows 分别校验通过；清单 SHA-256 `0f2e0bb59b95ba5bc7d7787ca9361bfe11b2c61f6c9ed5b89d6d1fc03a38955f`。含下述失败现场，不是 357 项功能测试。所有合成媒体、报告只保留在本地。
+3. `history`、`low`、`menu`、`lines-retry` 通过，分别覆盖关开后历史翻页与原片对照、1052 KiB 模拟拒绝后恢复、视频三态和黑幕 LCD/EVF、参考线短录后 RAW+JPEG 回拍。`lines` 在取景界面误发导航键，未录像；后续增加菜单核对。复测时菜单正常出现，未触发重试分支。没有确认真机上的历史漏报原因、长时间稳定性或另存耗时。
+4. `stock`、`stock-idle` 和 `double` 均第二次 REC 无新通道或编码，没到第二次停录和回拍。保留 `error`，不以单段替代。查 `before_second_key`、`recording_checks`、`movie_memory_kib`、`movie-codec.jsonl`、`movie_files` 和 `first-clip-only.json`。按键前首段摘要与导出一致不证明关闭。两段间不进入菜单也可复现；优先核实原厂通道启动前的路径，不凭未建模寄存器读写认定根因。组合包不放行。
+
+本机快速回归（项目根目录，无设备）：
+
+```sh
+python -B -m unittest test_movie_scope_235.RecordingTests test_photo_scope_239_import_probe test_photo_scope_239_native_playback test_scope_recovery.UpgradeFixtureTests
+```
+
+下列命令仅用于已准备好原有固件缓存、配套 QEMU 和合成卡的隔离环境。`--photo-diagnostic copy` 使用独立配套核心；从普通构建仅取 `MovieScope235.mod`，不替换照片或核心。`/tmp/verified471`、`/tmp/normal471` 和报告目录均须未使用。
+
+```bash
+OUT_DIR=/tmp/verified471 bash v5-tab7/tools/build_tab7.sh --photo-diagnostic copy
+OUT_DIR=/tmp/normal471 bash v5-tab7/tools/build_tab7.sh
+cp /tmp/normal471/MovieScope235.mod /tmp/verified471/
+cp /tmp/verified471/PhotoScope239.copy.smod-test /tmp/verified471/PhotoScope239.mod
+sha256sum /tmp/verified471/{PhotoScope239.copy.smod-test,MovieScope235.mod,loader/core.bin}
+python3 -B -m unittest -v test_photo_scope_239_{album,worker,import_probe,native_playback,copy,raw,picture,preview,stream,queue,lossless} test_photo_scope_239 test_movie_scope_235 test_pc_remote_timeline test_scope_recovery test_v5_tab7
+runner=(python3 -B integration/tools/photo_scope_239_module_qemu.py --firmware-root "$A6400_SCOPE_FIRMWARE_ROOT" --data-dir "$DATA_DIR" --native-wide --raw-jpeg)
+photo=(--build-dir /tmp/verified471 --diagnostic copy --menu-check)
+movie=(--movie-check --movie-lens selp1650 --movie-seconds 2 --movie-memory)
+"${runner[@]}" "${photo[@]}" --out-dir /reports/history --shots 2 --album-check --album-reenable --album-pages 3 --album-half-exit --off-check
+"${runner[@]}" "${photo[@]}" --out-dir /reports/low --shots 2 --deny-copy-memory --album-check --album-half-exit
+"${runner[@]}" "${photo[@]}" "${movie[@]}" --out-dir /reports/lines --shots 1 --with-movie --movie-mode lines --movie-once
+"${runner[@]}" "${movie[@]}" --out-dir /reports/stock --shots 1 --stock-movie
+"${runner[@]}" "${movie[@]}" --out-dir /reports/stock-idle --shots 1 --stock-movie --stock-skip-menu
+"${runner[@]}" "${photo[@]}" "${movie[@]}" --out-dir /reports/double --shots 1 --with-movie --movie-mode mask
+python3 -B integration/tools/movie_scope_235_qemu.py --firmware-root "$A6400_SCOPE_FIRMWARE_ROOT" --data-dir "$DATA_DIR" --build-dir /tmp/verified471 --out-dir /reports/menu --mode mask --record-seconds 2 --evf-check --menu-check --with-photo --lens selp1650 --movie-memory
+```
+
+以上是隔离复测命令，不要覆盖已存在的报告。`lines-retry` 与 `lines` 参数相同，只更换输出目录并使用修正菜单检查后的脚本。视频独立入口用 `--menu-check` 验证三态，不能用组合入口预置配置代替点击。`--movie-memory` 和按键前卡读取对时序有一定影响，分阶段采样不等于峰值。
+
+## 469 实机基线（2026-12-14）
 
 机身最后安装 467 `464a0a39206aa5d0`，已实拍验证单张 JPEG 和独立副本回放。不要重装。本节及照片文档 469 取代下方旧计划：原厂导入不再推进。优化后台耗时、保存提示和历史浏览，分别核对 RAW+JPEG、连续拍摄和 #3 组合切换。新的真机操作、安装、推送、发布和关闭 Issue 均须另行授权。
 

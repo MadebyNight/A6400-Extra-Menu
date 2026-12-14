@@ -2,6 +2,7 @@ import ctypes
 import hashlib
 import io
 from pathlib import Path
+import random
 import shutil
 import struct
 import subprocess
@@ -27,8 +28,9 @@ def entry(tag, kind, count, value):
     return struct.pack('<HHII', tag, kind, count, value)
 
 
-def frame(height, orientation=1):
-    source = Image.linear_gradient('L').resize((6000, height)).convert('RGB')
+def frame(height, orientation=1, source=None):
+    if source is None:
+        source = Image.linear_gradient('L').resize((6000, height)).convert('RGB')
     source.paste((31, 240, 117), (53, 613, 5901, 740))
     source.paste((203, 42, 69), (2900, 2000, 5901, 2960))
     encoded = io.BytesIO()
@@ -182,6 +184,23 @@ class StreamTests(unittest.TestCase):
             self.assertEqual(result, -1)
         self.assertFalse(transfers)
         self.assertEqual(scratch.raw, bytes(size + 8))
+
+    def test_textured_scan_preserves_stuffing_and_rejects_early_marker_in_discarded_rows(self):
+        pattern = Image.frombytes('RGB', (6000, 384), random.Random(470).randbytes(6000 * 384 * 3))
+        source = Image.new('RGB', (6000, 3376), (93, 41, 129))
+        for offset in (296, 1496, 2744):
+            source.paste(pattern, (0, offset))
+        data = frame(3376, source=source)
+        result = self.convert(data)
+        self.assertEqual(result, self.convert(data, limit=509))
+        self.assertGreater(result.count(b'\xff\0'), 1000)
+        with Image.open(io.BytesIO(data)) as original, Image.open(io.BytesIO(result)) as saved:
+            self.assertIsNone(ImageChops.difference(original.crop((0, 432, 6000, 2944)), saved).getbbox())
+        main_end = struct.unpack_from('<I', data, data.index(b'MPF\0') + 58)[0]
+        for start in (data.index(b'\xff\xda') + 16, len(data) // 2, main_end - 65536):
+            offset = data.index(b'\xff\0', start, main_end)
+            with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, 'JPEG stream rejected: -3'):
+                self.convert(data[:offset] + b'\xff\xd9' + data[offset + 2:])
 
     def test_reject_malformed_main_and_incomplete_mpo(self):
         data = self.frames[3376]

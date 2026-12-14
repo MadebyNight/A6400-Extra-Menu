@@ -1,6 +1,7 @@
 """Run the compiled movie marker extension on ARM with bounded native UI calls."""
 
 from pathlib import Path
+import hashlib
 import json
 import os
 import shutil
@@ -15,6 +16,154 @@ ROOT = Path(__file__).resolve().parent
 
 
 class RecordingTests(unittest.TestCase):
+    def test_transition_memory_is_a_guest_sample_not_cache_or_peak(self):
+        from unittest.mock import Mock
+
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from photo_scope_239_module_qemu import sample_movie_memory
+        finally:
+            sys.path.pop(0)
+        session = Mock()
+        reply = ('/ # cat /proc/uptime /proc/meminfo\r\n114.63 69.41\r\nMemTotal: 112544 kB\r\n'
+                 'MemFree:  1052 kB\r\nCached: 50000 kB\r\nSwapTotal: 0 kB\r\n/ # ')
+        session.sh.return_value = reply
+        report = {}
+        sample_movie_memory(session, report, 2, 'first_check')
+        self.assertEqual(report['movie_memory_kib'], [{'cycle': 2, 'stage': 'first_check', 'uptime': 114.63,
+                                                       'MemTotal': 112544, 'MemFree': 1052, 'SwapTotal': 0}])
+        for invalid in (reply.replace('114.63', '114'), reply.replace('MemFree:', 'Cached:'),
+                        reply.replace('1052', '112545'), reply + '\nMemFree: invalid kB'):
+            session.sh.return_value = invalid
+            with self.subTest(reply=invalid), self.assertRaises(ValueError):
+                sample_movie_memory(session, report, 2, 'start_timeout')
+        self.assertEqual(len(report['movie_memory_kib']), 1)
+
+    def test_menu_receipts_require_each_selection_on_the_movie_row_even_when_repeated(self):
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from movie_scope_235_qemu import verify_movie_menu
+        finally:
+            sys.path.pop(0)
+        choices = [0, 1, 2, 2]
+        log = ('popup_open 00000102\npopup_sel 00000100\n'
+               'popup_open 00000100\npopup_sel 00000101\n'
+               'popup_open 00000101\nmod_off 1d3ae000\npopup_sel 00000102\n'
+               'popup_open 00000102\npopup_sel 00000102\n')
+        verify_movie_menu(log, 1, choices)
+        verify_movie_menu(log.replace('0000010', '0000000'), 0, choices)
+        for invalid in (log.rsplit('popup_open', 1)[0], log.replace('00000101', '00000001'),
+                        log.replace('popup_open 00000100', 'popup_open 00000102'), log + log):
+            with self.subTest(log=invalid), self.assertRaises(ValueError):
+                verify_movie_menu(invalid, 1, choices)
+
+    def test_album_reenable_cannot_mask_a_later_failed_off_or_processing_while_off(self):
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from photo_scope_239_module_qemu import verify_photo_switches
+        finally:
+            sys.path.pop(0)
+        history = 'enabled\ncopy-saved\ndisabled\nfree-kib\n00000548\nenabled\nview-closed\n'
+        expected = ['enabled', 'disabled', 'enabled', 'disabled']
+        verify_photo_switches(history + 'copy-saved\ndisabled\n', expected)
+        for invalid in (history, history + 'disabled\ncopy-ms\n',
+                        history.replace('free-kib', 'copy-failed') + 'disabled\n'):
+            with self.subTest(log=invalid), self.assertRaises(ValueError):
+                verify_photo_switches(invalid, expected)
+
+    def test_second_key_snapshot_compares_bytes_without_writing_the_image(self):
+        from unittest.mock import patch
+
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from photo_scope_239_module_qemu import first_clip_snapshot, movie_file_receipts
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory() as folder, patch.object(subprocess, 'run') as read:
+            root = Path(folder)
+            card = root / 'sd.img'
+            sector = bytearray(512)
+            struct.pack_into('<I', sector, 454, 2048)
+            card.write_bytes(sector)
+            clip = root / 'PRIVATE/M4ROOT/CLIP/C0001.MP4'
+            clip.parent.mkdir(parents=True)
+            clip.with_suffix('.XML').write_bytes(b'not a clip')
+            read.return_value = subprocess.CompletedProcess([], 0, b'first', b'')
+            before = first_clip_snapshot(card)
+            self.assertEqual(read.call_args.args[0], ['mcopy', '-i', f'{card}@@1048576',
+                                                      '::/PRIVATE/M4ROOT/CLIP/C0001.MP4', '-'])
+            self.assertEqual(before['sha256'], hashlib.sha256(b'first').hexdigest())
+            self.assertEqual(movie_file_receipts(root, before), [])
+            clip.write_bytes(b'')
+            self.assertEqual(movie_file_receipts(root, before)[0]['bytes'], 0)
+            self.assertFalse(movie_file_receipts(root, before)[0]['matches_before_second_key'])
+            clip.write_bytes(b'other')
+            self.assertFalse(movie_file_receipts(root, before)[0]['matches_before_second_key'])
+            clip.write_bytes(b'first')
+            clip.with_name('C0002.mp4').write_bytes(b'second')
+            first, second = movie_file_receipts(root, before)
+            self.assertTrue(first['matches_before_second_key'])
+            self.assertNotIn('matches_before_second_key', second)
+            self.assertEqual(second['bytes'], 6)
+            self.assertEqual(card.read_bytes(), sector)
+
+    def test_unreadable_snapshot_is_not_an_empty_or_matching_file(self):
+        from unittest.mock import patch
+
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from photo_scope_239_module_qemu import first_clip_snapshot, movie_file_receipts
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory() as folder, patch.object(subprocess, 'run') as read:
+            root = Path(folder)
+            card = root / 'sd.img'
+            card.write_bytes(bytes(512))
+            read.return_value = subprocess.CompletedProcess([], 1, b'partial', b'file not found')
+            before = first_clip_snapshot(card)
+            self.assertEqual(before['error'], 'file not found')
+            clip = root / before['path']
+            clip.parent.mkdir(parents=True)
+            clip.write_bytes(b'partial')
+            self.assertNotIn('matches_before_second_key', movie_file_receipts(root, before)[0])
+            read.side_effect = subprocess.TimeoutExpired('mcopy', 5)
+            self.assertIn('error', first_clip_snapshot(card))
+
+    def test_transition_rejects_photo_processing_before_first_still(self):
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from photo_scope_239_module_qemu import verify_photo_idle
+        finally:
+            sys.path.pop(0)
+        loaded = 'diag-copy\nenabled\n'
+        verify_photo_idle('', False)
+        verify_photo_idle(loaded, True)
+        with self.assertRaises(ValueError):
+            verify_photo_idle(loaded, False)
+        for event in ('jpeg-cropped', 'crop-failed', 'parse-ok', 'copy-ms', 'copy-saved', 'copy-failed',
+                      'memory-low', 'disabled', 'disabled\nenabled'):
+            with self.subTest(event=event), self.assertRaises(ValueError):
+                verify_photo_idle(loaded + event + '\n', True)
+        with self.assertRaises(ValueError):
+            verify_photo_idle('', True)
+
+    def test_stock_idle_interval_removes_only_the_two_menu_keys(self):
+        from unittest.mock import Mock, call
+
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from photo_scope_239_module_qemu import stock_recording_interval
+        finally:
+            sys.path.pop(0)
+        session = Mock()
+        stock_recording_interval(session, session.wait, session.screen, False)
+        self.assertEqual(session.mock_calls, [call.press('menu', settle=0), call.wait(10),
+                                              call.screen('stock-menu-between'), call.press('menu', settle=0),
+                                              call.wait(3)])
+        session.reset_mock()
+        stock_recording_interval(session, session.wait, session.screen, True)
+        self.assertEqual(session.mock_calls, [call.wait(10), call.screen('stock-idle-between'), call.wait(3)])
+
     def test_stock_double_recording_control_excludes_loader_and_mixed_modes(self):
         from types import SimpleNamespace
 
@@ -60,28 +209,86 @@ class RecordingTests(unittest.TestCase):
             image.save(path)
             self.assertFalse(first_menu_row_visible(path))
 
+    def test_photo_menu_waits_then_retries_only_from_confirmed_liveview(self):
+        from PIL import Image
+        from unittest.mock import Mock
+
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from photo_scope_239_module_qemu import confirm_photo_menu
+        finally:
+            sys.path.pop(0)
+        live = Image.new('RGB', (640, 480), (120, 120, 120))
+        live.paste('white', (275, 0, 375, 34))
+        menu = Image.new('RGB', live.size, (153, 153, 153))
+        menu.paste((195, 75, 0), (18, 125, 622, 174))
+        unknown = Image.new('RGB', live.size, 'black')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            live.save(root / 'default-off.png')
+            live.save(root / 'open.png')
+            session = Mock()
+            menu.save(root / 'open-settled.png')
+            self.assertEqual(confirm_photo_menu(root, 'open', session, session.wait, session.screen),
+                             root / 'open-settled.png')
+            unknown.save(root / 'open-settled.png')
+            with self.assertRaisesRegex(RuntimeError, 'Unknown screen'):
+                confirm_photo_menu(root, 'open', session, session.wait, session.screen)
+            session.press.assert_not_called()
+            live.save(root / 'open-settled.png')
+            live.save(root / 'open-retry.png')
+            with self.assertRaisesRegex(RuntimeError, 'after retry'):
+                confirm_photo_menu(root, 'open', session, session.wait, session.screen)
+            session.press.assert_called_once_with('menu', settle=0)
+            session.reset_mock()
+            menu.save(root / 'open-retry.png')
+            self.assertEqual(confirm_photo_menu(root, 'open', session, session.wait, session.screen),
+                             root / 'open-retry.png')
+            session.press.assert_called_once_with('menu', settle=0)
+
     def test_encoder_start_must_belong_to_the_current_recording(self):
         sys.path.insert(0, str(ROOT / 'integration/tools'))
         try:
-            from photo_scope_239_module_qemu import encoder_ready
+            from photo_scope_239_module_qemu import before_movie_key, recording_progress
         finally:
             sys.path.pop(0)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'events.jsonl'
-            self.assertFalse(encoder_ready(path, 1))
-            start = '{"ev":"enc_start","valid":true}\n'
-            stop = '{"ev":"enc_stop"}\n'
-            path.write_text(start, encoding='utf-8')
-            self.assertTrue(encoder_ready(path, 1))
-            for partial in ('', start[:10], start[:-1]):
-                path.write_text(start + stop + partial, encoding='utf-8')
-                self.assertFalse(encoder_ready(path, 2))
-            path.write_text(start + stop + start, encoding='utf-8')
-            self.assertTrue(encoder_ready(path, 2))
-            for invalid in (start + start, start + stop + start.replace('true', 'false'), stop):
-                path.write_text(invalid, encoding='utf-8')
+            first = before_movie_key(path, 1)
+            self.assertFalse(recording_progress(path, first)['encoder'])
+            channel = b'{"ev":"create_ch","ch":1}\n'
+            start = b'{"ev":"enc_start","valid":true}\n'
+            stop = b'{"ev":"enc_stop"}\n'
+            path.write_bytes(channel + start)
+            self.assertEqual(recording_progress(path, first), {'encoder': True, 'new_channels': [1]})
+            path.write_bytes(channel + start + stop)
+            second = before_movie_key(path, 2)
+            self.assertEqual(recording_progress(path, second), {'encoder': False, 'new_channels': []})
+            for partial in (b'', start[:10], start[:-1]):
+                path.write_bytes(second + channel + partial)
+                self.assertEqual(recording_progress(path, second), {'encoder': False, 'new_channels': [1]})
+            path.write_bytes(second + start)
+            self.assertEqual(recording_progress(path, second), {'encoder': True, 'new_channels': []})
+            for invalid in (start, second + start + start, second + start.replace(b'true', b'false'),
+                            second + stop, second + start + stop):
+                path.write_bytes(invalid)
                 with self.assertRaises(ValueError):
-                    encoder_ready(path, 2)
+                    recording_progress(path, second)
+
+    def test_reject_missing_previous_cycle_and_encoder_started_before_key(self):
+        sys.path.insert(0, str(ROOT / 'integration/tools'))
+        try:
+            from photo_scope_239_module_qemu import before_movie_key
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'events.jsonl'
+            start = b'{"ev":"enc_start","valid":true}\n'
+            previous = start + b'{"ev":"enc_stop"}\n'
+            for cycle, data in ((1, start), (2, b''), (2, start), (2, previous + start), (2, previous + start[:-1])):
+                path.write_bytes(data)
+                with self.subTest(cycle=cycle, data=data), self.assertRaises(ValueError):
+                    before_movie_key(path, cycle)
 
     def test_movie_row_follows_the_guide_identity_and_saved_frames_match_each_cycle(self):
         sys.path.insert(0, str(ROOT / 'integration/tools'))
@@ -133,11 +340,14 @@ class RecordingTests(unittest.TestCase):
 
         sys.path.insert(0, str(ROOT / 'integration/tools'))
         try:
-            from movie_scope_235_qemu import inspect_movie_surface
+            from movie_scope_235_qemu import inspect_movie_surface, recording_visible
         finally:
             sys.path.pop(0)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'view.png'
+            Image.new('RGB', (640, 384), 'red').save(path)
+            with self.assertRaises(ValueError):
+                recording_visible(path)
             for evf, top, bottom in ((False, 62, 418), (True, 114, 366)):
                 for mode in ('lines', 'mask', 'off'):
                     image = Image.new('L', (640, 480), 128)
@@ -169,6 +379,7 @@ class RecordingTests(unittest.TestCase):
                            [start, stop, start, {**stop, 'au_dropped': 1}],
                            [start, stop, start, {**stop, 'why': 'unrealize'}],
                            [start, stop, start, {**stop, 'why': 'restart'}],
+                           [start, stop, {**start, 'valid': 'false'}, stop],
                            [start, stop, {**start, 'valid': False}, stop]):
                 with self.subTest(events=events), self.assertRaises(ValueError):
                     path.write_text('\n'.join(map(json.dumps, events)))

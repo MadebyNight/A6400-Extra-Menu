@@ -13,7 +13,7 @@ enum { SCOPE_IDLE, SCOPE_STARTED, SCOPE_OPEN, SCOPE_CLOSED, SCOPE_WAIT, SCOPE_RE
 typedef struct {
     uint32_t generation, lock, phase, active, running, pending;
     ScopeJob job;
-    uint32_t capture_id;
+    uint32_t capture_id, history_volume;
 } ScopeGate;
 
 static int scope_lock(ScopeGate *gate) {
@@ -134,13 +134,15 @@ static void scope_written(ScopeGate *gate, uint32_t owner, const uint32_t *respo
     scope_unlock(gate);
 }
 
-static void scope_flushed(ScopeGate *gate, uint32_t owner, const uint32_t *response) {
+static void scope_flushed(ScopeGate *gate, uint32_t owner, const uint32_t *response,
+                          void (*queued)(uint32_t)) {
     if (!scope_event(gate)) return;
     if (gate->phase == SCOPE_WAIT) {
         if (owner != gate->job.owner || !response || response[4] != 1u || response[0] || (response[1] & 255u) > 1u)
             gate->phase = SCOPE_IDLE;
         else if (response[1] & 1u) {
             gate->phase = SCOPE_READY;
+            if (queued) queued(gate->job.generation);
             __atomic_store_n(&gate->pending, 1u, __ATOMIC_RELEASE);
         }
     }

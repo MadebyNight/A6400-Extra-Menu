@@ -12,7 +12,10 @@ import tempfile
 import time
 
 from photo_scope_239_qemu import BIONZ_COMMIT, PROBE, guest_uptime, wait_guest_clock
-from photo_scope_239_module_qemu import menu_positions, photo_hud_restored, verify_guest_log, verify_unmasked
+from photo_scope_239_module_qemu import (before_movie_key, first_menu_row_visible, menu_positions, movie_file_receipts,
+                                         photo_hud_restored, recording_progress, recording_visible, sample_movie_memory,
+                                         verify_unmasked)
+from photo_scope_239_native_playback import check_serial
 
 
 def movie_navigation(position, visited):
@@ -20,18 +23,16 @@ def movie_navigation(position, visited):
     return (*opening, *('exposure',) * position, 'center')
 
 
-def first_menu_row_visible(path):
-    from PIL import Image
-
-    with Image.open(path) as image:
-        if image.size != (640, 480):
-            raise ValueError('Unexpected menu surface dimensions')
-        surface = image.convert('RGB')
-    divider = surface.crop((90, 429, 550, 430)).convert('L').getextrema()
-    row = surface.crop((18, 125, 622, 174))
-    pixels = row.get_flattened_data() if hasattr(row, 'get_flattened_data') else row.getdata()
-    orange = sum(red > 110 and red > green * 1.5 and green > 20 and blue < 50 for red, green, blue in pixels)
-    return 140 <= divider[0] <= divider[1] <= 165 and orange > row.width * row.height * 0.65
+def verify_movie_menu(log, position, choices):
+    selected = 2
+    expected = []
+    for choice in choices:
+        expected.append(f'popup_open {position << 8 | selected:08x}')
+        expected.append(f'popup_sel {position << 8 | choice:08x}')
+        selected = choice
+    actual = [line for line in log.splitlines() if line.startswith(('popup_open ', 'popup_sel '))]
+    if not expected or actual != expected:
+        raise ValueError('Movie menu row or selection sequence mismatch')
 
 
 def verify_clip_counts(encoder, clips):
@@ -46,7 +47,7 @@ def verify_recording_events(path, expected):
         raise ValueError(f'Expected {expected} complete encoder cycles')
     clips = []
     for start, stop in zip(encoding[::2], encoding[1::2]):
-        if (not start.get('valid') or stop.get('frames', 0) <= 0 or stop.get('au_dropped') != 0 or
+        if (start.get('valid') is not True or stop.get('frames', 0) <= 0 or stop.get('au_dropped') != 0 or
                 stop.get('why') not in ('final_picture', 'enc_stop_cmd')):
             raise ValueError('Invalid encoder start, empty recording or dropped access units')
         clips.append({key: start[key] for key in ('width', 'height', 'fps')} | {'frames': stop['frames']})
@@ -258,6 +259,8 @@ def run(args):
                             final_choice = {'lines': 0, 'mask': 1, 'off': 2}[args.mode]
                             for index, choice in enumerate((0, 1, 2, final_choice)):
                                 select_mode(choice, f'choice-{index}-{choice}')
+                            report['menu_log'] = session.sh('cat /tmp_bt/mods/mod_loader.log')
+                            verify_movie_menu(report['menu_log'], positions[0], report['menu_choices'])
                     shot('photo-standby')
                     if args.lens != 'none':
                         verify_unmasked(args.out_dir / 'photo-standby.png')
@@ -266,13 +269,23 @@ def run(args):
                     choice = {'lines': 0, 'mask': 1, 'off': 2}[args.mode]
                     if not args.stock and args.mode != 'off' and report['saved_choice'].strip() != 'MS23' + chr(choice):
                         raise RuntimeError('Guest did not receive the saved display mode')
+                    if args.movie_memory:
+                        sample_movie_memory(session, report, 1, 'before_key')
+                    before = before_movie_key(codec, 1)
                     session.press('movie', settle=0)
                     if args.wall_time:
                         time.sleep(args.record_seconds)
                     else:
                         wait_guest(args.record_seconds)
-                    print('Movie recording started', flush=True)
                     movie_surface('movie-recording-lcd')
+                    check = {'rec': recording_visible(args.out_dir / 'movie-recording-lcd.png'),
+                             **recording_progress(codec, before)}
+                    report['recording_check'] = check
+                    if args.movie_memory:
+                        sample_movie_memory(session, report, 1, 'first_check')
+                    if not check['rec'] or not check['encoder']:
+                        raise RuntimeError('Recording did not confirm REC and encoder start together')
+                    print('Movie recording started', flush=True)
                     report['status_recording'] = session.sh('cat /tmp_bt/mods/movie_scope_235.state 2>/dev/null')
                     if args.evf_check:
                         session.press('eye-sensor', settle=0)
@@ -286,6 +299,9 @@ def run(args):
                     shot('movie-stopped')
                     report['photo_hud_restored'] = photo_hud_restored(
                         args.out_dir / 'photo-standby.png', args.out_dir / 'movie-stopped.png')
+                    if args.movie_memory:
+                        stage = 'returned' if report['photo_hud_restored'] else 'stop_timeout'
+                        sample_movie_memory(session, report, 1, stage)
                     if not report['photo_hud_restored']:
                         raise RuntimeError('Photo HUD did not return after recording')
                     if args.lens != 'none':
@@ -306,18 +322,22 @@ def run(args):
                 if serial and serial.exists():
                     shutil.copyfile(serial, args.out_dir / 'serial.log')
                 report['files'] = packaged.export_sd_tree(sd, args.out_dir / 'capture')
+                report['movie_files'] = movie_file_receipts(args.out_dir / 'capture')
             report['encoder'] = verify_recording_events(codec, 1)
             report['clips'] = verify_recorded_clips(args.out_dir / 'capture', 1)
             verify_clip_counts(report['encoder'], report['clips'])
-            verify_guest_log((args.out_dir / 'serial.log').read_bytes())
+            check_serial((args.out_dir / 'serial.log').read_bytes())
             if not all(surface['valid'] for surface in report['surfaces'].values()):
                 raise ValueError('Movie display or synthetic scene verification failed')
             report['result'] = 'recorded'
+    except KeyboardInterrupt:
+        report['result'] = 'interrupted'
+        raise
     except Exception as error:
         report['error'] = f'{type(error).__name__}: {error}'
     finally:
         packaged.build_wbi_env = original_env
-    (args.out_dir / 'report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+        (args.out_dir / 'report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     print(json.dumps(report, indent=2))
     return 0 if report['result'] == 'recorded' else 1
 
@@ -331,6 +351,7 @@ def main():
     parser.add_argument('--mode', choices=('off', 'lines', 'mask'), required=True)
     parser.add_argument('--record-seconds', type=float, default=15)
     parser.add_argument('--evf-check', action='store_true')
+    parser.add_argument('--movie-memory', action='store_true', help='Sample guest memory at recording transitions')
     parser.add_argument('--menu-check', action='store_true', help='Select every mode through the real module menu')
     parser.add_argument('--with-photo', action='store_true', help='Load the default-OFF photo module alongside video')
     parser.add_argument('--wall-time', action='store_true', help='Use the established short-clip wall-clock recipe')

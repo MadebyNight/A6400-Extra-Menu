@@ -9,7 +9,7 @@ import tempfile
 import unittest
 import zlib
 
-from test_photo_scope_239_copy import Card, FLUSHED, HANDLE, OWNER, REPORT, SOURCE, TARGET, WRITTEN, Word
+from test_photo_scope_239_copy import Card, FLUSHED, HANDLE, OWNER, RAW_REPORT, REPORT, SOURCE, TARGET, WRITTEN, Word
 
 
 ROOT = Path(__file__).resolve().parent
@@ -29,6 +29,7 @@ VIEW_KIB = 1024 + 32 + 64
 MOVIE_MODE = 0x1573a2d0
 LABEL = 0x157356d0
 FIRST = 0x04cf7478
+NEXT = 0x04cf7634
 TIMERS = {0x05d18000 + offset: name for offset, name in (
     (0x83ff5e, 'now'), (0x8401f4, 'later'), (0x8427c2, 'add'), (0x84281c, 'remove'))}
 PTHREAD = {0x0407f25c: 'init', 0x0407f2a8: 'detach', 0x0407f3d8: 'stack',
@@ -88,6 +89,7 @@ class WorkerTests(unittest.TestCase):
         self.patterns = []
         self.labels = []
         self.first_status = 2
+        self.movie_mode = 0
 
     def args(self, count):
         return tuple(self.vm.reg_read(self.arm.UC_ARM_REG_R0 + index) for index in range(count))
@@ -173,7 +175,7 @@ class WorkerTests(unittest.TestCase):
         if address == self.library_check:
             result = 1
         elif address == MOVIE_MODE:
-            result = 0
+            result = self.movie_mode
         elif address == LABEL:
             self.labels.append(self.string(self.args(2)[1]))
             result = 0
@@ -184,6 +186,16 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual((mode, record), (128, SCRATCH))
             self.patterns.append(self.string(pattern))
             result = self.first_status
+            if not result:
+                entries = {self.card.root + b'\\*': (self.card.folder[-8:], 0x10),
+                           self.card.folder + b'\\*': (self.card.name, 0x20)}
+                name, attributes = entries[self.patterns[-1]]
+                machine.mem_write(record, struct.pack('<I4xQ', record + 1186, len(self.card.files[self.card.target])))
+                machine.mem_write(record + 38, bytes([attributes]))
+                machine.mem_write(record + 1186, name + b'\0')
+        elif address == NEXT:
+            self.assertEqual(self.args(1), (SCRATCH,))
+            result = 2
         elif address in PTHREAD:
             result = self.pthread(PTHREAD[address], *self.args(4))
         else:
@@ -286,10 +298,10 @@ class WorkerTests(unittest.TestCase):
             self.assertIn(b'worker-unavailable\n', self.log)
             self.assertFalse(self.card.events)
 
-    def capture(self):
+    def capture(self, reported=REPORT):
         path, report, handle, written, flushed = (DATA + offset for offset in (0, 64, 128, 192, 320))
         self.vm.mem_write(path, self.card.source + b'\0')
-        self.vm.mem_write(report, REPORT + b'\0')
+        self.vm.mem_write(report, reported + b'\0')
         self.vm.mem_write(handle, struct.pack('<I', HANDLE))
         response = list(WRITTEN)
         response[8] = report
@@ -339,10 +351,10 @@ class WorkerTests(unittest.TestCase):
             self.assertIn(self.card.target, self.card.files)
             self.card.events.clear()
 
-    def request_album(self):
-        self.vm.mem_write(DATA + 400, struct.pack('<3I', MENU, 2, 1))
+    def request_album(self, label=b'Reading...', language=2):
+        self.vm.mem_write(DATA + 400, struct.pack('<3I', MENU, language, 1))
         self.assertEqual(self.call('photo_scope_239_on', DATA + 400), 1)
-        self.assertEqual(self.labels[-1], b'Reading...')
+        self.assertEqual(self.labels[-1], label)
 
     def read_album(self, error=0, message=None):
         self.request_album()
@@ -464,6 +476,133 @@ class WorkerTests(unittest.TestCase):
         self.read_album(1, b'No copies')
         self.assertEqual(self.resources.count('create'), 1)
         self.assertFalse(self.card.events)
+        self.shutdown()
+
+    def test_reenabled_history_enumerates_saved_volume_until_unmount_even_while_off(self):
+        self.prepare_album(b'B')
+        self.call('photo_scope_239_off', 0)
+        self.assertEqual(self.call('photo_scope_239_on', 1), 0)
+        self.first_status = 0
+        self.read_album()
+        self.assertNotIn(b'view-recent\n', self.log)
+        self.assertEqual(self.patterns, [self.card.root + b'\\*', self.card.folder + b'\\*'])
+        self.assertEqual(self.card.read_bytes[self.card.target], len(self.card.files[self.card.target]))
+        self.call('photo_scope_239_off', 0)
+        self.call('scope_note_unmount')
+        self.assertEqual(self.call('photo_scope_239_on', 1), 0)
+        self.first_status = 2
+        self.read_album(1, b'No copies')
+        self.assertEqual(self.patterns[-1], b'A:\\SCOPE239\\*')
+        self.shutdown()
+
+    def test_slow_paired_save_then_fresh_read_deadline_without_old_album_scan(self):
+        from test_photo_scope_239_picture import with_thumbnail
+        from test_photo_scope_239_stream import frame
+
+        self.prepare_album(save=False)
+        self.card = Card(paired=True)
+        self.card.files[SOURCE] = with_thumbnail(frame(3376), 3376)
+        original = dict(self.card.files)
+        self.capture(RAW_REPORT)
+        self.assert_result(3)
+        self.request_album('副本另存中'.encode(), language=1)
+        for tick in range(220):
+            self.call('scope_view_poll', 19, 0, self.viewer)
+        self.assertEqual(self.labels, ['副本另存中'.encode()])
+        self.assertFalse(self.patterns or self.card.events)
+        self.assertNotIn('pixels', self.resources)
+        self.run_worker()
+        self.assert_result(5, saved=1)
+        self.assertEqual({name: self.card.files[name] for name in original}, original)
+        self.assertGreater(self.card.read_bytes[self.card.raw], 0)
+        self.call('scope_view_poll', 19, 0, self.viewer)
+        self.assertEqual(self.labels[-1], '读取中'.encode())
+        self.assertEqual(self.words(self.viewer, 7)[6], 0)
+        self.run_worker()
+        self.assertEqual(self.words(self.viewer, 1), (3,))
+        self.assertIn(b'view-recent\n', self.log)
+        self.assertFalse(self.patterns)
+        self.shutdown()
+
+    def test_wait_failure_does_not_show_history_and_manual_retry_is_allowed(self):
+        self.prepare_album(save=False)
+        self.card.inject('stat', SOURCE)
+        self.capture()
+        self.request_album(b'Saving copy')
+        self.run_worker()
+        self.call('scope_view_poll', 19, 0, self.viewer)
+        self.assertEqual(self.labels[-1], b'Not saved')
+        self.assertFalse(self.patterns)
+        self.read_album(1, b'No copies')
+        self.shutdown()
+
+    def test_busy_wait_has_deadline_and_does_not_cancel_worker(self):
+        self.prepare_album(save=False)
+        self.capture()
+        self.request_album(b'Saving copy')
+        for tick in range(600):
+            self.call('scope_view_poll', 19, 0, self.viewer)
+        self.assertEqual(self.labels, [b'Saving copy', b'Timeout'])
+        self.assertEqual(self.words(self.viewer, 1), (0,))
+        self.assert_gate(1, 1, phase=5, pending=1)
+        self.request_album(b'Saving copy')
+        self.call('scope_menu_close', MENU)
+        self.free_kib = COPY_KIB - 1
+        self.run_worker(41)
+        self.assert_result(2)
+        self.assertFalse(self.patterns or self.card.events)
+        self.shutdown()
+
+    def test_movie_mode_cancels_wait_and_stale_save_status_before_io(self):
+        self.prepare_album(save=False)
+        self.capture()
+        self.request_album(b'Saving copy')
+        self.movie_mode = 1
+        self.run_worker()
+        self.call('scope_view_poll', 19, 0, self.viewer)
+        self.assert_result(4)
+        self.assertIn(b'view-closed\n', self.log)
+        self.movie_mode = 0
+        self.read_album(1, b'No copies')
+        self.assertFalse(self.card.events)
+        self.shutdown()
+
+    def test_movie_mode_closes_view_without_marking_a_completed_copy_unsaved(self):
+        self.prepare_album()
+        self.request_album()
+        self.movie_mode = 1
+        self.call('scope_view_poll', 19, 0, self.viewer)
+        self.assert_result(5, saved=1)
+        self.assertIn(b'view-closed\n', self.log)
+        self.assertFalse(self.patterns or self.card.events)
+        self.shutdown()
+
+    def test_next_single_during_pressure_supersedes_waiter_without_stale_io(self):
+        from test_photo_scope_239_picture import with_thumbnail
+        from test_photo_scope_239_stream import frame
+
+        self.prepare_album(save=False)
+        self.capture()
+        self.free_kib = COPY_KIB - 1
+        self.run_worker()
+        self.request_album(b'Saving copy')
+        later = Card(SOURCE.replace(b'01.JPG', b'02.JPG'), TARGET.replace(b'01.JPG', b'02.JPG'), paired=True)
+        later.files[later.source] = with_thumbnail(frame(4000), 4000)
+        later.files.update(self.card.files)
+        self.card = later
+        originals = dict(later.files)
+        self.capture(RAW_REPORT.replace(b'01.ARW', b'02.ARW'))
+        self.call('scope_view_poll', 19, 0, self.viewer)
+        self.assertIn(b'view-closed\n', self.log)
+        self.free_kib = START_KIB
+        self.run_worker(2)
+        self.assert_result(5, saved=1)
+        self.assertEqual({name: later.files[name] for name in originals}, originals)
+        self.assertNotIn(TARGET, later.files)
+        self.assertIn(later.target, later.files)
+        self.assertNotIn(SOURCE, [name for operation, name in later.events])
+        self.read_album()
+        self.assertFalse(self.patterns)
         self.shutdown()
 
     def test_failed_copy_does_not_publish_a_recent_path(self):

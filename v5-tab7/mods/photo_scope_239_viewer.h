@@ -5,7 +5,7 @@ extern uint32_t photo_scope_239_preview_bytes(void);
 extern int photo_scope_239_preview(void *, uint32_t, uint32_t, int (*)(void *, uint8_t *, uint32_t),
                                    int (*)(void *, uint32_t, const uint16_t *), void *);
 
-enum { VIEW_IDLE, VIEW_PENDING, VIEW_READING, VIEW_READY, VIEW_FAILED, VIEW_CANCELLED };
+enum { VIEW_IDLE, VIEW_PENDING, VIEW_READING, VIEW_READY, VIEW_FAILED, VIEW_CANCELLED, VIEW_WAITING };
 enum { VIEW_WIDTH = 188, VIEW_HEIGHT = 79, VIEW_BYTES = 32768 };
 enum { VIEW_SCAN_ERROR = 15, VIEW_CHANGED = 16, VIEW_STALE = 17 };
 
@@ -61,7 +61,8 @@ static int scope_view_decode(ScopeViewer *viewer, uint8_t *scratch, const ScopeR
         copy_bytes((uint8_t *)viewer->selected, (const uint8_t *)recent->path, sizeof(recent->path));
         if (viewer->shown < 32u) log_event("view-recent\n", 12);
     } else {
-        int result = scope_album_select(viewer->selected, current ? recent->path[0] : 'A',
+        uint32_t volume = __atomic_load_n(&SCOPE_GATE->history_volume, __ATOMIC_ACQUIRE);
+        int result = scope_album_select(viewer->selected, current ? recent->path[0] : (volume & 1u ? 'B' : 'A'),
                                         viewer->previous[0] ? viewer->previous : 0, scratch, SCOPE_CAPACITY, generation);
         if (result == SCOPE_ALBUM_CANCELLED) return VIEW_STALE;
         if (result == SCOPE_ALBUM_EMPTY) return current ? VIEW_CHANGED : 1;
@@ -242,6 +243,17 @@ static int scope_view_timer(ScopeViewer *viewer) {
     return viewer->timer != 0;
 }
 
+static uint32_t scope_view_status(uint32_t generation) {
+    uint32_t value = __atomic_load_n(&ST->next_image, __ATOMIC_ACQUIRE);
+    return (value >> 8) == (generation & 0xffffffu) ? value & 255u : 0u;
+}
+
+static void scope_view_begin(ScopeViewer *viewer) {
+    viewer->ticks = 0;
+    scope_view_text(viewer, viewer->language == 2u ? "Reading..." : "读取中");
+    __atomic_store_n(&viewer->state, VIEW_PENDING, __ATOMIC_RELEASE);
+}
+
 static void scope_view_poll(uint32_t record, void *time, ScopeViewer *viewer) {
     if (!viewer->menu || record != viewer->timer) return;
     scope_timer_stop(viewer);
@@ -255,8 +267,23 @@ static void scope_view_poll(uint32_t record, void *time, ScopeViewer *viewer) {
         scope_menu_close(viewer->menu);
         return;
     }
-    if (state == VIEW_PENDING || state == VIEW_READING) {
-        if (++viewer->ticks < 150u && scope_view_timer(viewer)) return;
+    if (state == VIEW_WAITING) {
+        uint32_t status = scope_view_status(viewer->generation);
+        if (status == 5u && scope_view_timer(viewer)) {
+            scope_view_begin(viewer);
+            return;
+        }
+        if (status != 3u) {
+            scope_view_cancel(viewer);
+            if (status == 2u) scope_view_text(viewer, viewer->language == 2u ? "Low memory" : "内存不足");
+            else if (status == 6u) scope_view_text(viewer, viewer->language == 2u ? "Check card" : "请检查卡");
+            else if (status == 5u) scope_view_text(viewer, viewer->language == 2u ? "Unavailable" : "不可用");
+            else scope_view_text(viewer, viewer->language == 2u ? "Not saved" : "未另存");
+            return;
+        }
+    }
+    if (state == VIEW_WAITING || state == VIEW_PENDING || state == VIEW_READING) {
+        if (++viewer->ticks < (state == VIEW_WAITING ? 600u : 150u) && scope_view_timer(viewer)) return;
         scope_view_cancel(viewer);
         scope_view_text(viewer, viewer->language == 2u ? "Timeout" : "超时");
         return;
@@ -323,8 +350,10 @@ static int scope_menu_request(const uint32_t *args) {
         scope_view_text(viewer, viewer->language == 2u ? "Unavailable" : "不可用");
         return 0;
     }
-    scope_view_text(viewer, viewer->language == 2u ? "Reading..." : "读取中");
-    __atomic_store_n(&viewer->state, VIEW_PENDING, __ATOMIC_RELEASE);
+    if (scope_view_status(generation) == 3u) {
+        scope_view_text(viewer, viewer->language == 2u ? "Saving copy" : "副本另存中");
+        __atomic_store_n(&viewer->state, VIEW_WAITING, __ATOMIC_RELEASE);
+    } else scope_view_begin(viewer);
     return 1;
 }
 

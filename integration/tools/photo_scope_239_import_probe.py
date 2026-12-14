@@ -102,14 +102,21 @@ def monitor(text):
                 inbox_instances=before.get('ObjInbox', []), importer_command='unrecognized')
 
 
-def memory(text):
+def linux_memory(text):
     fields = {}
     for name in ('MemTotal', 'MemFree', 'SwapTotal'):
-        values = re.findall(rf'^{name}: +(\d+) kB$', text, re.MULTILINE)
-        if len(values) != 1:
-            raise ValueError('Missing or duplicate memory field: ' + name)
-        fields[name] = int(values[0])
-    if not 0 <= fields['MemFree'] <= fields['MemTotal'] or 'dmm is active.' not in text:
+        rows = [line for line in text.splitlines() if line.startswith(name + ':')]
+        if len(rows) != 1 or not re.fullmatch(rf'{name}: +[0-9]+ kB', rows[0]):
+            raise ValueError('Missing, invalid or duplicate memory field: ' + name)
+        fields[name] = int(rows[0].split()[1])
+    if not fields['MemTotal'] or fields['MemFree'] > fields['MemTotal']:
+        raise ValueError('Invalid memory snapshot')
+    return fields
+
+
+def memory(text):
+    fields = linux_memory(text)
+    if 'dmm is active.' not in text:
         raise ValueError('Invalid memory snapshot')
     sections = text.split('Information on Units.\n')
     if len(sections) != 2:

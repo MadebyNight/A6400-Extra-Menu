@@ -229,13 +229,18 @@ static int scan_rows(Stream *stream, uint32_t height, const uint8_t steps[2]) {
             uint32_t left = stream->main_end - position;
             if (!peek(stream, left < MCU_BOUND ? left : MCU_BOUND)) return 0;
             if (WINDOW - writer->position < MCU_BOUND && !drain(stream)) return 0;
+            Reader copy_start = *reader;
             for (uint32_t block = 0; block < 4u; ++block) {
                 uint32_t component = block < 2u ? 0u : block - 1u;
                 uint32_t table = component != 0u;
                 rewrite_block(reader, writer, &components[component], &stream->tables[0][table],
-                              &stream->tables[1][table], keep, 0, 0);
+                              &stream->tables[1][table], keep, &copy_start, 0);
                 if (!reader->valid || !writer->valid || !valid_main_dc(components[component].input_dc, steps[table]))
                     return 0;
+            }
+            if (keep) {
+                copy_scan_bits(writer, &copy_start, reader->consumed);
+                if (!copy_start.valid || !writer->valid) return 0;
             }
         }
     }

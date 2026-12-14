@@ -16,7 +16,9 @@ import sys
 import tempfile
 import time
 
+from photo_scope_239_import_probe import linux_memory
 from photo_scope_239_qemu import BIONZ_COMMIT, PROBE, guest_uptime, hold_guest_shutter, inspect_jpeg, wait_guest_clock
+from photo_scope_239_native_playback import check_serial, digest
 from photo_scope_239_trace import ARM_PATH, TRACE_PATH, blank_receipt, decode_trace
 
 
@@ -112,6 +114,40 @@ def menu_positions(modules):
     return [ordered.index(name) for name in names]
 
 
+def first_menu_row_visible(path):
+    from PIL import Image
+
+    with Image.open(path) as image:
+        if image.size != (640, 480):
+            raise ValueError('Unexpected menu surface dimensions')
+        surface = image.convert('RGB')
+    divider = surface.crop((90, 429, 550, 430)).convert('L').getextrema()
+    row = surface.crop((18, 125, 622, 174))
+    pixels = row.get_flattened_data() if hasattr(row, 'get_flattened_data') else row.getdata()
+    orange = sum(red > 110 and red > green * 1.5 and green > 20 and blue < 50 for red, green, blue in pixels)
+    return 140 <= divider[0] <= divider[1] <= 165 and orange > row.width * row.height * 0.65
+
+
+def confirm_photo_menu(directory, tag, session, wait_guest, screenshot):
+    initial = directory / f'{tag}.png'
+    if first_menu_row_visible(initial):
+        return initial
+    wait_guest(2)
+    screenshot(tag + '-settled')
+    settled = directory / f'{tag}-settled.png'
+    if first_menu_row_visible(settled):
+        return settled
+    if not photo_hud_restored(directory / 'default-off.png', settled):
+        raise RuntimeError('Unknown screen after MENU; stopped before navigation')
+    session.press('menu', settle=0)
+    wait_guest(3)
+    screenshot(tag + '-retry')
+    retry = directory / f'{tag}-retry.png'
+    if not first_menu_row_visible(retry):
+        raise RuntimeError('MENU did not open on the first row after retry')
+    return retry
+
+
 def read_guest_trace(session, ticket, out_dir):
     receipt = bytearray(4096)
     for slot in range(8):
@@ -127,21 +163,88 @@ def recording_visible(path):
     from PIL import Image
 
     with Image.open(path) as image:
-        pixels = image.convert('RGB').crop((70, 349, 120, 380)).getdata()
+        if image.size != (640, 480):
+            raise ValueError('Unexpected recording surface dimensions')
+        region = image.convert('RGB').crop((70, 349, 120, 380))
+        pixels = region.get_flattened_data() if hasattr(region, 'get_flattened_data') else region.getdata()
         return sum(red > 150 and green < 90 and blue < 90 for red, green, blue in pixels) >= 40
 
 
-def encoder_ready(path, cycle):
-    if not path.exists():
-        return False
-    lines = path.read_bytes().splitlines(keepends=True)
-    events = [json.loads(line) for line in lines if line.endswith(b'\n') and line.strip()]
+def sample_movie_memory(session, report, cycle, stage):
+    reply = session.sh('cat /proc/uptime /proc/meminfo')
+    report.setdefault('movie_memory_kib', []).append({
+        'cycle': cycle, 'stage': stage, 'uptime': guest_uptime(reply), **linux_memory(reply)})
+
+
+def first_clip_snapshot(sd):
+    name = 'PRIVATE/M4ROOT/CLIP/C0001.MP4'
+    try:
+        with sd.open('rb') as stream:
+            partition = struct.unpack_from('<I', stream.read(512), 454)[0] * 512
+        result = subprocess.run(['mcopy', '-i', f'{sd}@@{partition}', f'::/{name}', '-'],
+                                env={**os.environ, 'MTOOLS_SKIP_CHECK': '1'}, capture_output=True, timeout=5)
+    except (OSError, struct.error, subprocess.TimeoutExpired) as error:
+        return {'path': name, 'error': str(error)}
+    if result.returncode:
+        return {'path': name, 'error': result.stderr.decode(errors='replace').strip(), 'returncode': result.returncode}
+    return {'path': name, 'bytes': len(result.stdout), 'sha256': hashlib.sha256(result.stdout).hexdigest()}
+
+
+def movie_file_receipts(directory, before=None):
+    receipts = []
+    for path in sorted(directory.rglob('*')):
+        if path.suffix.lower() not in ('.mp4', '.mts') or not path.is_file():
+            continue
+        receipt = {'path': path.relative_to(directory).as_posix(), 'bytes': path.stat().st_size, 'sha256': digest(path)}
+        if before and before['path'] == receipt['path'] and 'sha256' in before:
+            receipt['matches_before_second_key'] = before == receipt
+        receipts.append(receipt)
+    return receipts
+
+
+def codec_events(data):
+    return [json.loads(line) for line in data.splitlines(keepends=True) if line.endswith(b'\n') and line.strip()]
+
+
+def before_movie_key(path, cycle):
+    data = path.read_bytes() if path.exists() else b''
+    if data and not data.endswith(b'\n'):
+        raise ValueError('Incomplete codec event before movie key')
+    sequence = [event['ev'] for event in codec_events(data) if event['ev'] in ('enc_start', 'enc_stop')]
+    if sequence != ['enc_start', 'enc_stop'] * (cycle - 1):
+        raise ValueError('Unexpected encoder sequence before movie key')
+    return data
+
+
+def recording_progress(path, before):
+    data = path.read_bytes() if path.exists() else b''
+    if not data.startswith(before):
+        raise ValueError('Codec history changed during recording')
+    events = codec_events(data[len(before):])
     encoding = [event for event in events if event['ev'] in ('enc_start', 'enc_stop')]
-    sequence = ['enc_start', 'enc_stop'] * (cycle - 1) + ['enc_start']
-    if ([event['ev'] for event in encoding] != sequence[:len(encoding)] or
-            any(not event.get('valid') for event in encoding if event['ev'] == 'enc_start')):
+    if encoding and (len(encoding) != 1 or encoding[0]['ev'] != 'enc_start' or encoding[0].get('valid') is not True):
         raise ValueError('Unexpected encoder sequence while waiting for REC')
-    return len(encoding) == len(sequence)
+    return {'encoder': bool(encoding), 'new_channels': [event['ch'] for event in events if event['ev'] == 'create_ch']}
+
+
+PHOTO_PROCESSING = ('jpeg-cropped', 'crop-failed', 'parse-ok', 'copy-ms', 'copy-saved', 'copy-failed', 'memory-low')
+
+
+def verify_photo_switches(log, expected):
+    switches = []
+    for event in log.splitlines():
+        if event in ('enabled', 'disabled'):
+            switches.append(event)
+        elif event in PHOTO_PROCESSING and switches and switches[-1] == 'disabled':
+            raise ValueError('Capture processing continued after OFF')
+    if switches != expected:
+        raise ValueError('Unexpected photo module switch sequence')
+
+
+def verify_photo_idle(log, require_enabled):
+    verify_photo_switches(log, ['enabled'] if require_enabled else [])
+    if any(event in PHOTO_PROCESSING for event in log.splitlines()):
+        raise ValueError('Photo processing reported before the first still')
 
 
 def stock_movie_control(args):
@@ -153,6 +256,16 @@ def stock_movie_control(args):
             or args.fn_check or args.playback_check or args.cold_boot_check):
         raise ValueError('Stock control requires two selp1650 recordings then one native-wide RAW+JPEG without mods')
     return True
+
+
+def stock_recording_interval(session, wait_guest, screenshot, skip_menu):
+    if not skip_menu:
+        session.press('menu', settle=0)
+    wait_guest(10)
+    screenshot('stock-idle-between' if skip_menu else 'stock-menu-between')
+    if not skip_menu:
+        session.press('menu', settle=0)
+    wait_guest(3)
 
 
 def photo_hud_restored(reference, path):
@@ -316,7 +429,7 @@ def run(args):
     os.environ['CAIF_CAPTURE_SYNC'] = '1'
     original_env = packaged.build_wbi_env
     if args.movie_check:
-        from movie_scope_235_qemu import verify_clip_counts, verify_recorded_clips, verify_recording_events
+        from movie_scope_235_qemu import inspect_movie_surface, verify_clip_counts, verify_recorded_clips, verify_recording_events
 
         codec = args.out_dir.resolve() / 'movie-codec.jsonl'
         report['movie_cycles'] = 1 if args.movie_once else 2
@@ -403,20 +516,34 @@ def run(args):
                         Image.open(path).save(args.out_dir / f'{tag}.png')
 
                     def start_movie(tag, cycle):
+                        if args.movie_memory:
+                            sample_movie_memory(session, report, cycle, 'before_key')
+                        if cycle == 2:
+                            report['before_second_key'] = first_clip_snapshot(sd)
+                        before = before_movie_key(codec, cycle)
                         session.press('movie', settle=0)
                         wait_guest(args.movie_seconds)
                         for attempt in range(13):
                             screenshot(tag)
                             visible = recording_visible(args.out_dir / f'{tag}.png')
-                            started = encoder_ready(codec, cycle)
+                            progress = recording_progress(codec, before)
                             report.setdefault('recording_checks', []).append({
-                                'cycle': cycle, 'rec': visible, 'encoder': started, 'uptime': uptime()})
-                            if visible and started:
+                                'cycle': cycle, 'rec': visible, **progress, 'uptime': uptime()})
+                            if args.movie_memory and not attempt:
+                                sample_movie_memory(session, report, cycle, 'first_check')
+                            if visible and progress['encoder']:
+                                if args.with_movie:
+                                    surface = inspect_movie_surface(args.out_dir / f'{tag}.png', args.movie_mode)
+                                    report.setdefault('recording_surfaces', []).append(surface)
+                                    if not surface['valid']:
+                                        display_failures.append(f'Movie marker mismatch during recording {cycle}')
                                 return
                             if not attempt:
                                 screenshot(tag + '-initial')
                             if attempt < 12:
                                 wait_guest(1)
+                        if args.movie_memory:
+                            sample_movie_memory(session, report, cycle, 'start_timeout')
                         raise RuntimeError(f'Recording {cycle} did not confirm REC and encoder start together')
 
                     def stop_movie(tag, reference, cycles):
@@ -431,7 +558,11 @@ def run(args):
                                 screenshot(tag)
                                 if not photo_hud_restored(args.out_dir / f'{reference}.png', args.out_dir / f'{tag}.png'):
                                     raise RuntimeError(f'Photo HUD did not stay visible after recording {cycles}')
+                                if args.movie_memory:
+                                    sample_movie_memory(session, report, cycles, 'returned')
                                 return
+                        if args.movie_memory:
+                            sample_movie_memory(session, report, cycles, 'stop_timeout')
                         raise RuntimeError(f'Photo HUD did not return after recording {cycles}')
 
                     def wait_capture_file(number, cropped=False, stock_wide=None):
@@ -495,11 +626,15 @@ def run(args):
                             session.qmp.command('send-key', keys=[{'type': 'qcode', 'data': rear.KEYS[name]}],
                                                 **{'hold-time': 120})
                             wait_guest(2)
-                            screenshot(f'{tag}-menu-{index}-{name}')
+                            frame = f'{tag}-menu-{index}-{name}'
+                            screenshot(frame)
+                            screen = args.out_dir / f'{frame}.png'
+                            if diagnostic == 'copy' and name == 'menu':
+                                screen = confirm_photo_menu(args.out_dir, frame, session, wait_guest, screenshot)
+                            if index == len(keys) - 2:
+                                before_toggle = screen
                         if tag == 'enable':
-                            report['menu_surface'] = verify_menu_surface(
-                                args.out_dir / f'{tag}-menu-{len(keys) - 2}-{keys[-2]}.png',
-                                args.out_dir / f'{tag}-menu-{len(keys) - 1}-{keys[-1]}.png')
+                            report['menu_surface'] = verify_menu_surface(before_toggle, screen)
                         session.press('menu', settle=0)
                         wait_guest(3)
                         menu_visited = True
@@ -567,11 +702,8 @@ def run(args):
                         report['default_off_guides'] = verify_unmasked(args.out_dir / 'default-off.png', (61, 419))
                         start_movie('default-off-movie', 1)
                         stop_movie('default-off-movie-return', 'default-off', 1)
-                        session.press('menu', settle=0)
-                        wait_guest(10)
-                        screenshot('stock-menu-between')
-                        session.press('menu', settle=0)
-                        wait_guest(3)
+                        report['stock_menu_between'] = not args.stock_skip_menu
+                        stock_recording_interval(session, wait_guest, screenshot, args.stock_skip_menu)
                     elif args.menu_check:
                         rear, moddev = packaged.load_frontends()
                         dev = moddev.ModDev(session.console, session.loader, modules,
@@ -630,7 +762,12 @@ def run(args):
                                 raise RuntimeError('Companion movie module verification or choice mismatch')
                             if 'enabled' in session.sh('cat /tmp_bt/mods/photo_scope_239.log 2>/dev/null'):
                                 raise RuntimeError('Photo module unexpectedly enabled itself')
-                        session.press('menu', settle=0)
+                        if diagnostic == 'copy':
+                            report['startup_menu_visible'] = first_menu_row_visible(args.out_dir / 'default-off-menu.png')
+                        if report.get('startup_menu_visible', True):
+                            session.press('menu', settle=0)
+                        else:
+                            verify_unmasked(args.out_dir / 'default-off-menu.png', (61, 419) if args.native_wide else (89, 391))
                         wait_guest(3)
                         if args.with_lut:
                             keys = ('menu', 'disp', 'drive', *('exposure',) * (1 + positions[-1]), 'center', 'center')
@@ -669,8 +806,7 @@ def run(args):
                             report['memory_enabled'] = session.sh('cat /proc/meminfo')
                             if any(event in report['menu_on_log'] for event in ('worker-unavailable', 'worker-scheduler')) and not args.raw_only:
                                 raise RuntimeError('Menu in guide-only fallback: no copy worker')
-                        if 'enabled' not in report['menu_on_log']:
-                            raise RuntimeError('MENU did not enable the delivery module')
+                        verify_photo_switches(report['menu_on_log'], ['enabled'])
                         if diagnostic and f'diag-{diagnostic}' not in report['menu_on_log']:
                             raise RuntimeError('Diagnostic activation marker missing')
                     else:
@@ -705,9 +841,8 @@ def run(args):
                                 display_failures.append(str(error))
                                 report['display_failures'] = display_failures
                         stop_movie('photo-after-movie', 'before_shutter', report['movie_cycles'])
-                        report['before_still'] = session.sh('cat /tmp_bt/mods/photo_scope_239.log')
-                        if any(token in report['before_still'] for token in ('jpeg-cropped', 'crop-failed')):
-                            raise RuntimeError('Photo crop path ran during movie recording')
+                        report['before_still'] = session.sh('cat /tmp_bt/mods/photo_scope_239.log 2>/dev/null')
+                        verify_photo_idle(report['before_still'], not stock)
                         report['guides_after_movie'] = inspect_masks(args.out_dir / 'photo-after-movie.png', lcd_rows)
                         if stock:
                             verify_unmasked(args.out_dir / 'photo-after-movie.png', lcd_rows)
@@ -816,13 +951,27 @@ def run(args):
                         report['guides_after_playback'] = inspect_masks(args.out_dir / 'photo-after-playback.png', lcd_rows)
                         if not report['guides_after_playback']['visible']:
                             display_failures.append('Photo mask did not return after playback')
+                    expected_switches = ['enabled']
                     if args.album_check:
+                        if args.album_reenable:
+                            toggle_menu('album-off')
+                            screenshot('album-off')
+                            report['album_disabled'] = verify_unmasked(args.out_dir / 'album-off.png', lcd_rows)
+                            toggle_menu('album-on')
+                            report['album_reenabled'] = session.sh('cat /tmp_bt/mods/photo_scope_239.log')
+                            events = report['album_reenabled'].splitlines()
+                            expected_switches.extend(['disabled', 'enabled'])
+                            verify_photo_switches(report['album_reenabled'], expected_switches)
+                            if any(event in events for event in ('worker-unavailable', 'worker-scheduler')):
+                                raise RuntimeError('Album re-enable did not restart the worker')
                         rear, _ = packaged.load_frontends()
                         for index, name in enumerate(('menu', *('exposure',) * len(modules), 'center')):
                             session.qmp.command('send-key', keys=[{'type': 'qcode', 'data': rear.KEYS[name]}],
                                                 **{'hold-time': 120})
                             wait_guest(2)
                             screenshot(f'album-menu-{index}-{name}')
+                            if name == 'menu':
+                                confirm_photo_menu(args.out_dir, f'album-menu-{index}-{name}', session, wait_guest, screenshot)
                         report['album_log'] = []
                         report['album_memory_before'] = session.sh('cat /proc/meminfo')
                         for index in range(args.album_pages or min(args.shots - int(args.collision_check or args.deny_copy_memory), 2)):
@@ -851,8 +1000,8 @@ def run(args):
                     if args.off_check:
                         toggle_menu('off')
                         log = session.sh('cat /tmp_bt/mods/photo_scope_239.log')
-                        if 'disabled' not in log:
-                            raise RuntimeError('MENU navigation did not switch the module OFF')
+                        expected_switches.append('disabled')
+                        verify_photo_switches(log, expected_switches)
                         screenshot('module-off')
                         report['lcd_guides_off'] = verify_unmasked(args.out_dir / 'module-off.png', lcd_rows)
                         if args.menu_check:
@@ -879,14 +1028,11 @@ def run(args):
                             raise RuntimeError('Unexpected failure or modification during diagnostic')
                         if diagnostic == 'guides' and any(event in events for event in ('free-kib', 'parse-ok')):
                             raise RuntimeError('Unexpected image processing during display-only test')
-                        if 'disabled' in events and any(event in events[events.index('disabled'):] for event in
-                                                        ('parse-ok', 'jpeg-cropped', 'copy-ms', 'copy-saved', 'copy-failed')):
-                            raise RuntimeError('Capture processing continued after OFF')
+                        verify_photo_switches(report['module_log'], expected_switches)
                     if args.cold_boot_check and args.off_check:
                         toggle_menu('on-before-cold-boot')
                         report['before_cold_boot_log'] = session.sh('cat /tmp_bt/mods/photo_scope_239.log')
-                        if report['before_cold_boot_log'].rfind('enabled') < report['before_cold_boot_log'].rfind('disabled'):
-                            raise RuntimeError('Module did not return ON before the cold boot')
+                        verify_photo_switches(report['before_cold_boot_log'], [*expected_switches, 'enabled'])
                     session.eject_sd()
                     wait_guest(3)
                 if serial and serial.exists():
@@ -950,6 +1096,11 @@ def run(args):
                     target = 'cold-boot-serial.log' if serial.parent.name == 'cold-boot' else 'serial.log'
                     shutil.copyfile(serial, args.out_dir / target)
                 report['files'] = packaged.export_sd_tree(sd, exported)
+                if args.movie_check:
+                    report['movie_files'] = movie_file_receipts(exported, report.get('before_second_key'))
+            check_serial((args.out_dir / 'serial.log').read_bytes())
+            if args.cold_boot_check:
+                check_serial((args.out_dir / 'cold-boot-serial.log').read_bytes())
             if args.movie_check:
                 report['clips'] = verify_recorded_clips(exported, report['movie_cycles'])
                 verify_clip_counts(report['encoder'], report['clips'])
@@ -984,6 +1135,8 @@ def run(args):
                 if args.album_check:
                     if events.count('view-closed') != 1 or 'view-failed' in events or 'view-thread' in events:
                         raise ValueError('Viewer did not close cleanly')
+                    if args.album_reenable and 'view-recent' in events:
+                        raise ValueError('History check used a stale direct read')
                     report['album_screens'] = []
                     for index, log in enumerate(report['album_log']):
                         name = names[-1 - (index % len(names))]
@@ -1038,6 +1191,9 @@ def run(args):
             if display_failures:
                 raise RuntimeError('; '.join(display_failures))
             report['result'] = 'captured'
+    except KeyboardInterrupt:
+        report['result'] = 'interrupted'
+        raise
     except Exception as error:
         report['error'] = f'{type(error).__name__}: {error}'
     finally:
@@ -1053,6 +1209,8 @@ def main():
     parser.add_argument('--data-dir', type=Path, required=True)
     parser.add_argument('--build-dir', type=Path)
     parser.add_argument('--stock-movie', action='store_true', help='Stock double recording control, no loader or SMOD')
+    parser.add_argument('--stock-skip-menu', action='store_true',
+                        help='Keep the stock interval but do not open MENU between recordings')
     parser.add_argument('--diagnostic', choices=('guides', 'parse', 'trace', 'copy'))
     parser.add_argument('--out-dir', type=Path, required=True)
     parser.add_argument('--bionz-root', type=Path, default=Path('/opt/bionz'))
@@ -1069,6 +1227,7 @@ def main():
                         help='Compare Fn with default OFF and verify the photo masks return')
     parser.add_argument('--movie-check', action='store_true',
                         help='Compare movie recording with photo OFF/ON, then return to stills')
+    parser.add_argument('--movie-memory', action='store_true', help='Sample guest memory at recording transitions')
     parser.add_argument('--movie-once', action='store_true',
                         help='Isolate one recording with photo ON, then save a photo')
     parser.add_argument('--movie-mode', choices=('off', 'lines', 'mask'), default='off',
@@ -1083,6 +1242,7 @@ def main():
     parser.add_argument('--album-half-exit', action='store_true', help='Exit the copy viewer with a half press')
     parser.add_argument('--album-pages', type=int, choices=range(1, 17), help='Exercise repeated previous/wrap navigation')
     parser.add_argument('--album-eject', action='store_true', help='Remove and reinsert the virtual SD while viewing a copy')
+    parser.add_argument('--album-reenable', action='store_true', help='Switch OFF then ON before browsing history')
     failure = parser.add_mutually_exclusive_group()
     failure.add_argument('--collision-check', action='store_true', help='Preseed an existing JPEG and an interrupted temporary on the synthetic SD')
     failure.add_argument('--deny-copy-memory', action='store_true', help='Simulate a 1052 KiB MemFree reading for shot 1 only in the guest')
@@ -1102,12 +1262,16 @@ def main():
         parser.error('--reselect-aspect requires a 3:2 copy test with --menu-check')
     if args.album_check and (args.raw_only or args.diagnostic != 'copy'):
         parser.error('--album-check requires a JPEG copy test')
-    if (args.album_half_exit or args.album_pages or args.album_eject) and not args.album_check:
+    if (args.album_half_exit or args.album_pages or args.album_eject or args.album_reenable) and not args.album_check:
         parser.error('Album navigation options require --album-check')
     if args.album_pages and args.collision_check:
         parser.error('Collision test includes a non-image sentinel; cannot also page through all copies')
     if (args.collision_check or args.deny_copy_memory) and (args.diagnostic != 'copy' or args.raw_only or args.shots < 2):
         parser.error('Recovery checks require two or more JPEG shots in a copy test')
+    if args.movie_memory and not args.movie_check:
+        parser.error('--movie-memory requires --movie-check')
+    if args.stock_skip_menu and not args.stock_movie:
+        parser.error('--stock-skip-menu requires --stock-movie')
     if args.stock_movie:
         try:
             stock_movie_control(args)

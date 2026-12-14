@@ -98,7 +98,7 @@ void host_written(uint32_t owner, const uint32_t *response, const char *reported
 }
 
 void host_flushed(uint32_t owner, const uint32_t *response) {
-    scope_flushed(&gate, owner, response);
+    scope_flushed(&gate, owner, response, 0);
 }
 
 const char *host_take(void) {
