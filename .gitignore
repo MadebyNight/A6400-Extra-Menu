@@ -49,3 +49,6 @@ __pycache__/
 *.pyc
 .venv/
 .DS_Store
+
+# 本地真机验收记录、构建产物与工具下载（不入库）
+/artifacts/
