@@ -42,6 +42,8 @@ static long sc6(long n, long a, long b, long c, long d, long e, long f) {
     return r0;
 }
 
+#include "stock_isp_matrix.h"
+
 static void write_str(int fd, const char *s) {
     long n = 0;
     while (s[n]) n++;
@@ -149,17 +151,25 @@ __attribute__((noreturn)) void _start(void) {
         sc3(1, 4, 0, 0);
     }
 
-    write_table(fd, pa->ec_gamma_pa, 96, 4, EC_GAMMA_STOCK);
-    write_table(fd, pa->fc_gamma_pa, 96, 2, FC_GAMMA_STOCK);
-    write_table(fd, pa->color_a0_pa, 9, 2, COLOR_A0_STOCK);
-    write_table(fd, pa->color_a1_pa, 9, 2, COLOR_A1_STOCK);
-    write_table(fd, pa->color_b2_pa, 9, 2, COLOR_B2_STOCK);
-    zero_refadr(fd, pa);
+    int16_t a0[9], a1[9], b2[9];
+    if (!load_persist_stock_mat(a0, a1, b2)) {
+        for (int i = 0; i < 9; i++) {
+            a0[i] = COLOR_A0_STOCK[i];
+            a1[i] = COLOR_A1_STOCK[i];
+            b2[i] = COLOR_B2_STOCK[i];
+        }
+    }
+    int ok = write_table(fd, pa->ec_gamma_pa, 96, 4, EC_GAMMA_STOCK);
+    ok &= write_table(fd, pa->fc_gamma_pa, 96, 2, FC_GAMMA_STOCK);
+    ok &= write_table(fd, pa->color_a0_pa, 9, 2, a0);
+    ok &= write_table(fd, pa->color_a1_pa, 9, 2, a1);
+    ok &= write_table(fd, pa->color_b2_pa, 9, 2, b2);
+    ok &= zero_refadr(fd, pa);
 
     uint32_t got = readback_fc32(fd, pa->fc_gamma_pa);
     sc3(6, fd, 0, 0);
 
-    if (got == FC_GAMMA_STOCK[32]) {
+    if (ok && got == FC_GAMMA_STOCK[32]) {
         if (pa->rev_tag == 0x6100u) {
             write_str(1, "ISP_RESET_OK rev=a6100 fc32=422 refadr=0\n");
         } else {

@@ -229,12 +229,18 @@ def build_diag_commands():
         ("SHA256", f'/bin/busybox sha256sum {HOOK_CAMERA_PATH} /tmp/autoexec.sh /tmp/a6400-film-boot-v15.tar 2>&1'),
         ("HOOK_ERR", "/bin/busybox cat /tmp/a6400-hook-err.log 2>&1 || true"),
         ("BOOT_LOG", "/bin/busybox cat /tmp_bt/a6400-film-boot.log 2>&1 || true"),
+        ("PERSIST_BOOTLOG", "/bin/busybox cat /tmp/a6400-film-boot.log 2>&1 || true"),
+        ("PERSIST_LUTLOG", "/bin/busybox cat /tmp/a6400-lut-last.log 2>&1 || true"),
         ("TMP_BT_LS", "/bin/busybox ls -la /tmp_bt /tmp_bt/a6400-film-runtime.lock 2>&1 || true"),
         ("PS", "/bin/busybox ps 2>&1 || true"),
-        ("RUNTIME_LOG", "/bin/busybox tail -n 80 /tmp_bt/a6400-film-capture.runtime.log 2>&1 || true"),
-        ("MANIFEST", "/bin/busybox cat /tmp_bt/a6400-film-capture.manifest 2>&1 || true"),
-        ("JOB_LOG", "/bin/busybox tail -n 60 /tmp_bt/a6400-film-capture.job.log 2>&1 || true"),
-        ("IM_MAPS", "/bin/busybox grep -E 'libObj|viewUnified2|CautionConfig' /proc/152/maps 2>&1 || true"),
+        ("MLV2_LOG", "/bin/busybox cat /tmp_bt/mlv2/log 2>&1 || true"),
+        ("MODS_LS", "/bin/busybox ls -la /tmp_bt/mlv2 /tmp_bt/mods 2>&1 || true"),
+        ("LUT_LOG", "/bin/busybox cat /tmp_bt/mods/film_sim_live.log 2>&1 || true"),
+        ("SHUTTER_LOG", "/bin/busybox cat /tmp_bt/mods/shutter_sound.log 2>&1 || true"),
+        ("CINE_LOG", "/bin/busybox cat /tmp_bt/mods/cine422.log 2>&1 || true"),
+        ("RESET_LOG", "/bin/busybox cat /tmp_bt/mods/safe_reset.log 2>&1 || true"),
+        ("PP_LOG", "/bin/busybox cat /tmp_bt/mods/pp_unlock.log 2>&1 || true"),
+        ("IM_MAPS", '/bin/busybox sh -c \'for p in /proc/[0-9]*; do test "$(cat $p/comm 2>/dev/null)" = im.elf && grep -E "libObj|viewUnified2|libtestcmd|CautionConfig" $p/maps; done\' 2>&1 || true'),
     ]
 
 
@@ -486,7 +492,14 @@ HOOK_HOST_FALLBACKS = (
 def build_hook_from_camera(cam, stub_bytes, remote_path="/usr/lib/libAK8975.so", hash_algo="sha256", b64_mode="busybox"):
     """Pull camera's stock preload host SO (libAK8975.so first, with A6100/A6400 fallbacks),
     patch with open-source ARM stub, and return (so_bytes, sha256)."""
-    import build_autoexec_hook as hook_builder
+    try:
+        import build_autoexec_hook as hook_builder
+    except ImportError as exc:
+        raise RuntimeError(
+            "Missing tools/build_autoexec_hook.py (required on first-time stock camera install). "
+            "Download it next to pmca_deploy_v3_clite.py from "
+            "https://raw.githubusercontent.com/PCIEARIA/A6400-Extra-Menu/main/tools/build_autoexec_hook.py"
+        ) from exc
 
     candidates = [remote_path] + [p for p in HOOK_HOST_FALLBACKS if p != remote_path]
     last_err = None
@@ -889,8 +902,8 @@ def main():
 
             must_cmd(cam, "/bin/busybox umount /tmp_bt/v3c_up 2>/dev/null || true", "UMOUNT_UP_STAGE")
             must_cmd(cam, "/bin/busybox rm -rf /tmp_bt/v3c_up && /bin/busybox sync", "CLEAN_UP_STAGE")
-            finish_install(cam)
-            print(f"V3_CLITE_DEPLOY_OK package={manifest['package_id']} version=V4.1-SLEM-hany", flush=True)
+            edition = manifest.get("edition", "V5.4.4-Universal")
+            print(f"V3_CLITE_DEPLOY_OK package={manifest['package_id']} version={edition}", flush=True)
             deploy_ok = True
         finally:
             try:

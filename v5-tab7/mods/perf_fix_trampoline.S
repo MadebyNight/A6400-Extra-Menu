@@ -2,8 +2,18 @@
 .thumb
 .section .text
 
-#ifdef TARGET_A6100
-/* ILCE-6100 FW 1.00 libObj.so (base 0x05c1f000) */
+#if defined(TARGET_A6100) && defined(LIBOBJ_2021)
+/* ILCE-6100 FW 1.00 2021-08-10 libObj.so (base 0x05c1f000, -0x78 vs 2019) */
+#define PF_WS_GET_INST        0x0620fd31
+#define PF_RET_SET_KEY_REPEAT 0x05fef1e1
+#define PF_RET_START_ANIMATE  0x06006b1d
+#define PF_RET_INIT_ANIMATE   0x06006e4f
+#define PF_RET_FLEX_REQ_ANIM  0x060395d5
+#define PF_RET_GRID_SCROLLDIR 0x06007583
+#define PF_RET_GRID_AREAPOS   0x06008009
+#define PF_RET_GRID_SCROLLIIB 0x06009867
+#elif defined(TARGET_A6100)
+/* ILCE-6100 FW 1.00 2019 libObj.so (base 0x05c1f000) */
 #define PF_WS_GET_INST        0x0620fda9
 #define PF_RET_SET_KEY_REPEAT 0x05fef259
 #define PF_RET_START_ANIMATE  0x06006b95

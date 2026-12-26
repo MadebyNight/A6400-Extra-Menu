@@ -109,18 +109,27 @@ zig_cc -target arm-linux-musleabi -static -Os -s -ffunction-sections -fdata-sect
 "$PY" "$TOOLS_DIR/gen_data.py" --packs-only --pack-dir "$OUT/lut_packs"
 "$PY" "$TOOLS_DIR/make_tab_icon_zh.py" --out-dir "$OUT"
 
-# 3. Build ModsTabLook.mod (A6100)
+# 3. Build ModsTabLook_{2019,2021}.mod (A6100)
 zig_cc $COMMON -fpie -fvisibility=hidden -DTARGET_A6100 -I"$MODS_SRC" -c "$MODS_SRC/mods_tab_look_qemu.c" -o "$OUT/mtl.o"
-zig_cc $COMMON -fpie -fvisibility=hidden -DTARGET_A6100 -I"$MODS_SRC" -I"$OUT" -c "$MODS_SRC/mods_tab_look_qemu_tramp.S" -o "$OUT/mtl_tramp.o"
 check_relocs_and_syms "$OUT/mtl.o"
-check_relocs_and_syms "$OUT/mtl_tramp.o"
-zig_ld --build-id=none --no-gc-sections -T "$MLV2_SRC/mod_v2.ld" "$OUT/mtl.o" "$OUT/mtl_tramp.o" -o "$OUT/mtl.elf"
-check_elf_syms "$OUT/mtl.elf"
-"$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/mtl.elf" --name "分頁圖示外觀" --auto-on \
-    --data-symbol mtl_icon_rle \
-    --hook "0x063bc526:f8b500af0d460446fff7e2ff:mtl_hook" \
-    --reloc-layout "$LAYOUT" \
-    --out "$OUT/ModsTabLook.mod" > "$OUT/mtl_pack.json"
+for rev in 2019 2021; do
+    if [ "$rev" = "2021" ]; then
+        REV_FLAG="-DLIBOBJ_2021"
+        MTL_VA="0x063bc4b6"
+    else
+        REV_FLAG=""
+        MTL_VA="0x063bc526"
+    fi
+    zig_cc $COMMON -fpie -fvisibility=hidden -DTARGET_A6100 $REV_FLAG -I"$MODS_SRC" -I"$OUT" -c "$MODS_SRC/mods_tab_look_qemu_tramp.S" -o "$OUT/mtl_tramp_${rev}.o"
+    check_relocs_and_syms "$OUT/mtl_tramp_${rev}.o"
+    zig_ld --build-id=none --no-gc-sections -T "$MLV2_SRC/mod_v2.ld" "$OUT/mtl.o" "$OUT/mtl_tramp_${rev}.o" -o "$OUT/mtl_${rev}.elf"
+    check_elf_syms "$OUT/mtl_${rev}.elf"
+    "$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/mtl_${rev}.elf" --name "分頁圖示外觀" --auto-on \
+        --data-symbol mtl_icon_rle \
+        --hook "${MTL_VA}:f8b500af0d460446fff7e2ff:mtl_hook" \
+        --reloc-layout "$LAYOUT" \
+        --out "$OUT/ModsTabLook_${rev}.mod" > "$OUT/mtl_${rev}_pack.json"
+done
 
 # 4. Build FilmSimLUT.mod (A6100)
 zig_cc $COMMON -fpie -fvisibility=hidden -DTARGET_A6100 -I"$MODS_SRC" -c "$MODS_SRC/film_sim_tab7.c" -o "$OUT/live.o"
@@ -161,21 +170,32 @@ check_elf_syms "$OUT/sdpack.elf"
     --submenu-item "LUT 快捷鍵:0:長按 MENU|長按 C1|長按 C2(刪)|長按 AEL|關閉" \
     --out "$OUT/SD_LUT_Pack.mod" > "$OUT/sdpack_pack.json"
 
-# 6. Build ShutterSound.mod (A6100, external PCMs)
-zig_cc $COMMON -fpie -fvisibility=hidden -DTARGET_A6100 -DSS_EXTERNAL_PCM -I"$MODS_SRC" -c "$MODS_SRC/shutter_sound.c" -o "$OUT/ss.o"
-zig_cc $COMMON -fpie -fvisibility=hidden -DTARGET_A6100 -DSS_EXTERNAL_PCM -I"$MODS_SRC" -c "$MODS_SRC/shutter_sound_tramp.S" -o "$OUT/ss_tramp.o"
-check_relocs_and_syms "$OUT/ss.o"
-check_relocs_and_syms "$OUT/ss_tramp.o"
-zig_ld --build-id=none --no-gc-sections -T "$MLV2_SRC/mod_v2.ld" "$OUT/ss.o" "$OUT/ss_tramp.o" -o "$OUT/ss.elf"
-check_elf_syms "$OUT/ss.elf"
-"$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/ss.elf" --name "快門聲音" --auto-on \
-    --on ss_life --off ss_life --bss 32 \
-    --hook "0x05eb6c30:b0b582b0054602af0c464068:ss_sound_hook" \
-    --hook "0x06461598:2de9f04184b0044602af0846:ss_event_hook" \
-    --reloc-layout "$LAYOUT" \
-    --submenu-bss-off 0 --submenu-cfg ss_life \
-    --submenu-item "快門聲音:0:日文 Charo|冰冰冰 Bling|iPhone 快門|靜音關閉|原廠預設" \
-    --out "$OUT/ShutterSound.mod" > "$OUT/ss_pack.json"
+# 6. Build ShutterSound_{2019,2021}.mod (A6100, external PCMs)
+for rev in 2019 2021; do
+    if [ "$rev" = "2021" ]; then
+        REV_FLAG="-DLIBOBJ_2021"
+        SS_EV_VA="0x06461528"
+    else
+        REV_FLAG=""
+        SS_EV_VA="0x06461598"
+    fi
+    zig_cc $COMMON -fpie -fvisibility=hidden -DTARGET_A6100 $REV_FLAG -DSS_EXTERNAL_PCM -I"$MODS_SRC" -c "$MODS_SRC/shutter_sound.c" -o "$OUT/ss_${rev}.o"
+    zig_cc $COMMON -fpie -fvisibility=hidden -DTARGET_A6100 $REV_FLAG -DSS_EXTERNAL_PCM -I"$MODS_SRC" -c "$MODS_SRC/shutter_sound_tramp.S" -o "$OUT/ss_tramp_${rev}.o"
+    check_relocs_and_syms "$OUT/ss_${rev}.o"
+    check_relocs_and_syms "$OUT/ss_tramp_${rev}.o"
+    zig_ld --build-id=none --no-gc-sections -T "$MLV2_SRC/mod_v2.ld" "$OUT/ss_${rev}.o" "$OUT/ss_tramp_${rev}.o" -o "$OUT/ss_${rev}.elf"
+    check_elf_syms "$OUT/ss_${rev}.elf"
+    "$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/ss_${rev}.elf" --name "快門聲音" --auto-on \
+        --on ss_life --off ss_life --bss 32 \
+        --hook "0x05eb6c30:b0b582b0054602af0c464068:ss_sound_hook" \
+        --hook "${SS_EV_VA}:2de9f04184b0044602af0846:ss_event_hook" \
+        --reloc-layout "$LAYOUT" \
+        --no-reloc 0x0b070302 \
+        --submenu-bss-off 0 --submenu-cfg ss_life \
+        --submenu-item "音效來源:0:內建|SD 卡|靜音關閉|原廠預設" \
+        --submenu-item "選擇音效:0:日文 Charo|冰冰冰 Bling|iPhone 快門|SD 音效 4|SD 音效 5" \
+        --out "$OUT/ShutterSound_${rev}.mod" > "$OUT/ss_${rev}_pack.json"
+done
 
 if [ -n "${ASSETS_DIR:-}" ] && [ -d "$ASSETS_DIR" ]; then
     mkdir -p "$OUT/pcm"
@@ -204,24 +224,35 @@ check_elf_syms "$OUT/wifi_5ghz.elf"
     --on wifi5g_on --off wifi5g_off --bss 16 \
     --out "$OUT/Wifi5GHz.mod" > "$OUT/wifi_5ghz_pack.json"
 
-# 9. Build PerfFix.mod (A6100)
+# 9. Build PerfFix_{2019,2021}.mod (A6100)
 zig_cc $COMMON -fpie -fvisibility=hidden -DTARGET_A6100 -I"$MODS_SRC" -c "$MODS_SRC/perf_fix.c" -o "$OUT/pf.o"
-zig_cc $COMMON -fpie -fvisibility=hidden -DTARGET_A6100 -I"$MODS_SRC" -c "$MODS_SRC/perf_fix_trampoline.S" -o "$OUT/pf_tramp.o"
 check_relocs_and_syms "$OUT/pf.o"
-check_relocs_and_syms "$OUT/pf_tramp.o"
-zig_ld --build-id=none --no-gc-sections -T "$MLV2_SRC/mod_v2.ld" "$OUT/pf.o" "$OUT/pf_tramp.o" -o "$OUT/pf.elf"
-check_elf_syms "$OUT/pf.elf"
-"$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/pf.elf" --name "UI 60fps 加速" --auto-on \
-    --on perf_on --off perf_off --bss 32 \
-    --hook "0x05fef24c:2de9f04782b002af06468846:pf_hook_set_key_repeat" \
-    --hook "0x06006b88:2de9f04100f5b67500af0446:pf_hook_start_animate" \
-    --hook "0x06006eba:2de9f04700f5b678044600af:pf_hook_init_animate" \
-    --hook "0x06039640:f0b583b000afc0f800330446:pf_hook_flex_req_anim" \
-    --hook "0x060075ee:2de9f0479a46d0f89c3100af:pf_hook_grid_scroll_dir" \
-    --hook "0x06008074:2de9f041044600af0d469046:pf_hook_grid_set_area_pos" \
-    --hook "0x060098d2:2de9f04782b002af04461546:pf_hook_grid_scroll_iib" \
-    --reloc-layout "$LAYOUT" \
-    --out "$OUT/PerfFix.mod" > "$OUT/pf_pack.json"
+for rev in 2019 2021; do
+    if [ "$rev" = "2021" ]; then
+        REV_FLAG="-DLIBOBJ_2021"
+        H1="0x05fef1d4"; H2="0x06006b10"; H3="0x06006e42"; H4="0x060395c8"
+        H5="0x06007576"; H6="0x06007ffc"; H7="0x0600985a"
+    else
+        REV_FLAG=""
+        H1="0x05fef24c"; H2="0x06006b88"; H3="0x06006eba"; H4="0x06039640"
+        H5="0x060075ee"; H6="0x06008074"; H7="0x060098d2"
+    fi
+    zig_cc $COMMON -fpie -fvisibility=hidden -DTARGET_A6100 $REV_FLAG -I"$MODS_SRC" -c "$MODS_SRC/perf_fix_trampoline.S" -o "$OUT/pf_tramp_${rev}.o"
+    check_relocs_and_syms "$OUT/pf_tramp_${rev}.o"
+    zig_ld --build-id=none --no-gc-sections -T "$MLV2_SRC/mod_v2.ld" "$OUT/pf.o" "$OUT/pf_tramp_${rev}.o" -o "$OUT/pf_${rev}.elf"
+    check_elf_syms "$OUT/pf_${rev}.elf"
+    "$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/pf_${rev}.elf" --name "UI 60fps 加速" --auto-on \
+        --on perf_on --off perf_off --bss 32 \
+        --hook "${H1}:2de9f04782b002af06468846:pf_hook_set_key_repeat" \
+        --hook "${H2}:2de9f04100f5b67500af0446:pf_hook_start_animate" \
+        --hook "${H3}:2de9f04700f5b678044600af:pf_hook_init_animate" \
+        --hook "${H4}:f0b583b000afc0f800330446:pf_hook_flex_req_anim" \
+        --hook "${H5}:2de9f0479a46d0f89c3100af:pf_hook_grid_scroll_dir" \
+        --hook "${H6}:2de9f041044600af0d469046:pf_hook_grid_set_area_pos" \
+        --hook "${H7}:2de9f04782b002af04461546:pf_hook_grid_scroll_iib" \
+        --reloc-layout "$LAYOUT" \
+        --out "$OUT/PerfFix_${rev}.mod" > "$OUT/pf_${rev}_pack.json"
+done
 
 # 10. Build DisplayCal.mod
 zig_cc $COMMON -fpie -fvisibility=hidden -DTARGET_A6100 -I"$MODS_SRC" -c "$MODS_SRC/display_cal.c" -o "$OUT/dcal.o"
@@ -234,6 +265,15 @@ check_elf_syms "$OUT/dcal.elf"
     --submenu-item "螢幕校色:4:Apple P3 去綠|D65 標準中性|暖調電影屏|戶外鮮豔|原廠預設" \
     --out "$OUT/DisplayCal.mod" > "$OUT/dcal_pack.json"
 
+# 10b. Build A6100_PP_Unlock.mod (100% RAM-only S-Log / Picture Profile + Gamma Display Assist, 2019+2021 universal, hooks=0)
+zig_cc $COMMON -fpie -fvisibility=hidden -DTARGET_A6100 -I"$MODS_SRC" -c "$MODS_SRC/a6100_pp_unlock.c" -o "$OUT/pp_unlock.o"
+check_relocs_and_syms "$OUT/pp_unlock.o"
+zig_ld --build-id=none --no-gc-sections -T "$MLV2_SRC/mod_v2.ld" "$OUT/pp_unlock.o" -o "$OUT/pp_unlock.elf"
+check_elf_syms "$OUT/pp_unlock.elf"
+"$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/pp_unlock.elf" --name "解鎖 S-Log / PP" \
+    --on pp_on --off pp_off --bss 1024 \
+    --out "$OUT/A6100_PP_Unlock.mod" > "$OUT/pp_unlock_pack.json"
+
 # 11. Build freekb.elf & reset_stock_isp.elf helpers
 zig_cc -target arm-linux-musleabi -static -Os -s -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -Wall -Wextra -Werror -mcpu=cortex_a5-neon -mfloat-abi=softfp \
@@ -245,10 +285,10 @@ zig_cc -target arm-linux-gnueabi -mcpu=cortex_a5-neon -mfloat-abi=softfp \
     -I"$MODS_SRC" "$TOOLS_DIR/reset_stock_isp.c" -o "$OUT/reset_stock_isp.elf"
 
 # 12. Verify NO NEON across all compiled ELFs and C objects
-for f in "$MLV2_OUT"/*.elf "$OUT"/*.elf "$MLV2_OUT"/core.o "$OUT"/mtl.o "$OUT"/live.o "$OUT"/sdpack.o "$OUT"/ss.o "$OUT"/rear_lcd_60fps.o "$OUT"/wifi_5ghz.o "$OUT"/pf.o "$OUT"/dcal.o; do
+for f in "$MLV2_OUT"/*.elf "$OUT"/*.elf "$MLV2_OUT"/core.o "$OUT"/mtl.o "$OUT"/live.o "$OUT"/sdpack.o "$OUT"/ss_2019.o "$OUT"/ss_2021.o "$OUT"/rear_lcd_60fps.o "$OUT"/wifi_5ghz.o "$OUT"/pf.o "$OUT"/dcal.o "$OUT"/pp_unlock.o; do
     check_no_neon "$f"
 done
 
-echo "=== BUILD A6100 V5.3.0 TAB 7 OK ($OUT) ==="
+echo "=== BUILD A6100 V5.3.1 UNIVERSAL (2019+2021) TAB 7 OK ($OUT) ==="
 ls -lh "$MLV2_OUT/core.bin" "$MLV2_OUT/mlv2.req" "$MLV2_OUT/mlv2_guard_compact.elf" \
        "$OUT/freekb.elf" "$OUT/reset_stock_isp.elf" "$OUT"/*.mod "$OUT"/lut_packs/*.bin

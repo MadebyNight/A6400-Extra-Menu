@@ -56,6 +56,16 @@ static const int16_t PRESET_CCM[4][9] = {
     { 568, -51,  -5,  -15, 532,  -5,  -15, -51, 579 },
 };
 
+#ifdef HOST_TEST
+long host_sc3(long n, long a, long b, long c);
+long host_sc6(long n, long a, long b, long c, long d, long e, long f);
+int host_spawn_worker(void *(*entry)(void *));
+static long sc3(long n, long a, long b, long c) { return host_sc3(n, a, b, c); }
+static long sc6(long n, long a, long b, long c, long d, long e, long f) {
+    return host_sc6(n, a, b, c, d, e, f);
+}
+#define DCAL_DSB() __sync_synchronize()
+#else
 static long sc3(long n, long a, long b, long c) {
     register long r0 __asm__("r0") = a, r1 __asm__("r1") = b, r2 __asm__("r2") = c;
     register long r7 __asm__("r7") = n;
@@ -70,6 +80,8 @@ static long sc6(long n, long a, long b, long c, long d, long e, long f) {
     __asm__ volatile("svc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r7) : "memory");
     return r0;
 }
+#define DCAL_DSB() __asm__ volatile("dsb" ::: "memory")
+#endif
 
 static void dcal_msleep(uint32_t ms) {
     struct { long tv_sec; long tv_nsec; } ts;
@@ -248,7 +260,7 @@ static int apply_vph_ccm(volatile struct dcal_state *s, uint8_t preset) {
     if (preset == DCAL_OFF) {
         s->active_preset = DCAL_OFF;
         for (int i = 0; i < 6; i++) reg[i] = s->stock_regs[i];
-        __asm__ volatile("dsb" ::: "memory");
+        DCAL_DSB();
     } else {
         const int16_t *c = PRESET_CCM[preset];
         uint32_t w[6];
@@ -262,7 +274,7 @@ static int apply_vph_ccm(volatile struct dcal_state *s, uint8_t preset) {
             s->want_regs[i] = w[i];
             reg[i] = w[i];
         }
-        __asm__ volatile("dsb" ::: "memory");
+        DCAL_DSB();
         s->active_preset = preset;
     }
     uint32_t rb0 = reg[0];
@@ -297,7 +309,7 @@ static void *dcal_keepalive_thread(void *arg) {
                     if ((cur0 != 0xffffffffu || cur5 != 0xffffffffu) &&
                         (cur0 != s->want_regs[0] || (cur5 & 1u) != 1u)) {
                         for (int i = 0; i < 6; i++) reg[i] = s->want_regs[i];
-                        __asm__ volatile("dsb" ::: "memory");
+                        DCAL_DSB();
                         s->rearm_cnt++;
                     }
                     sc3(91, m, 4096, 0);
@@ -312,25 +324,50 @@ exit_worker:
     return (void *)0;
 }
 
-static void stop_worker_sync(volatile struct dcal_state *s) {
-    if (!__atomic_load_n(&s->worker_started, __ATOMIC_ACQUIRE)) return;
+/* Returns 1 when confirmed exited (or not running), 0 on timeout (preserves stop_worker & worker_started). */
+static int stop_worker_sync(volatile struct dcal_state *s) {
+    if (!__atomic_load_n(&s->worker_started, __ATOMIC_ACQUIRE)) return 1;
     __atomic_store_n(&s->stop_worker, 1u, __ATOMIC_RELEASE);
     for (int i = 0; i < 60; i++) {
         if (!__atomic_load_n(&s->worker_alive, __ATOMIC_ACQUIRE)) break;
         dcal_msleep(5u);
     }
+    if (__atomic_load_n(&s->worker_alive, __ATOMIC_ACQUIRE)) {
+        write_log("dcal_stop_to", s->active_preset, 0u, s->rearm_cnt);
+        return 0;
+    }
     dcal_msleep(5u);
     __atomic_store_n(&s->worker_started, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&s->stop_worker, 0u, __ATOMIC_RELEASE);
+    return 1;
 }
 
-static void ensure_worker(volatile struct dcal_state *s) {
-    if (__atomic_load_n(&s->worker_started, __ATOMIC_ACQUIRE)) return;
+static int ensure_worker(volatile struct dcal_state *s) {
+    if (__atomic_load_n(&s->worker_started, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&s->worker_alive, __ATOMIC_ACQUIRE)) {
+            if (__atomic_load_n(&s->stop_worker, __ATOMIC_ACQUIRE)) {
+                /* Prior stop_worker_sync timed out and worker is still exiting; refuse duplicate spawn. */
+                write_log("dcal_wk_busy", s->active_preset, 0u, s->rearm_cnt);
+                return 0;
+            }
+            return 1;
+        }
+        /* Prior timed-out worker has now exited; reclaim lifecycle state before respawning. */
+        __atomic_store_n(&s->stop_worker, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->worker_started, 0u, __ATOMIC_RELEASE);
+    }
+#ifndef HOST_TEST
     uint32_t base = resolve_libobj_base(s);
-    if (!base) return;
-    if (__sync_lock_test_and_set(&s->worker_started, 1u)) return;
+    if (!base) return 0;
+#endif
+    if (__sync_lock_test_and_set(&s->worker_started, 1u)) return 0;
     __atomic_store_n(&s->stop_worker, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&s->worker_alive, 1u, __ATOMIC_RELEASE);
+#ifdef HOST_TEST
+    if (host_spawn_worker(dcal_keepalive_thread) == 0) {
+        return 1;
+    }
+#else
     typedef int (*pt_create_fn)(uint32_t *, void *, void *(*)(void *), void *);
     typedef int (*pt_detach_fn)(uint32_t);
     /* Disassembly-verified ARM PLT offsets (bit 0 = 0), IDENTICAL on 2019 & 2021 libObj.so
@@ -339,10 +376,12 @@ static void ensure_worker(volatile struct dcal_state *s) {
     uint32_t tid = 0u;
     if (((pt_create_fn)(base + 0x00101260u))(&tid, (void *)0, dcal_keepalive_thread, (void *)0) == 0) {
         ((pt_detach_fn)(base + 0x000fecf4u))(tid);
-    } else {
-        __atomic_store_n(&s->worker_alive, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&s->worker_started, 0u, __ATOMIC_RELEASE);
+        return 1;
     }
+#endif
+    __atomic_store_n(&s->worker_alive, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->worker_started, 0u, __ATOMIC_RELEASE);
+    return 0;
 }
 
 static void dcal_off_cb(void) {

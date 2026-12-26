@@ -29,9 +29,12 @@ mtl_hook:
     ldr.w ip, 3f
     bx ip
 .align 2
-#ifdef TARGET_A6100
-2:  .word 0x063bc4f7  /* A6100 libObj(0x05c1f000)+0x79d4f6 (Thumb) */
-3:  .word 0x063bc533  /* A6100 resume at libObj(0x05c1f000)+0x79d532 (Thumb) */
+#if defined(TARGET_A6100) && defined(LIBOBJ_2021)
+2:  .word 0x063bc487  /* A6100 libObj(2021, 0x05c1f000)+0x79d486 (Thumb) */
+3:  .word 0x063bc4c3  /* A6100 resume at libObj(2021, 0x05c1f000)+0x79d4c2 (Thumb) */
+#elif defined(TARGET_A6100)
+2:  .word 0x063bc4f7  /* A6100 libObj(2019, 0x05c1f000)+0x79d4f6 (Thumb) */
+3:  .word 0x063bc533  /* A6100 resume at libObj(2019, 0x05c1f000)+0x79d532 (Thumb) */
 #elif defined(LIBOBJ_2021)
 2:  .word 0x064b5487  /* libObj(2021)+0x79d486 (Thumb) */
 3:  .word 0x064b54c3  /* resume at libObj(2021)+0x79d4c2 (Thumb) */

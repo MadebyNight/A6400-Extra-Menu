@@ -2,6 +2,99 @@
 
 本文件記錄 **A6400 Extra-Menu** 各版本在 Sony ILCE-6400 / ILCE-6100 實機與主機端的功能演進、效能調校、重大問題修復與驗證紀錄。
 
+> **🧭 三條官方發佈路線**：
+> - **`V x.xx`（全功能正式主線）**：收錄完整 Tab 7 全模組（最新：`V5.6.1-GuardFix`）。
+> - **`V Test`（實驗嘗鮮分支）**：前沿高風險功能試作 Pre-release（最新：`V.Test 2`）。
+> - **`V Lite`（純 LUT 精簡線）**：只保留膠片模擬 LUT 相關模組，**後續僅更新與 LUT 膠片模擬相關的項目**（首發：`V Lite V1` / `v.lite-1`）。
+
+---
+
+## [V5.6.1-GuardFix] (`v5.6.1-guardfix`) - 2026-12-23（🛡️ `mlv2_guard` 執行緒凍結＋訊號保留＋逆序 `hooks_revert` 底層穩定性加固，2021 實機冷開機滿分驗收！）
+
+- **底層載入器穩定性強化（`mlv2_guard.c` & `core_qemu.c`）**：
+  1. **防 `psm_dig_level_m` 凍結卡死（實體機優化修正版）**：引入 `MLV2_FREEZE_SKIP_COMM "psm_dig_level_m"` 與 `kernel_resident()` 檢查，並依實體 2021 ILCE-6400 實測結果修正為 **`return utime == 0 ? 1 : 0;`**（僅在真正內核常駐 `utime == 0` 時跳過，實體機 `utime > 0` 正常凍結掛載，徹底避免上游 PR #8 原碼在實體機誤報 `MLV2_RESULT=-96` 導致 Tab 7 消失；此發現已同步回饋至上游 `AlphaPrism-dev/prism-loader#8`）。
+  2. **`PTRACE` 訊號保留與部分字組安全寫入**：`freeze()` / `resume()` 新增 `stop_sig[512]` 訊號保留，避免凍結期間丟失系統真實訊號；`poke()` 補強部分字組讀改寫保護。
+  3. **逆序還原掛鉤（`hooks_revert()`）**：由正序改為逆序（`for (uint32_t h = upto; h-- > 0; )`），確保多掛鉤模組關閉或回滾時先復原跳轉再復原 cave，杜絕競態風險。
+- **完整保留 `V5.6.0-FocusBracket` 全部 13 個 Tab 7 模組**：含原生機身對焦包圍（`FocusBracket`）、WBI 喚醒修復、右滑 LUT（`LutSwipe`）、雙重曝光 40% 鬼影（`DoubleExp`）、靜音快門解鎖、SD `/SOUNDS/` 5 槽免轉碼 WAV、電影 10b 4:2:2、UI 60fps、螢幕校色與 5GHz Wi-Fi。
+- **建置資訊**：`package_id = 9db15f4631e3f21e`，`a6400-film-boot-v15.tar = 206,836 B`（`201.99 KiB < 256 KiB`），`mlv2_guard_compact.elf = 61,016 B`，`core.bin = 28,116 B`；2021 實機冷開機 `--diag` 實證 `FREEZE skip=0 comm=psm_dig_level_m` → `FREEZE threads=176` → `RESUME count=176 result=0` → `TAB7_MLV2_BOOT_OK`、`BOOT_GUARD=clean`。
+
+---
+
+## [V5.6.0-FocusBracket] - 2026-12-23（🔭 原生機身「對焦包圍 Focus Bracketing」實機步進通關！全套 Tab 7 13 模組正式主線更新）
+
+- **全新「對焦包圍（`FocusBracket_2019/2021.mod`，僅 `3,204 B`）」原生機身自動步進對焦連拍**：
+  - 突破早期純 UI 事件無法觸發 Sony A6400 實體快門的限制，改採 **OSAL `InfraInput` 硬體佇列（`0x007A0020`）** 直發 `KEY_TACT_MENU (0x1AB)` 關閉選單並以 `KEY_REMOTE_S1 (0x1A00000D)` / `KEY_REMOTE_S2 (0x1A00000E)` 原生釋放實體快門（支援機械／電子快門與 RAW / JPEG 全解析度直出）。
+  - 掛鉤 `libObj.so :: WriteStillComp`（`2019 +0x8a751c` / `2021 +0x8a74ac`）精準捕捉每張寫卡完成訊號，透過 `ObjCamera`（`0x00020105` / `0x0013008D`）直接驅動自動對焦 E 接環鏡頭馬達完成真實焦點步進，全序列結束後經 `DOFF` 握手自動將 Tab 7 切回「關閉」。
+  - 內建 Tab 7 三語（繁中／簡中／英文）五項子選單：`拍攝模式`（`風光 5 張` / `微距 40 張` / `自訂參數`）、`步進寬度`（`1 (最細)` ~ `10 (最寬)`）、`拍攝張數`（`5 / 15 / 35 / 40 / 60 / 100`）、`對焦順序`（`0 -> +` / `0 -> - -> +`）、`拍攝間隔`（`最短間隔` ~ `10s`）。
+  - **2021 實機驗證通過**：實測 5 張風光步進（`shots=5, steps=32(0x20), last_rc=0`）鏡頭馬達真實遞進移動、焦平面逐張往遠處推進，拍完自動復位（**建議切至 `MF 手動對焦` 並先對準最近主體，需搭配自動對焦 E 接環鏡頭**）。
+  - **⚠️ 2019 早期批次提示**：`FocusBracket_2019.mod` 已完成零售版 2019 `libObj.so` 偏移、GOT 真實 ARM PLT 與 12B 前導逐字節核驗，但尚未於 2019 實體機實測。
+- **完整保留 `V5.5.1-Hotfix` 全部修復與功能**：WBI 休眠熱喚醒 LUT 鎖死修復、右側左滑喚出原廠 LUT 滾輪（`LutSwipe`）、原生雙重曝光 40% 鬼影（`DoubleExp`）、靜音快門解鎖、SD `/SOUNDS/` 5 槽免轉碼 WAV、10-bit 4:2:2、UI 60fps、螢幕校色與 5GHz Wi-Fi。
+- **建置資訊**：`package_id = 55106745ccd16490`，`a6400-film-boot-v15.tar = 206,130 B`（`201.30 KiB < 256 KiB`），`bootstrap_sha256 = 23fd06636cc57b1b...`。
+
+---
+
+## [V Lite V1] (`v.lite-1`) - 2026-12-15（🪶 全新「純膠片模擬 LUT 精簡線」首發！核心包瘦身 53.7%，僅 `93,346 B`）
+
+- **純粹聚焦膠片模擬 LUT（極致精簡 4 模組）**：
+  - 僅收錄 `FilmSimLUT.mod`（內建 10 款膠片＋SD 卡 `/A6400/LUT/*.bin`＋原廠透明 `ViewCreativeStyle` 7 格滾輪＋WBI 關機再開機鎖死修復）、`SD_LUT_Pack.mod`（濾鏡包切換）、`LutSwipe_2019/2021.mod`（拍攝畫面右側左滑直喚原廠 LUT 滾輪）與 `SafeReset.mod`（一鍵還原原廠 ISP 色彩）。
+  - 完整移除雙重曝光（`DoubleExp` + `dexp_worker.elf`）、快門音效（`ShutterSound` + 3 個 `.pcm` 檔）、10-bit 4:2:2（`Cine422`）、5GHz Wi-Fi、60fps 螢幕、靜音快門解鎖、螢幕校色（`DisplayCal`）、性能優化（`PerfFix`）與選單觸控，零多餘背景行程與音效干擾。
+  - 保留 **Option A 拔卡回原廠 / `A6400_OFF` 急停**、**BootGuard 雙次熔斷保護**與 **2019／2021 自動判別與未知版本安全降級**。
+- **建置資訊**：`package_id = 5874e23e8244ab91`，`a6400-film-boot-v15.tar = 93,346 B`（`91.16 KiB`），`bootstrap_sha256 = 1391f367a4d91f21...`。
+
+---
+
+## [V5.5.1-Hotfix] - 2026-12-14（🙏 致歉並緊急修復 WBI 關機再開機 LUT 鎖死 Bug ＋ 新增「右滑喚出原廠 LUT 滾輪」手勢 ＋ 精簡移除分頁圖示外觀）
+
+- **🙏 誠摯致歉**：先前 `V5.4.6-SKer` 與 `V5.5.0-SELDv1` 引入的關機還原機制未處理 Sony A6400 關機再開機之 **WBI 休眠熱喚醒（Suspend-to-RAM）** 狀態，造成關機後再開機時記憶體內仍殘留 `LS->powering_off = 1` 與 `/tmp_bt/mods/lut_shutdown.lock`，致使「膠片模擬 LUT」遭鎖死無法開啟（須拔電池冷重開）。在此向所有受影響用戶致上誠摯歉意，請立即升級至本版！
+- **修復 WBI 休眠熱喚醒 LUT 鎖死（`film_sim_tab7.c`）**：使用者主動開啟「膠片模擬 LUT」時自動清除 `powering_off`、`unlink(LUT_SHUTDOWN_PATH)`、重置 `restore_registered = 0` 並重啟 ISP 保活執行緒，徹底根治關機再開機無法開啟 LUT 問題，同時 100% 保留關機原廠色彩還原。
+- **新增「右滑喚出 LUT」極致輕量觸控手勢（`lut_swipe.c` → `LutSwipe_2019/2021.mod`，僅 `2,320 B`）**：僅掛鉤 `HOOK_PRS`/`HOOK_REL`（0 OSD 繪製、0 `reloc_words`，Tab 7 預設自動開啟），在拍攝介面從**螢幕右側向左滑**即可直接喚出 Sony 原廠透明 `ViewCreativeStyle` LUT 滾輪（MENU／回放介面自動避讓、零干擾原廠觸控對焦，實體長按快捷鍵維持可用）。
+- **精簡移除「分頁圖示外觀」（`ModsTabLook`）**：減少 1 個 `libObj.so` 掛鉤，Tab 7 自動沿用原廠第 6 分頁圖示。
+- **建置資訊**：`package_id = 0100e3b18c3d1bac`，`a6400-film-boot-v15.tar = 201,656 B`（`196.93 KiB < 256 KiB`），`bootstrap_sha256 = a025db1d54280609...`。
+
+---
+
+## [V5.5.0-SELDv1] - 2026-12-14（佳能級原生機身直出雙重曝光 ＋ 40% 半透明鬼影取景疊層 ＋ 同步 VSync 翻頁掛鉤 AF-C 零閃爍 ＋ EVF 支援｜⚠️ 2019 批次尚未實機測試）
+
+- **全新「雙重曝光（`DoubleExp_2019/2021.mod` ＋ `dexp_worker.elf`）」Tab 7 第 11 模組**：
+  - 零 `mpr_monio`／零 `mwf_monio`／零 `IFSYS` 掃卡，直接掛鉤 `libmpr.so :: MprIf::WriteStill` 於記憶體內完成 2 張合成並原地寫回，直出清晰 `1616×1080`（`Q=92`、Sony 原生 Baseline SOF0 + YUV 4:2:2 `H2V1` + 保留原廠 162B `APP1` 與 `thum_sz` 對齊），無需重插卡即可於機身 `▶` 順暢回放。
+  - 內建佳能 5 種混合模式（`濾色 Screen` / `明亮 Lighten` / `平均 Average` / `加法 Add` / `黑暗 Darken`）與兩種拍完行為（`單次拍完停` 經 `DOFF` 握手自動切回 Tab 7「關閉」並卸載雙 Hook ／ `連續兩張組`）。
+- **全新 Live View 40% 原生半透明鬼影取景疊層（`取景疊層：半透明40% | 關閉`）**：
+  - 嚴守 `E0297/E0298` 硬體安全紅線（絕不外部開啟 `/dev/stream`），於 `im.elf` 內直讀已映射雙緩衝 `640×480` RGBA4444 OSD（`23a80000`/`23b16000`），輸出 `540×480`（`x=[50..590)` 1:1 幾何對齊）2×2 Bayer 抖動 `A=6`（40% 簽名透明度）鬼影，Sony HUD 零遮擋、進 `MENU` 自動暫隱、第 2 張快門落即清。
+  - **同步 VSync 翻頁掛鉤（`libObj.so :: VdfIf::update_osd`，2019 `+0x70ab9a`／2021 `+0x70ab22`）**：在 GPU `PPF` 畫完後台緩衝、VPH `ch53` 翻頁前同步補繪鬼影並 `dsb` 排空寫緩衝，2021 實機驗證 **AF-C 60fps 連焦全程零閃爍、EVF 眼感切換正常**（僅初現瞬間因黑屏／自動檢視過渡輕閃 2 下）。
+- **⚠️ 2019 早期出廠批次提示**：`DoubleExp_2019.mod` 雖已完成零售版 2019 `libmpr.so`／`libObj.so` 偏移與 12B 前導逐字節靜態核驗，但**尚未於 2019 實體機進行實測**；2019 機主請謹慎體驗或先使用穩定版 `V5.4.6-SKer`。
+
+---
+
+## [V5.4.6-SKer] - 2026-12-13（靜音快門解鎖 `SilentShutterUnlock` ＋ PR #35 關機原廠 ISP 還原加固）
+
+- 新增 `SilentShutterUnlock_2019/2021.mod`（零 `mprotect`、零 `/dev/mem`，解鎖靜音快門下 PP / 相片效果 / HDR·DRO / 多框降噪 / Auto·SCN，保留閃光燈原廠安全灰顯）。
+- 完整合入 `@miaodaxia80-droid` **PR #35**（關機原廠 ISP 還原加固 ＋ `SafeReset` 共用鎖 ＋ 本機校準快照）與三語 10-bit 4:2:2 錄影設定指南。
+
+---
+
+## [V5.4.5 Universal] - 2026-12-09（Issue #34 關機 Hook 保活與防抖競態鎖存熱修）
+
+- 修復二級快門選單切換關閉時不卸載關機 Hook 保活與 `KEY_POWER_OFF` 防抖覆寫競態（Issue #34），並補齊 Win-NoWSL 包內 `tools/build_autoexec_hook.py`（Issue #36）。
+
+---
+
+## [V5.4.4 Universal] - 2026-12-08（SD `/SOUNDS/` 5 槽免轉碼 `.wav` 自訂快門音 ＋ 統一 Priority=2 零漏響 ＋ 單／連拍門控 ＋ FastBoot 極速開機）
+
+- **新增 SD 卡 `/SOUNDS/` 5 槽免轉碼 `.wav` 自訂快門音（`freekb.c` + `shutter_sound.c` + `core_qemu.c`）**：
+  - 支援直接將最多 5 個標準 `.wav` 檔（PCM 8/16/24-bit、Mono/Stereo、≤1 MB、≤1.2 秒）放入 SD 卡根目錄 `/SOUNDS/`，開機時由 `freekb.elf --scan-wav` 經裸設備（exFAT / FAT32+LFN / FAT16 / MBR / GPT）即場線性重採樣與 Clean-Room Sony 24 kHz 32-byte SDS ADPCM 編碼至 `/tmp_bt/mods/`。
+  - Tab 7 →「快門聲音」升級為二級子選單（`音效來源：內建 | SD 卡 | 靜音關閉 | 原廠預設` ＋ `選擇音效`），選用 `SD 卡` 時自動顯示卡內實際 `.wav` 檔名。
+  - **統一 5 槽同級 `Priority = 2`（`0x31 / 0x29 / 0x2A / 0x28 / 0x1D`）**：解決長音效（`Priority = 4` 自拍槽位）播放中切換至 `Priority = 2` 槽位遭 RTOS 音訊仲裁器靜默丟棄（05 槽無聲）的問題，同時 100% 保留原廠 2s/10s 自拍倒數提示音。
+- **新增過片模式單／連拍精準門控**：直接讀取 `CmnViewModelWrpStlRecDriveMode::getDriveModeValue(int*)`，單拍僅觸發單次快門音、連拍維持 `InfraInput(0xa7)` 高頻連響。
+- **FastBoot 極速開機**：以 `freekb.elf --filesize`（`0.05 ms` `stat()`）取代開機 `wc -c` 掃讀 53.2 MB 原廠 `.so` 檔，大幅縮短冷開機載入延遲。
+- **合入 Issue #32/#33 `SafeReset` 強健性修復**與 **macOS 跨代理 AI 一鍵刷機 Skill**（致謝 `@wenxixixi-miao`）。
+
+---
+
+## [V5.4.3 Universal] - 2026-12-06（修復長按 C1/C2 快捷鍵雙事件打斷 ＋ 原廠音效靜默穿透保活）
+
+- 合入 `@Merlin218` **PR #27**：以 `hk_group()` 歸組 Sony 雙事件並強化長按狀態機與 300ms 去抖，徹底修復長按 `C1` / `C2` LUT 快捷鍵失靈。
+- 修復 `core_qemu.c` 在「快門聲音 = 原廠預設」時不再卸載 `ShutterSound.mod`，改為靜默穿透以保活 LUT 快捷鍵與 `KEY_POWER_OFF` 關機還原。
+
 ---
 
 ## [未发布] - 2026-12-12（超宽幅真机写入失败与性能修复候选）

@@ -37,7 +37,9 @@ ss_original_event_push:
     add r7, sp, #8
     mov r0, r1
     ldr.w pc, [pc, #0]
-#ifdef TARGET_A6100
+#if defined(TARGET_A6100) && defined(LIBOBJ_2021)
+    .word 0x06461535
+#elif defined(TARGET_A6100)
     .word 0x064615a5
 #elif defined(LIBOBJ_2021)
     .word 0x0655a535

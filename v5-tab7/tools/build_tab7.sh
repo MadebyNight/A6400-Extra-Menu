@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build Sony ILCE-6400 (FW 2.00, 2019 & 2021 Universal) V5.3.0 Tab 7 (Mods Loader v2)
+# Build Sony ILCE-6400 (FW 2.00, 2019 & 2021 Universal) V5.6.1-GuardFix Tab 7 (Mods Loader v2)
 # Requirements:
 #   - Python 3.10+
 #   - Zig compiler (`zig` in PATH or `python3 -m ziglang`, e.g. `pip install ziglang`)
@@ -257,7 +257,8 @@ check_elf_syms "$OUT/ss_2019.elf"
     --hook "0x0655a598:2de9f04184b0044602af0846:ss_event_hook" \
     --reloc-layout "$MLV2_SRC/reference_layout_ilce6400.txt" \
     --submenu-bss-off 0 --submenu-cfg ss_life \
-    --submenu-item "快門聲音:0:日文 Charo|冰冰冰 Bling|iPhone 快門|靜音關閉|原廠預設" \
+    --submenu-item "音效來源:0:內建|SD 卡|靜音關閉|原廠預設" \
+    --submenu-item "選擇音效:0:日文 Charo|冰冰冰 Bling|iPhone 快門|SD 音效 4|SD 音效 5" \
     --out "$OUT/release/ShutterSound_2019.mod" > "$OUT/ss_2019_pack.json"
 
 zig_cc "${common[@]}" -fpie -fvisibility=hidden -DLIBOBJ_2021 -DSS_EXTERNAL_PCM -I"$MODS_SRC" -c "$MODS_SRC/shutter_sound.c" -o "$OUT/ss_2021.o"
@@ -272,7 +273,8 @@ check_elf_syms "$OUT/ss_2021.elf"
     --hook "0x0655a528:2de9f04184b0044602af0846:ss_event_hook" \
     --reloc-layout "$MLV2_SRC/reference_layout_ilce6400.txt" \
     --submenu-bss-off 0 --submenu-cfg ss_life \
-    --submenu-item "快門聲音:0:日文 Charo|冰冰冰 Bling|iPhone 快門|靜音關閉|原廠預設" \
+    --submenu-item "音效來源:0:內建|SD 卡|靜音關閉|原廠預設" \
+    --submenu-item "選擇音效:0:日文 Charo|冰冰冰 Bling|iPhone 快門|SD 音效 4|SD 音效 5" \
     --out "$OUT/release/ShutterSound_2021.mod" > "$OUT/ss_2021_pack.json"
 
 # 7. Build RearLcd60fps.mod
@@ -392,7 +394,128 @@ check_elf_syms "$OUT/safe_reset.elf"
     --submenu-item "安全復位還原:1:確認還原|取消" \
     --out "$OUT/SafeReset.mod" > "$OUT/safe_reset_pack.json"
 
-# 13. Build freekb.elf (--sd-guard exFAT/FAT32/FAT16 killswitch) & reset_stock_isp.elf helpers
+# 13. Build SilentShutterUnlock_2019.mod & SilentShutterUnlock_2021.mod (V5.4.6+ Silent Shooting Unlock, default OFF)
+zig_cc "${common[@]}" -fpie -fvisibility=hidden -I"$MODS_SRC" -c "$MODS_SRC/silent_shutter_unlock.c" -o "$OUT/ssu_2019.o"
+zig_cc "${common[@]}" -fpie -fvisibility=hidden -I"$MODS_SRC" -c "$MODS_SRC/silent_unlock_tramp.S" -o "$OUT/ssu_tramp_2019.o"
+check_relocs_and_syms "$OUT/ssu_2019.o"
+check_relocs_and_syms "$OUT/ssu_tramp_2019.o"
+zig_ld --build-id=none --no-gc-sections -T "$MLV2_SRC/mod_v2.ld" "$OUT/ssu_tramp_2019.o" "$OUT/ssu_2019.o" -o "$OUT/ssu_2019.elf"
+check_elf_syms "$OUT/ssu_2019.elf"
+"$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/ssu_2019.elf" --name "靜音快門解鎖" \
+    --on ssu_on --off ssu_off --bss 128 \
+    --hook "0x06988920:2de9f04104464cf2b60000af:ssu_exc_hook" \
+    --data-symbol SILENT_FACTORS --data-symbol TARGET_FEAT_RANGES --data-symbol EXP_FACTOR_RANGES \
+    --reloc-layout "$MLV2_SRC/reference_layout_ilce6400.txt" \
+    --out "$OUT/release/SilentShutterUnlock_2019.mod" > "$OUT/ssu_2019_pack.json"
+
+zig_cc "${common[@]}" -fpie -fvisibility=hidden -DLIBOBJ_2021 -I"$MODS_SRC" -c "$MODS_SRC/silent_shutter_unlock.c" -o "$OUT/ssu_2021.o"
+zig_cc "${common[@]}" -fpie -fvisibility=hidden -DLIBOBJ_2021 -I"$MODS_SRC" -c "$MODS_SRC/silent_unlock_tramp.S" -o "$OUT/ssu_tramp_2021.o"
+check_relocs_and_syms "$OUT/ssu_2021.o"
+check_relocs_and_syms "$OUT/ssu_tramp_2021.o"
+zig_ld --build-id=none --no-gc-sections -T "$MLV2_SRC/mod_v2.ld" "$OUT/ssu_tramp_2021.o" "$OUT/ssu_2021.o" -o "$OUT/ssu_2021.elf"
+check_elf_syms "$OUT/ssu_2021.elf"
+"$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/ssu_2021.elf" --name "靜音快門解鎖" \
+    --on ssu_on --off ssu_off --bss 128 \
+    --hook "0x069888a0:2de9f04104464cf2b60000af:ssu_exc_hook" \
+    --data-symbol SILENT_FACTORS --data-symbol TARGET_FEAT_RANGES --data-symbol EXP_FACTOR_RANGES \
+    --reloc-layout "$MLV2_SRC/reference_layout_ilce6400.txt" \
+    --out "$OUT/release/SilentShutterUnlock_2021.mod" > "$OUT/ssu_2021_pack.json"
+
+# 14. Build DoubleExp_2019.mod, DoubleExp_2021.mod & dexp_worker.elf (V5.5.0+ Native DRAM Double Exposure + 40% VSync Ghost)
+zig_cc "${common[@]}" -fpie -fvisibility=hidden -DTARGET_ILCE6400_8257 -I"$MODS_SRC" -c "$MODS_SRC/double_exp.c" -o "$OUT/dexp_2019.o"
+check_relocs_and_syms "$OUT/dexp_2019.o"
+zig_ld --build-id=none --no-gc-sections -T "$MLV2_SRC/mod_v2.ld" "$OUT/dexp_2019.o" -o "$OUT/dexp_2019.elf"
+check_elf_syms "$OUT/dexp_2019.elf"
+"$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/dexp_2019.elf" --name "雙重曝光" \
+    --on dexp_on --off dexp_off --bss 32 \
+    --submenu-bss-off 0 --submenu-cfg dexp_cfg_changed \
+    --submenu-item "混合模式:0:濾色|明亮|平均|加法|黑暗" \
+    --submenu-item "拍完行為:0:單次拍完停|連續兩張組" \
+    --submenu-item "取景疊層:0:半透明40%|關閉" \
+    --hook "0x079dfe9a:b0b582b000af044608463a60:dexp_write_still_hook" \
+    --hook "0x06422b9a:2de9f04700f1080800af0446:dexp_vdf_update_hook" \
+    --reloc-layout "$MLV2_SRC/reference_layout_ilce6400.txt" \
+    --out "$OUT/release/DoubleExp_2019.mod" > "$OUT/dexp_2019_pack.json"
+
+zig_cc "${common[@]}" -fpie -fvisibility=hidden -I"$MODS_SRC" -c "$MODS_SRC/double_exp.c" -o "$OUT/dexp_2021.o"
+check_relocs_and_syms "$OUT/dexp_2021.o"
+zig_ld --build-id=none --no-gc-sections -T "$MLV2_SRC/mod_v2.ld" "$OUT/dexp_2021.o" -o "$OUT/dexp_2021.elf"
+check_elf_syms "$OUT/dexp_2021.elf"
+"$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/dexp_2021.elf" --name "雙重曝光" \
+    --on dexp_on --off dexp_off --bss 32 \
+    --submenu-bss-off 0 --submenu-cfg dexp_cfg_changed \
+    --submenu-item "混合模式:0:濾色|明亮|平均|加法|黑暗" \
+    --submenu-item "拍完行為:0:單次拍完停|連續兩張組" \
+    --submenu-item "取景疊層:0:半透明40%|關閉" \
+    --hook "0x079d0a1a:b0b582b000af044608463a60:dexp_write_still_hook" \
+    --hook "0x06422b22:2de9f04700f1080800af0446:dexp_vdf_update_hook" \
+    --reloc-layout "$MLV2_SRC/reference_layout_ilce6400.txt" \
+    --out "$OUT/release/DoubleExp_2021.mod" > "$OUT/dexp_2021_pack.json"
+
+zig_cc -target arm-linux-musleabi -static -O3 -s -fno-exceptions -fno-rtti \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -mcpu=cortex_a5 -mfloat-abi=softfp \
+    -I"$V5_ROOT/../vendor" \
+    "$MODS_SRC/dexp_worker.cpp" "$V5_ROOT/../vendor/picojpeg.c" "$V5_ROOT/../vendor/jpge.cpp" \
+    -o "$OUT/dexp_worker.elf"
+
+# 15. Build LutSwipe_2019.mod & LutSwipe_2021.mod (V5.5.1+ Right-Edge Swipe-Left -> Native ViewCreativeStyle LUT)
+zig_cc "${common[@]}" -fpie -fvisibility=hidden -DTARGET_ILCE6400_8257 -I"$MODS_SRC" -c "$MODS_SRC/lut_swipe.c" -o "$OUT/ls_2019.o"
+check_relocs_and_syms "$OUT/ls_2019.o"
+zig_ld --build-id=none --no-gc-sections -T "$MLV2_SRC/mod_v2.ld" "$OUT/ls_2019.o" -o "$OUT/ls_2019.elf"
+check_elf_syms "$OUT/ls_2019.elf"
+"$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/ls_2019.elf" --name "右滑喚出 LUT" --auto-on \
+    --on ls_on --off ls_off --bss 16 \
+    --hook "0x06309ecc:2de9f04788b04ff014090122:ls_press_hook" \
+    --hook "0x06309dc0:2de9f04788b04ff014080122:ls_release_hook" \
+    --reloc-layout "$MLV2_SRC/reference_layout_ilce6400.txt" \
+    --out "$OUT/release/LutSwipe_2019.mod" > "$OUT/ls_2019_pack.json"
+
+zig_cc "${common[@]}" -fpie -fvisibility=hidden -I"$MODS_SRC" -c "$MODS_SRC/lut_swipe.c" -o "$OUT/ls_2021.o"
+check_relocs_and_syms "$OUT/ls_2021.o"
+zig_ld --build-id=none --no-gc-sections -T "$MLV2_SRC/mod_v2.ld" "$OUT/ls_2021.o" -o "$OUT/ls_2021.elf"
+check_elf_syms "$OUT/ls_2021.elf"
+"$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/ls_2021.elf" --name "右滑喚出 LUT" --auto-on \
+    --on ls_on --off ls_off --bss 16 \
+    --hook "0x06309e54:2de9f04788b04ff014090122:ls_press_hook" \
+    --hook "0x06309d48:2de9f04788b04ff014080122:ls_release_hook" \
+    --reloc-layout "$MLV2_SRC/reference_layout_ilce6400.txt" \
+    --out "$OUT/release/LutSwipe_2021.mod" > "$OUT/ls_2021_pack.json"
+
+# 16. Build FocusBracket_2019.mod & FocusBracket_2021.mod (V5.6.0+ Native Focus Bracketing, default OFF)
+zig_cc "${common[@]}" -fpie -fvisibility=hidden -I"$MODS_SRC" -c "$MODS_SRC/focus_bracket.c" -o "$OUT/fb_2019.o"
+check_relocs_and_syms "$OUT/fb_2019.o"
+zig_ld --build-id=none --no-gc-sections -T "$MLV2_SRC/mod_v2.ld" "$OUT/fb_2019.o" -o "$OUT/fb_2019.elf"
+check_elf_syms "$OUT/fb_2019.elf"
+"$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/fb_2019.elf" --name "對焦包圍" \
+    --on fb_on --off fb_off --bss 32 \
+    --hook "0x065bf51c:2de9f04f0d46f5498fb00446:fb_write_still_hook" \
+    --reloc-layout "$MLV2_SRC/reference_layout_ilce6400.txt" \
+    --submenu-bss-off 0 --submenu-cfg fb_cfg_changed \
+    --submenu-item "拍攝模式:0:風光 5 張|微距 40 張|自訂參數" \
+    --submenu-item "步進寬度:2:1 (最細)|2|4 (預設)|6|8|10 (最寬)" \
+    --submenu-item "拍攝張數:0:5|15|35|40|60|100" \
+    --submenu-item "對焦順序:0:0 -> +|0 -> - -> +" \
+    --submenu-item "拍攝間隔:0:最短間隔|1s|2s|3s|5s|10s" \
+    --out "$OUT/release/FocusBracket_2019.mod" > "$OUT/fb_2019_pack.json"
+
+zig_cc "${common[@]}" -fpie -fvisibility=hidden -DLIBOBJ_2021 -I"$MODS_SRC" -c "$MODS_SRC/focus_bracket.c" -o "$OUT/fb_2021.o"
+check_relocs_and_syms "$OUT/fb_2021.o"
+zig_ld --build-id=none --no-gc-sections -T "$MLV2_SRC/mod_v2.ld" "$OUT/fb_2021.o" -o "$OUT/fb_2021.elf"
+check_elf_syms "$OUT/fb_2021.elf"
+"$PY" "$TOOLS_DIR/pack_mod_v2.py" --elf "$OUT/fb_2021.elf" --name "對焦包圍" \
+    --on fb_on --off fb_off --bss 32 \
+    --hook "0x065bf4ac:2de9f04f0d46f5498fb00446:fb_write_still_hook" \
+    --reloc-layout "$MLV2_SRC/reference_layout_ilce6400.txt" \
+    --submenu-bss-off 0 --submenu-cfg fb_cfg_changed \
+    --submenu-item "拍攝模式:0:風光 5 張|微距 40 張|自訂參數" \
+    --submenu-item "步進寬度:2:1 (最細)|2|4 (預設)|6|8|10 (最寬)" \
+    --submenu-item "拍攝張數:0:5|15|35|40|60|100" \
+    --submenu-item "對焦順序:0:0 -> +|0 -> - -> +" \
+    --submenu-item "拍攝間隔:0:最短間隔|1s|2s|3s|5s|10s" \
+    --out "$OUT/release/FocusBracket_2021.mod" > "$OUT/fb_2021_pack.json"
+
+# 17. Build freekb.elf (--sd-guard exFAT/FAT32/FAT16 killswitch + --scan-wav) & reset_stock_isp.elf helpers
 zig_cc -target arm-linux-musleabi -static -Os -s -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -Wall -Wextra -Werror -mcpu=cortex_a5-neon -mfpu=vfpv3-d16 -mfloat-abi=softfp \
     "$TOOLS_DIR/freekb.c" -o "$OUT/freekb.elf"
@@ -402,6 +525,7 @@ zig_cc -target arm-linux-gnueabi -mcpu=cortex_a5-neon -mfpu=vfpv3-d16 -mfloat-ab
     -Wl,--gc-sections -ffunction-sections -fdata-sections \
     -I"$MODS_SRC" "$TOOLS_DIR/reset_stock_isp.c" -o "$OUT/reset_stock_isp.elf"
 
-echo "=== BUILD V5.4.2 TAB 7 OK ($OUT) ==="
+echo "=== BUILD V5.6.1-GUARDFIX TAB 7 OK ($OUT) ==="
 ls -lh "$MLV2_OUT/core.bin" "$MLV2_OUT/mlv2.req" "$MLV2_OUT/mlv2_guard_compact.elf" \
-       "$OUT/freekb.elf" "$OUT/reset_stock_isp.elf" "$OUT"/*.mod "$OUT"/release/*.mod "$OUT"/lut_packs/*.bin
+       "$OUT/freekb.elf" "$OUT/dexp_worker.elf" "$OUT/reset_stock_isp.elf" \
+       "$OUT"/*.mod "$OUT"/release/*.mod "$OUT"/lut_packs/*.bin

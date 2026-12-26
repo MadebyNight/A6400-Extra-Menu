@@ -2,16 +2,14 @@
 
 # A6400 Extra-Menu
 
-### Sony α6400 原生 Tab 7 模組 · 即時硬體 ISP 膠片 LUT · UI 60fps · VPH 螢幕校色 · 連拍三聲快門 · 5GHz Wi-Fi
+### Sony α6400 原生 Tab 7 擴充套件 · 硬體膠片 LUT · 對焦包圍 · 雙重曝光 · 5GHz 快傳 · 100% RAM-Only
 
 <p>
-  <a href="https://github.com/PCIEARIA/A6400-Extra-Menu/releases/latest"><img src="https://img.shields.io/github/v/release/PCIEARIA/A6400-Extra-Menu?label=Latest%20Release&color=f97316&style=flat-square" alt="Latest Release" /></a>
+  <a href="https://github.com/PCIEARIA/A6400-Extra-Menu/releases/latest"><img src="https://img.shields.io/github/v/release/PCIEARIA/A6400-Extra-Menu?label=Latest&color=f97316&style=flat-square" alt="Latest Release" /></a>
   <a href="https://github.com/PCIEARIA/A6400-Extra-Menu/stargazers"><img src="https://img.shields.io/github/stars/PCIEARIA/A6400-Extra-Menu?color=eab308&style=flat-square" alt="GitHub Stars" /></a>
   <a href="https://github.com/PCIEARIA/A6400-Extra-Menu/releases"><img src="https://img.shields.io/github/downloads/PCIEARIA/A6400-Extra-Menu/total?color=22c55e&style=flat-square" alt="Downloads" /></a>
-  <img src="https://img.shields.io/badge/Target-ILCE--6400%20FW%202.00%20(2019%2F2021)-0ea5e9?style=flat-square" alt="Target" />
-  <img src="https://img.shields.io/badge/Mode-100%25%20RAM--Only%20Safe-10b981?style=flat-square" alt="RAM-Only" />
-  <a href="https://github.com/sponsors/PCIEARIA"><img src="https://img.shields.io/github/sponsors/PCIEARIA?label=Sponsor&logo=githubsponsors&color=ea4aaa&style=flat-square" alt="GitHub Sponsors" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-6366f1?style=flat-square" alt="License" /></a>
+  <img src="https://img.shields.io/badge/Target-ILCE--6400%20FW%202.00-0ea5e9?style=flat-square" alt="Target A6400" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20NC%201.0-6366f1?style=flat-square" alt="License" /></a>
 </p>
 
 <p>
@@ -19,16 +17,52 @@
 </p>
 
 <p>
-  <a href="https://github.com/PCIEARIA/A6400-Extra-Menu/releases/latest"><b>📦 下載 V5.4.2 最新版</b></a> &nbsp;|&nbsp;
-  <a href="https://github.com/PCIEARIA/A6400-Extra-Menu/releases/tag/v5.2.7-universal"><b>👆 V5.2.7（最後支持選單觸控版）</b></a> &nbsp;|&nbsp;
-  <a href="#-內置-10-款膠片模擬全家福對比"><b>🎨 10 款膠片樣片</b></a> &nbsp;|&nbsp;
-  <a href="https://github.com/PCIEARIA/A6400-Extra-Menu/releases/download/v5.4.2-universal/A6400-Factory-Color-Reset-Patch-NoWSL-WSL2.zip"><b>🩺 原廠色彩還原包</b></a> &nbsp;|&nbsp;
-  <a href="docs/V5.4.2-錄影與安全設定說明.md"><b>🎬 V5.4.2 錄影與安全指南</b></a> &nbsp;|&nbsp;
-  <a href="docs/部署與操作規範.md"><b>📖 安裝與排錯指南</b></a> &nbsp;|&nbsp;
-  <a href="SPONSOR.md"><b>☕ 贊助支持</b></a>
+  <a href="https://github.com/PCIEARIA/A6400-Extra-Menu/releases/latest"><b>📦 下載最新版</b></a> &nbsp;·&nbsp;
+  <a href="https://github.com/PCIEARIA/A6400-Extra-Menu/releases/tag/v.lite-1"><b>🪶 V Lite 純 LUT</b></a> &nbsp;·&nbsp;
+  <a href="https://github.com/PCIEARIA/A6400-Extra-Menu/releases/tag/android-sync-v1.1.0"><b>📱 Android 5GHz 快傳</b></a> &nbsp;·&nbsp;
+  <a href="https://github.com/PCIEARIA/A6400-Extra-Menu/wiki"><b>📚 官方 Wiki</b></a> &nbsp;·&nbsp;
+  <a href="#-社群交流群"><b>💬 QQ 群 1067950967</b></a> &nbsp;·&nbsp;
+  <a href="SPONSOR.md"><b>☕ 贊助</b></a>
 </p>
 
+<details>
+<summary><sub>📂 更多版本、跨機型與實用工具（A6100 / 舊穩版 / 原廠還原包 / macOS Skill / 指南）</sub></summary>
+<br />
+
+| 分類 | 連結 |
+| :--- | :--- |
+| **歷史與跨機型版本** | [🛡️ V5.4.5（雙批次舊穩版）](https://github.com/PCIEARIA/A6400-Extra-Menu/releases/tag/v5.4.5-universal) · [👆 V5.2.7（最後選單觸控版）](https://github.com/PCIEARIA/A6400-Extra-Menu/releases/tag/v5.2.7-universal) · [📷 A6100 V5.3.2 Universal（S-Log/PP 解鎖）](https://github.com/PCIEARIA/A6400-Extra-Menu/releases/tag/v5.3.2-a6100-universal) |
+| **實用工具與教學** | [🩺 原廠色彩還原包](https://github.com/PCIEARIA/A6400-Extra-Menu/releases/download/v5.6.1-guardfix/A6400-Factory-Color-Reset-Patch-NoWSL-WSL2.zip) · [🎨 10 款膠片樣片](#-內置-10-款膠片模擬全家福對比) · [🎬 錄影與安全指南](docs/V5.4.2-錄影與安全設定說明.md) · [🍎 macOS AI 一鍵刷機](skills/macos-install/SKILL.md) · [📖 安裝與排錯指南](docs/部署與操作規範.md) |
+
+</details>
+
 </div>
+
+> [!IMPORTANT]
+> **🛡️ 最新正式版 [`V5.6.1-GuardFix`](https://github.com/PCIEARIA/A6400-Extra-Menu/releases/tag/v5.6.1-guardfix)（`package_id: 9db15f4631e3f21e`）— 底層 `mlv2` 載入器穩定性加固 ＋ 原生機身對焦包圍（Focus Bracketing）！**
+> - **🛡️ `V5.6.1` 底層穩定性更新（2021 實機冷開機 `--diag` 滿分驗收）**：
+>   - 強化 `mlv2_guard` 執行緒凍結保護（智能辨識 `psm_dig_level_m` 內核／用戶態狀態，實體機正常凍結、零 `-96` 誤報，並新增 `PTRACE` 訊號保留 `stop_sig` 與部分字組安全寫入）與 `core.bin` **逆序還原掛鉤（`hooks_revert`）**，提升開機注入與多掛鉤模組切換穩定度。
+> - **🔭 完整內建 `V5.6.0` 重磅功能 — 原生機身對焦包圍（`FocusBracket_2019/2021.mod`，僅 `3.2 KB`）**：
+>   1. **真實鏡頭馬達步進＋全解析度 RAW / JPEG 直出**：透過 OSAL `InfraInput` 硬體佇列原生釋放快門、掛鉤 `WriteStillComp` 逐張監聽寫卡並以 `ObjCamera` 直接驅動自動對焦 E 接環鏡頭步進，**2021 實機已驗證真實焦平面逐張推進**，拍完自動切回「關閉」。
+>   2. **內建 5 項三語子選單**：`拍攝模式`（`風光 5 張` / `微距 40 張` / `自訂參數`）、`步進寬度`（`1 (最細)` ~ `10 (最寬)`）、`拍攝張數`（`5` ~ `100`）、`對焦順序`（`0 -> +` / `0 -> - -> +`）、`拍攝間隔`（`最短間隔` ~ `10s`）。
+>   3. **最佳拍法提示**：搭配**支援自動對焦的 E 接環鏡頭**，相機切換至 **`MF 手動對焦`** 並先對準最近處主體（避免 AF 每張重拉回原點），進 Tab 7 開啟「對焦包圍」後自動退出選單並連續完成步進拍攝！
+> - **✅ 完整保留 `V5.5.1-Hotfix` 全部修復與功能**：包含 **WBI 休眠關機再開機 LUT 鎖死根治修復**、**螢幕右側左滑直喚原廠 LUT 滾輪（`LutSwipe`）**、**原生雙重曝光 40% 鬼影（`DoubleExp`）** 與全部 13 個 Tab 7 模組。
+
+> [!NOTE]
+> **🧭 專案三條發佈路線說明（詳見 [官方 Wiki](https://github.com/PCIEARIA/A6400-Extra-Menu/wiki)）**
+> 1. **`V x.xx`（全功能正式主線，現任 [`v5.6.1-guardfix`](https://github.com/PCIEARIA/A6400-Extra-Menu/releases/tag/v5.6.1-guardfix)）**：收錄完整 Tab 7 全套擴充模組（膠片模擬 LUT、**原生對焦包圍**、雙重曝光鬼影、右滑喚出 LUT、3 聲快門／SD WAV、10-bit 4:2:2、靜音快門解鎖、UI 60fps、螢幕校色、5GHz Wi-Fi 等）。
+> 2. **`V Test`（實驗嘗鮮分支，現任 [`v.test-2`](https://github.com/PCIEARIA/A6400-Extra-Menu/releases/tag/v.test-2)）**：高風險或前沿實驗功能試作（Pre-release），僅供進階玩家測試回饋，不作為日常穩定版。
+> 3. **`V Lite`（純 LUT 精簡線，現任 [`v.lite-1`](https://github.com/PCIEARIA/A6400-Extra-Menu/releases/tag/v.lite-1) ⭐ 全新上線）**：**只保留與膠片模擬 LUT 相關的功能**（`FilmSimLUT` + `SD_LUT_Pack` + `LutSwipe` 右滑喚出 + `SafeReset`），核心包瘦身超過 55%（僅 `91 KB`），完全不載入雙重曝光／對焦包圍／快門音效／錄影／螢幕超頻等模組；**本路線後續也只更新與 LUT 膠片模擬相關的項目**，最適合只要直出膠片色彩、追求極致純淨與穩定的攝影師！
+
+> [!WARNING]
+> **⚠️ 2019 早期出廠批次（FW 2.00）未實機驗證提示**：`FocusBracket_2019.mod`、`DoubleExp_2019.mod` 與 `LutSwipe_2019.mod` 雖已完成零售版 2019 `libmpr.so`／`libObj.so` 偏移與前導逐字節靜態核驗，但**目前尚未在 2019 實體機上進行實機測試**！2019 批次玩家請謹慎評估；若測試遇任何異常，BootGuard 會自動保護，拔卡或 `--rollback` 即可安全回復原廠，歡迎開 Issue 回報實測結果。雙重曝光成片為 `1616×1080` 機身直出（暫不支援回放放大，僅支援 JPEG / RAW+JPEG）。
+
+> [!TIP]
+> **🍎 macOS 用戶免 Windows / 免 WSL2**：直接把 [`skills/macos-install/SKILL.md`](skills/macos-install/SKILL.md) 連結丟給你的 AI（Claude Code / Antigravity / Cursor / Codex / Hermes 等），讓 AI 幫你全自動拉取最新 Release、裝 `libusb`、卸載相機卷並完成刷機與 `--diag` 驗收（macOS 實機路徑致謝 `@wenxixixi-miao`）。
+
+> [!TIP]
+> **🎉 Sony α6100（ILCE-6100 FW 1.00）支援版本已正式升級至 [`V5.3.2-Universal`](https://github.com/PCIEARIA/A6400-Extra-Menu/releases/tag/v5.3.2-a6100-universal)！**
+> 全面支援 **2019 與 2021-08-10 雙出廠批次自動辨識**，並新增 **解鎖 S-Log / 相片設定檔（PP）**、全套 Tab 7 模組與拔卡回原廠保護。
 
 > [!CAUTION]
 > **嚴正警告閒魚 / 淘寶 / 拼多多等平台倒賣商家（嚴禁盜賣）**
@@ -43,14 +77,17 @@
 | <img src="docs/images/a6400-v523-live-lut.jpg" alt="Sony A6400 V5.2.6 原生透明 ViewCreativeStyle 即時硬體 ISP LUT（Portra 400）" width="440"> | <img src="docs/images/a6400-v523-tab7-menu.jpg" alt="Sony A6400 V5.2.6 原生系統 MENU 第 7 分頁模組與 SD LUT 包管理" width="440"> |
 
 <p align="center">
-  <em>Sony ILCE-6400 <b>V5.4.2 Universal（Tab 7 原生 10 模組全能版）</b>實機畫面：新增 <b>電影 10b 4:2:2（6K超採1080 10-bit ＋ 4K 高碼率硬體自動連動防綠屏）</b>、<b>拔卡回原廠 ＋ SD <code>A6400_OFF</code> 急停開關</b>、<b>Tab 7 一鍵安全復位還原</b>，並整合 <b>UI 60fps 加速</b>、<b>VPH 螢幕 5 檔校色</b>、<b>自選 LUT 快捷鍵</b>、<b>SD 卡 18 格自訂 LUT</b> 與 <b>V4.3 連拍三聲快門</b>。</em>
+  <em>Sony ILCE-6400 <b>V5.6.0-FocusBracket（Tab 7 原生 13 模組全能版）</b>：全新解鎖 <b>原生機身對焦包圍（Focus Bracketing，OSAL 硬體快門＋鏡頭馬達真實步進，RAW/JPEG 全解析度直出）</b>，並完整整合 <b>WBI 喚醒修復＋右側左滑喚出 LUT</b>、<b>佳能級原生機身雙重曝光（40% 半透明鬼影、AF-C 零閃爍）</b>、<b>靜音快門解鎖</b>、<b>SD 卡 <code>/SOUNDS/</code> 5 槽免轉碼 <code>.wav</code> 快門音</b>、<b>電影 10b 4:2:2</b>、<b>拔卡回原廠 ＋ <code>A6400_OFF</code> 急停</b>、<b>UI 60fps</b>、<b>VPH 螢幕 5 檔校色</b> 與 <b>SD 卡 18 格自訂 LUT</b>。</em>
 </p>
 
 ---
 
-## ✨ V5.4.2 Universal 核心亮點（`v5.4.2-universal`）
+## ✨ V5.6.0-FocusBracket 核心亮點（`v5.6.0-focusbracket`）
 
-> **V5.4.2 新增亮點**：新增 **`電影 10b 4:2:2`（`Cine422.mod`）** 4K/1080p 14B 硬體自動連動防綠屏（原廠切 `XAVC S HD 50M` 自動 6K 超採 1080p 10-bit 4:2:2 ~100Mbps，切 `XAVC S 4K` 自動乾淨 8-bit 4:2:0 + 100~240M/短 GOP/柔和銳化/關降噪，免切換 Tab 7 零綠屏）、**方案 A「拔卡回原廠 ＋ SD `A6400_OFF` 急停」**，以及 **`安全復位還原`（`SafeReset.mod`）**。
+> **V5.6.0-FocusBracket 更新亮點**（建基於 `V5.5.1-Hotfix`）：
+> 1. **全新「對焦包圍（`FocusBracket`）」原生機身自動步進連拍（2021 實機驗證通過）**：直接透過 OSAL `InfraInput (0x7A0020)` 釋放實體快門並以 `ObjCamera` 驅動 E 接環鏡頭馬達逐張推進焦點（完整支援 RAW / JPEG 原圖直出）；內建 **風光 5 張 / 微距 40 張 / 自訂參數**（步進 `1–10`、張數 `5–100`、`0 -> +` / `0 -> - -> +`、間隔 `最短–10s`），拍完自動復位（建議設 `MF` 並對準最近前景）。
+> 2. **完整整合 `V5.5.1-Hotfix` ＋ `V5.5.0-SELDv1`**：包含 **WBI 休眠關機再開機 LUT 鎖死根治修復**、**螢幕右側左滑直喚原廠透明 LUT 滾輪（`LutSwipe`）**、**佳能級 5 模式機內直出雙重曝光＋Live View 40% 同步 VSync 鬼影（AF-C 零閃爍 & EVF 正常）**。
+> 3. **完整內建 `V5.4.6-SKer` ＋ `V5.4.5` ＋ `V5.4.4` 全套穩定特性**：**靜音快門解鎖（`SilentShutterUnlock`）**、**PR #35 / Issue #34 關機原廠 ISP 還原雙加固**、**SD `/SOUNDS/` 5 槽免轉碼 `.wav` 快門音**、**電影 10b 4:2:2（含三語設定教學）**、**拔卡回原廠與 `A6400_OFF` 急停**及 **FastBoot 極速開機**。
 
 <table>
   <tr>
@@ -96,15 +133,16 @@
 > **開機自動載入與快捷鍵必看前提**：
 > 1. 相機 **「藍牙功能 = 開」**（飛航模式 = 關，**無需配對手機**——A6400 須由開機藍牙子進程觸發 `/etc/ld.so.preload`）。
 > 2. 相機 **「觸控操作 = 開」**，USB 連線設為 **「大容量儲存裝置」**、USB LUN 設為 **「多個」**。
-> 3. **改用 `C1` / `C2(刪)` / `AEL` 作為 LUT 快捷鍵時**：請先到相機原廠選單 → **`自訂鍵 (拍攝)`** 將該按鍵原本指派的功能清空設為 **「未設定」**，否則會同時觸發系統原功能與 LUT 浮層（預設 **`長按 MENU`** 免清空自訂鍵）。
+> 3. **⚠️ LUT 快捷鍵重要規則（必看）**：**當某個按鍵（`C1` / `C2(刪)` / `AEL`）設定為 LUT 快捷鍵時，該按鍵在相機原廠選單 → `自訂鍵 (拍攝)` 內不可設定任何系統功能，必須設為「未設定」**，否則會同時觸發系統原功能或導致快捷鍵異常（預設 **`長按 MENU`** 免清空自訂鍵）。
 > 4. 安裝或回滾完成後，務必 **拔除 USB 線 → 關機 → 拔電池等待 10 秒** 再開機生效。
 
 | 套件版本 | 適用環境 | 說明與下載 |
 | :--- | :--- | :--- |
-| **V5.4.2 Universal（免 WSL 版）** | Windows 10 / 11（免裝 WSL） | 雙擊 `.bat` 一鍵安裝／回滾／診斷 👉 **[下載 Win-NoWSL 版](https://github.com/PCIEARIA/A6400-Extra-Menu/releases/download/v5.4.2-universal/A6400-Tab7-LUT-3Sound-Win-NoWSL-V5.4.2.zip)** |
-| **V5.4.2 Universal（WSL2 一鍵版）** | Windows 10 / 11（推薦 Win11） | 免改 Windows USB 驅動、刷完自動恢復讀卡機 👉 **[下載 WSL2 版](https://github.com/PCIEARIA/A6400-Extra-Menu/releases/download/v5.4.2-universal/A6400-Tab7-LUT-3Sound-WSL2-OneClick-V5.4.2.zip)** |
-| **A6100 V5.3.0 專屬版（僅限 2019 批次）** | **ILCE-6100 FW 1.00（2019 批次）** | 8 模組 Tab 7 + 拔卡回原廠（感謝 `@dawnwindyj` PR #25；**2021 批次 A6100 暫不支援，A6400 勿刷**） 👉 **[前往 A6100 Release](https://github.com/PCIEARIA/A6400-Extra-Menu/releases/tag/v5.3.0-a6100)** |
-| **原廠色彩一鍵還原補丁（15 KB）** | 免 WSL / WSL2 通用 | 若在開啟濾鏡下回滾導致色彩殘留，丟入安裝包資料夾一鍵清零並自毀 👉 **[下載還原包](https://github.com/PCIEARIA/A6400-Extra-Menu/releases/download/v5.4.2-universal/A6400-Factory-Color-Reset-Patch-NoWSL-WSL2.zip)** |
+| **V5.6.1-GuardFix（免 WSL 版，最新正式版）** | Windows 10 / 11（免裝 WSL） | `mlv2` 穩定性加固＋原生對焦包圍＋WBI 修復＋右滑 LUT＋雙重曝光（2021 實測通過，⚠️2019 未實測） 👉 **[下載 Win-NoWSL 版](https://github.com/PCIEARIA/A6400-Extra-Menu/releases/download/v5.6.1-guardfix/A6400-Tab7-LUT-3Sound-Win-NoWSL-V5.6.1-GuardFix.zip)** |
+| **V5.6.1-GuardFix（WSL2 一鍵版，最新正式版）** | Windows 10 / 11（推薦 Win11） | 免改 Windows USB 驅動、刷完自動恢復讀卡機（2021 實測通過，⚠️2019 未實測） 👉 **[下載 WSL2 版](https://github.com/PCIEARIA/A6400-Extra-Menu/releases/download/v5.6.1-guardfix/A6400-Tab7-LUT-3Sound-WSL2-OneClick-V5.6.1-GuardFix.zip)** |
+| **V5.4.5-Universal（雙批次舊穩版）** | ILCE-6400 2019 & 2021 通用 | 2019 & 2021 雙批次長期實測穩定基線（2019 批次求穩推薦優先選用） 👉 **[前往 V5.4.5-Universal Release](https://github.com/PCIEARIA/A6400-Extra-Menu/releases/tag/v5.4.5-universal)** |
+| **A6100 V5.3.2 Universal（2019 + 2021 通用）** | **ILCE-6100 FW 1.00（2019 & 2021 雙批次）** | 解鎖 S-Log / PP + Tab 7 模組 + 雙批次自動辨識 + 拔卡回原廠（**A6400 勿刷**） 👉 **[前往 A6100 Universal Release](https://github.com/PCIEARIA/A6400-Extra-Menu/releases/tag/v5.3.2-a6100-universal)** |
+| **原廠色彩一鍵還原補丁（15 KB）** | 免 WSL / WSL2 通用 | 若在開啟濾鏡下回滾導致色彩殘留，丟入安裝包資料夾一鍵清零並自毀 👉 **[下載還原包](https://github.com/PCIEARIA/A6400-Extra-Menu/releases/download/v5.6.1-guardfix/A6400-Factory-Color-Reset-Patch-NoWSL-WSL2.zip)** |
 | **V4.3 SLEM（獨立浮層相冊版）** | A6400 / A6100 / A6600 | 2×2 田字格浮層、1.7MP/6MP/12MP 套色相冊與雙重曝光 👉 **[前往歷史 Releases](https://github.com/PCIEARIA/A6400-Extra-Menu/releases)** |
 
 ![安裝方式一 Win-NoWSL 與 安裝方式二 WSL2-OneClick 區別對比](docs/images/a6400-wsl2-vs-nowsl.png)
@@ -128,9 +166,9 @@
 
 ### 機身直出實拍樣片
 
-| 逆光花卉與藍天（含底片光暈） | 日光卷雲與高光柔焦 |
-| :---: | :---: |
-| <img src="docs/images/sample-bougainvillea-sky.jpg" alt="Sony A6400 機內套色直出樣片：逆光花卉與藍天" width="420"> | <img src="docs/images/sample-clouds-sunlight.jpg" alt="Sony A6400 機內套色直出樣片：日光卷雲" width="420"> |
+| 逆光花卉與藍天（含底片光暈） | 日光卷雲與高光柔焦 | V5.5.0-SELDv1 機內原生雙重曝光直出（40% 鬼影對位） |
+| :---: | :---: | :---: |
+| <img src="docs/images/sample-bougainvillea-sky.jpg" alt="Sony A6400 機內套色直出樣片：逆光花卉與藍天" width="280"> | <img src="docs/images/sample-clouds-sunlight.jpg" alt="Sony A6400 機內套色直出樣片：日光卷雲" width="280"> | <img src="docs/images/sample-double-exposure-v550.jpg" alt="Sony A6400 V5.5.0-SELDv1 機內原生雙重曝光直出實拍樣片" width="280"> |
 
 ---
 
@@ -143,16 +181,20 @@
 
 ---
 
-## 🕰️ 歷史版本演進與外觀對照（V0 → V5.3.0）
+## 🕰️ 歷史版本演進與外觀對照（V0 → V5.5.0-SELDv1）
 
 <details>
-<summary><b>點擊展開：V0 → V5.3.0 Universal 完整版本演進與實機數據</b></summary>
+<summary><b>點擊展開：V0 → V5.5.0-SELDv1 完整版本演進與實機數據</b></summary>
 
 <br>
 
 | 版本 | 重點里程碑與數據 |
 | :--- | :--- |
-| **V5.3.0 Universal（最新）**<br>`package=0041dbe4309cc1c8` | 純淨 8 模組 Tab 7（維持 Sony 原廠觸控）：`UI 60fps 加速`、`DisplayCal` VPH 螢幕 5 檔校色、V4.3 連拍三聲快門（`180/95ms`）、自選 LUT 快捷鍵與 18 格 SD LUT、5 點全管線 ISP 保活、5GHz Wi-Fi、`螢幕 60fps`、`boot.guard`，2019/2021 通用。 |
+| **[V5.5.0-SELDv1](https://github.com/PCIEARIA/A6400-Extra-Menu/releases/tag/v5.5.0-seldv1)（最新）**<br>`package=8fb83e3586d9e503` | 11 模組 Tab 7：新增 **佳能級原生機身雙重曝光（5 模式直出 `1616×1080 Q=92`）＋ 40% 半透明鬼影疊層 ＋ 同步 VSync 翻頁掛鉤（AF-C 60fps 零閃爍、EVF 正常）**；2021 實機全過驗收（⚠️ 2019 早期批次靜態對齊尚未實機測試）。 |
+| **[V5.4.6-SKer](https://github.com/PCIEARIA/A6400-Extra-Menu/releases/tag/v5.4.6-sker)（雙批次穩定基線）**<br>`package=611b0deff6fa9cb4` | 新增 **`SilentShutterUnlock` 靜音快門解鎖**（解鎖 PP / 相片效果 / HDR·DRO / 多框降噪 / Auto·SCN，保留閃光燈安全灰顯）＋ 合入 PR #35 關機原廠 ISP 還原加固 ＋ 三語 10-bit 4:2:2 指南。 |
+| **V5.4.4 – V5.4.5 Universal**<br>`cb4c53d1` / `b594a73f` | SD `/SOUNDS/` 5 槽免轉碼 `.wav` 自訂快門音（統一 Priority=2 零漏響）、過片模式單／連拍門控、FastBoot 極速開機、Issue #34 關機 Hook 保活與防抖鎖存熱修。 |
+| **V5.4.2 Universal**<br>`package=f69d9122ba282cf7` | 新增 `Cine422` 電影 10-bit 4:2:2（4K/1080p 自動連動防綠屏）、拔卡回原廠 ＋ `A6400_OFF` 急停、`SafeReset` 一鍵安全復位。 |
+| **V5.3.0 Universal**<br>`package=0041dbe4309cc1c8` | 純淨 8 模組 Tab 7（維持 Sony 原廠觸控）：`UI 60fps 加速`、`DisplayCal` VPH 螢幕 5 檔校色、V4.3 連拍三聲快門（`180/95ms`）、自選 LUT 快捷鍵與 18 格 SD LUT、5 點全管線 ISP 保活、5GHz Wi-Fi、`螢幕 60fps`、`boot.guard`，2019/2021 通用。 |
 | **[V5.2.7 Universal](https://github.com/PCIEARIA/A6400-Extra-Menu/releases/tag/v5.2.7-universal)（最後支持選單觸控版）**<br>`package=ac3da60cc74f5cf1` | **最後一個內建「選單全觸控（MTF2 v3）」的版本**；含長按 `MENU` 一鍵召喚透明 LUT、5 點全管線 ISP 保活與半按快門自動鎖定、純 RAM `5GHz Wi-Fi`、`螢幕 60fps` 與關機還原防 `CamShadow`。 |
 | **V4.3 SLEM (`hany`)**<br>`With Touch / With no Touch` + `Sound Lite` | 哈蘇 2×2 田字格浮層選單、SD 卡永久「套色相冊」（16 槽位 RAM 秒開 + EXIF 自動轉正）、雙重曝光 1.7MP 防 OOM、開機包 `gzip` 瘦身 52%，並收錄 Sound Lite 純淨快門音分支。 |
 | **V4.1 – V4.2.1 SLEM** | 100% 保留原廠回看相簿（`▶`）＋ `240×160` 零閃屏即時預覽、`12MP 超清`、雙重曝光與原生 MENU 觸控（MTF2）。 |
@@ -179,7 +221,7 @@
 
 ## 🛠️ 本地測試與原始碼編譯
 
-**V5.3.0 Universal（Tab 7 原生 8 模組）完整源碼現已開源於 [`v5-tab7/`](v5-tab7/)**（包含 `core_qemu.c`、8 個 `.mod`、`sd_raw_reader.h`、`cube2a6400.py`、色彩還原與打包腳本），免 Sony 原廠二進位即可用 Zig 從源碼重現編譯；主機端測試僅在暫存目錄運作，**不會連接相機、修改記憶體或掛載 SD 卡**：
+**V5.5.0-SELDv1（Tab 7 原生 11 模組）核心源碼現已同步開源於 [`v5-tab7/`](v5-tab7/)**（包含 `core_qemu.c`、`double_exp.c`、`dexp_worker.cpp`、`silent_shutter_unlock.c`、`cine422.c`、`safe_reset.c`、`film_sim_tab7.c`、`shutter_sound.c`、`sd_raw_reader.h`、`cube2a6400.py`、色彩還原與打包腳本），免 Sony 原廠二進位即可用 Zig 從源碼重現編譯；主機端測試僅在暫存目錄運作，**不會連接相機、修改記憶體或掛載 SD 卡**：
 
 ```sh
 git clone https://github.com/PCIEARIA/A6400-Extra-Menu.git
@@ -190,6 +232,15 @@ python3 tools/check_public_tree.py
 # 從源碼完整重現編譯 V5.3.0 Tab 7（需 Python 3.10+ 與 zig / pip install ziglang）
 sh v5-tab7/tools/build_tab7.sh
 ```
+
+---
+
+## 💬 社群交流群
+
+歡迎加入官方 QQ 交流群，分享膠片樣片、交流自訂 `.cube` LUT、回報測試進度與安裝排錯：
+
+- **QQ 交流群號**：`1067950967`
+- **入群密碼（驗證問題答案）**：`PCIE0701`
 
 ---
 
@@ -211,6 +262,6 @@ sh v5-tab7/tools/build_tab7.sh
 ## 📜 授權與特別致謝
 
 - **授權條款**：本專案新增程式碼採 **[PolyForm Noncommercial 1.0.0](LICENSE)**（個人非商業使用完全免費，中文重點見 [授權說明](docs/授權說明.md)）；第三方 MIT / Public Domain 元件（`picojpeg`、`jpge` 等）聲明見 [THIRD_PARTY.md](THIRD_PARTY.md)。
-- **代碼貢獻者**：感謝 **[晓风晨语 (@dawnwindyj)](https://github.com/dawnwindyj)**（[PR #25](https://github.com/PCIEARIA/A6400-Extra-Menu/pull/25) Sony ILCE-6100 FW 1.00 Tab 7 全套 8 模組完整移植、長按快捷鍵防連發修復與 A6100 雙安裝包真機驗證）、**[CloudTiger666 (Even)](https://github.com/CloudTiger666)**（[PR #15](https://github.com/PCIEARIA/A6400-Extra-Menu/pull/15) 永久 SD 套色相冊）。
+- **代碼貢獻者**：感謝 **[Merlin218 (@Merlin218)](https://github.com/Merlin218)**（[PR #27](https://github.com/PCIEARIA/A6400-Extra-Menu/pull/27) 修復長按 `C1`/`C2` LUT 快捷鍵雙事件打斷與狀態機強化）、**[晓风晨语 (@dawnwindyj)](https://github.com/dawnwindyj)**（[PR #25](https://github.com/PCIEARIA/A6400-Extra-Menu/pull/25) Sony ILCE-6100 FW 1.00 Tab 7 全套 8 模組完整移植、長按快捷鍵防連發修復與 A6100 雙安裝包真機驗證）、**[CloudTiger666 (Even)](https://github.com/CloudTiger666)**（[PR #15](https://github.com/PCIEARIA/A6400-Extra-Menu/pull/15) 永久 SD 套色相冊）。
 - **特別致謝**：感謝 **ASFC-CYJ**（α6100 實測與 `--safe-serial`）、**阿杰**（Windows 驅動、升級實戰筆記與 `V5.3.0` 2021 機身實測）、**子康**（α6600 實機驗證）、**杰**（α6400 Tab 7 實機點亮與 2021 `libObj.so` 偏移定位）、**杜**（多版本實機測試回饋）、**links**（`V5.2.6–V5.3.0` 實機除錯與快捷鍵防衝突指南）、**Jovelo**（`V5.3.0` 多輪實機與連拍測試回饋）、**十一**、**2010**、**活死人**（實機點亮、螢幕校色與彈窗影片測試）以及所有社群貢獻者（完整名單見 [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md)）。
 - Sony、Kodak、Fujifilm、CineStill 等商標僅用於描述相容性與色彩模擬風格，本專案與上述公司無官方關聯。

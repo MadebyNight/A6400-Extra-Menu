@@ -37,6 +37,15 @@
 #include <time.h>
 #include <unistd.h>
 
+#if (defined(MLV2_TARGET_ILCE7RM4A) || \
+     (!defined(MLV2_TARGET_ILCE6400A) && !defined(MLV2_TARGET_A6100) && \
+      !defined(MLV2_TARGET_A7C) && !defined(MLV2_TARGET_A7C_203) && \
+      !defined(MLV2_TARGET_ILCE7M3) && !defined(MLV2_TARGET_ILCE7RM3A) && \
+      !defined(MLV2_TARGET_ZVE10) && !defined(MLV2_HOST_TEST))) && \
+    !defined(MLV2_FREEZE_SKIP_COMM)
+#define MLV2_FREEZE_SKIP_COMM "psm_dig_level_m"   /* see kernel_resident() */
+#endif
+
 #ifdef MLV2_TARGET_ILCE6400A
 #define SHIM_ADDR             0x05d76800u
 #define SHIM_CAP              2048u
@@ -59,8 +68,9 @@
 #define HOOK_SET_ROOT         (REF_VIEW_BASE + 0x5acc0cu)
 #define HOOK_REFRESH          (REF_VIEW_BASE + 0x5ad038u)
 #define HOOK_OPEN_ITEM        (REF_VIEW_BASE + 0x5ad5fcu)
-#define RECT_TBL1_SLOT6       (REF_VIEW_BASE + 0x8039b4u)
-#define RECT_TBL2_SLOT6       (REF_VIEW_BASE + 0x803a34u)
+/* 2021-08-10 A6100 FW 1.00 (-0x30) & 2019 A6100 FW 1.00 (verified on real cameras) */
+#define RECT_TBL1_SLOT6       (REF_VIEW_BASE + 0x803984u)
+#define RECT_TBL2_SLOT6       (REF_VIEW_BASE + 0x803a04u)
 #define RECT_TBL1_SLOT6_FW200 (REF_VIEW_BASE + 0x8039b4u)
 #define RECT_TBL2_SLOT6_FW200 (REF_VIEW_BASE + 0x803a34u)
 #else
@@ -112,6 +122,7 @@ static unsigned char shim[SHIM_CAP], zeros[SHIM_CAP], buffer[SHIM_CAP];
 static pid_t tids[512];
 static unsigned tid_count, attached;
 static unsigned char owned[512], stopped[512];
+static int stop_sig[512];
 
 /* ---- thread freeze (same protocol as the v1 guard) ---- */
 static uint64_t monotonic_ms(void) {
@@ -145,15 +156,60 @@ static int wait_attach_stop(unsigned index, uint64_t timeout_ms) {
     }
 }
 
+#ifdef MLV2_FREEZE_SKIP_COMM
+/* Skip kernel-resident psm_dig_level_m (utime == 0, wchan == msleep) so PTRACE_ATTACH/waitpid
+ * never hangs on ILCE-6400 / ILCE-7RM4A (upstream E0828 / prism-loader PR #8). */
+static unsigned skipped;
+static int kernel_resident(const char *tid) {
+    char path[96 + sizeof(((struct dirent *)0)->d_name)], line[512] = {0};
+    snprintf(path, sizeof(path), "%s/task/%s/comm", proc_dir, tid);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    int same = 0;
+    if (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\n")] = 0;
+        same = !strcmp(line, MLV2_FREEZE_SKIP_COMM);
+    }
+    fclose(f);
+    if (!same) return 0;
+    snprintf(path, sizeof(path), "%s/task/%s/stat", proc_dir, tid);
+    f = fopen(path, "r");
+    if (!f) return -1;
+    char *got = fgets(line, sizeof(line), f);
+    fclose(f);
+    char *p = got ? strrchr(line, ')') : 0;   /* fields after "(comm)" start with field 3, the state */
+    if (!p) return -1;
+    for (int field = 2; field < 14; field++) {
+        while (*++p == ' ') {}
+        if (!*p) return -1;
+        if (field < 13) while (p[1] && p[1] != ' ') p++;
+    }
+    char *end;
+    unsigned long utime = strtoul(p, &end, 10);
+    if (end == p || (*end != ' ' && *end)) return -1;
+    /* On real ILCE-6400 hardware, psm_dig_level_m runs in userspace (utime > 0, wchan=osal_rcv_msg_tmo)
+     * and must be frozen normally (return 0). Only skip when truly kernel-resident (utime == 0, e.g. QEMU). */
+    return utime == 0 ? 1 : 0;
+}
+#endif
+
 static int enumerate(pid_t *out, unsigned *count) {
     DIR *dir = opendir(proc_path("task"));
     struct dirent *e;
     unsigned n = 0;
     if (!dir) return -90;
+#ifdef MLV2_FREEZE_SKIP_COMM
+    skipped = 0;
+#endif
     while ((e = readdir(dir))) {
         char *end;
         long id = strtol(e->d_name, &end, 10);
         if (!*e->d_name || *end || id <= 0) continue;
+#ifdef MLV2_FREEZE_SKIP_COMM
+        int kr = kernel_resident(e->d_name);
+        if (kr < 0 || (kr > 0 && skipped)) { closedir(dir); return -96; }
+        if (kr > 0) { skipped++; continue; }
+#endif
         if (n >= 512) { closedir(dir); return -91; }
         out[n++] = (pid_t)id;
     }
@@ -175,8 +231,8 @@ static int resume(void) {
                 continue;
             }
         }
-        if (ptrace(PTRACE_DETACH, tids[n], 0, 0)) result = -92;
-        else { owned[n] = stopped[n] = 0; resumed++; }
+        if (ptrace(PTRACE_DETACH, tids[n], 0, (void *)(uintptr_t)stop_sig[n])) result = -92;
+        else { owned[n] = stopped[n] = 0; stop_sig[n] = 0; resumed++; }
     }
     printf("RESUME count=%u result=%d\n", resumed, result);
     return result;
@@ -186,6 +242,7 @@ static int freeze(void) {
     for (unsigned i = 0; i < attached; ++i) if (owned[i]) return -96;
     memset(owned, 0, sizeof(owned));
     memset(stopped, 0, sizeof(stopped));
+    memset(stop_sig, 0, sizeof(stop_sig));
     tid_count = attached = 0;
     int err = enumerate(tids, &tid_count);
     if (err) return err;
@@ -195,6 +252,9 @@ static int freeze(void) {
      * without assuming that a full emulated barrier completes within 2s.
      */
     const uint64_t deadline_ms = 10000u;
+#ifdef MLV2_FREEZE_SKIP_COMM
+    printf("FREEZE skip=%u comm=%s\n", skipped, MLV2_FREEZE_SKIP_COMM);
+#endif
     for (unsigned i = 0; i < tid_count; i++) {
         if (ptrace(PTRACE_ATTACH, tids[i], 0, 0)) { resume(); return -93; }
         owned[i] = 1;
@@ -225,7 +285,7 @@ static int readmem(int fd, uint32_t a, void *out, size_t n) { return pread(fd, o
 static int poke(uint32_t a, const void *data, size_t n) {
     for (size_t off = 0; off < n; off += 4) {
         unsigned long w = 0;
-        if (sizeof(long) > 4) { /* host test ABI: keep the bytes above this 32-bit word */
+        if (sizeof(long) > 4 || (n - off) < sizeof(long)) { /* keep bytes above/after partial word */
             errno = 0;
             w = (unsigned long)ptrace(PTRACE_PEEKTEXT, tids[0], (void *)(uintptr_t)(a + off), 0);
             if (errno) return -1;

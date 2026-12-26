@@ -114,6 +114,9 @@ typedef struct {
     void **original_children;
     int32_t original_child_count;
     uint32_t popup_lbl_ids[SMOD_SUBMENU_MAX_OPTS];
+    uint8_t  sd_snd_loaded;
+    uint8_t  sd_snd_cnt;
+    char     sd_snd_names[SMOD_SUBMENU_MAX_OPTS][18];
 } Ctx;
 
 #define CTX_BYTES ((sizeof(Ctx) + 0xfffu) & ~0xfffu)
@@ -240,6 +243,10 @@ static const char *tr_text(const char *s, int lang) {
     if (!ml_strcmp(s, "膠片模擬 LUT"))   return lang == LANG_ZH_CN ? "胶片模拟 LUT" : "Film Sim LUT";
     if (!ml_strcmp(s, "載入 SD LUT 包")) return lang == LANG_ZH_CN ? "载入 SD LUT 包" : "SD LUT Pack";
     if (!ml_strcmp(s, "快門聲音"))       return lang == LANG_ZH_CN ? "快门声音" : "Shutter Sound";
+    if (!ml_strcmp(s, "音效來源"))       return lang == LANG_ZH_CN ? "音效来源" : "Sound Source";
+    if (!ml_strcmp(s, "選擇音效"))       return lang == LANG_ZH_CN ? "选择音效" : "Select Sound";
+    if (!ml_strcmp(s, "內建"))           return lang == LANG_ZH_CN ? "内置" : "Built-in";
+    if (!ml_strcmp(s, "SD 卡"))          return lang == LANG_ZH_CN ? "SD 卡" : "SD Card";
     if (!ml_strcmp(s, "分頁圖示外觀"))   return lang == LANG_ZH_CN ? "分页图标外观" : "Mods Tab Icon";
     if (!ml_strcmp(s, "選單全觸控"))     return lang == LANG_ZH_CN ? "菜单全触控" : "Menu Touch";
     if (!ml_strcmp(s, "螢幕 60fps"))     return lang == LANG_ZH_CN ? "屏幕 60fps" : "Rear LCD 60fps";
@@ -271,6 +278,16 @@ static const char *tr_text(const char *s, int lang) {
     /* SafeReset popup options */
     if (!ml_strcmp(s, "確認還原"))       return lang == LANG_ZH_CN ? "确认还原" : "Reset Now";
     if (!ml_strcmp(s, "取消"))           return lang == LANG_ZH_CN ? "取消" : "Cancel";
+    /* OpenGate32 submenu labels & options */
+    if (!ml_strcmp(s, "片門模式"))       return lang == LANG_ZH_CN ? "片门模式" : "Sensor Gate";
+    if (!ml_strcmp(s, "5.1K 真4K"))      return lang == LANG_ZH_CN ? "5.1K 真4K" : "5.1K True 4K";
+    if (!ml_strcmp(s, "6K 全片門"))      return lang == LANG_ZH_CN ? "6K 全片门" : "6K Reg01 Full";
+    if (!ml_strcmp(s, "全幅 2K"))        return lang == LANG_ZH_CN ? "全幅 2K" : "Full-FOV 2K";
+    if (!ml_strcmp(s, "輸出畫布"))       return lang == LANG_ZH_CN ? "输出画布" : "Canvas Format";
+    if (!ml_strcmp(s, "變形 3:2(穩)"))   return lang == LANG_ZH_CN ? "变形 3:2(稳)" : "Anamorphic 3:2";
+    if (!ml_strcmp(s, "原生 3:2 4K"))    return lang == LANG_ZH_CN ? "原生 3:2 4K" : "Native 3:2 4K";
+    if (!ml_strcmp(s, "全幅幀率"))       return lang == LANG_ZH_CN ? "全幅帧率" : "M10 Timing";
+    if (!ml_strcmp(s, "原廠自動"))       return lang == LANG_ZH_CN ? "原厂自动" : "Stock Auto";
     /* DisplayCal (VPH LCD 3x3 CCM) 5 radio options */
     if (!ml_strcmp(s, "Apple P3 去綠"))  return lang == LANG_ZH_CN ? "Apple P3 去绿" : "Apple P3";
     if (!ml_strcmp(s, "D65 標準中性"))   return lang == LANG_ZH_CN ? "D65 标准中性" : "D65 Neutral";
@@ -307,6 +324,34 @@ static const char *tr_text(const char *s, int lang) {
     if (!ml_strcmp(s, "100% 全效"))      return lang == LANG_ZH_CN ? "100% 全效" : "100% Full";
     if (!ml_strcmp(s, "75% 適中"))       return lang == LANG_ZH_CN ? "75% 适中" : "75% Med";
     if (!ml_strcmp(s, "50% 輕微"))       return lang == LANG_ZH_CN ? "50% 轻微" : "50% Light";
+    /* DoubleExp submenu labels & options */
+    if (!ml_strcmp(s, "雙重曝光"))       return lang == LANG_ZH_CN ? "双重曝光" : "Double Exp";
+    if (!ml_strcmp(s, "右滑喚出 LUT"))   return lang == LANG_ZH_CN ? "右滑唤出 LUT" : "Swipe LUT";
+    if (!ml_strcmp(s, "混合模式"))       return lang == LANG_ZH_CN ? "混合模式" : "Blend Mode";
+    if (!ml_strcmp(s, "拍完行為"))       return lang == LANG_ZH_CN ? "拍完行为" : "After Shot";
+    if (!ml_strcmp(s, "濾色"))           return lang == LANG_ZH_CN ? "滤色" : "Screen";
+    if (!ml_strcmp(s, "明亮"))           return lang == LANG_ZH_CN ? "明亮" : "Lighten";
+    if (!ml_strcmp(s, "平均"))           return lang == LANG_ZH_CN ? "平均" : "Average";
+    if (!ml_strcmp(s, "加法"))           return lang == LANG_ZH_CN ? "加法" : "Add";
+    if (!ml_strcmp(s, "黑暗"))           return lang == LANG_ZH_CN ? "黑暗" : "Darken";
+    if (!ml_strcmp(s, "單次拍完停"))     return lang == LANG_ZH_CN ? "单次拍完停" : "Single Shot";
+    if (!ml_strcmp(s, "連續兩張組"))     return lang == LANG_ZH_CN ? "连续两张组" : "Continuous";
+    if (!ml_strcmp(s, "取景疊層"))       return lang == LANG_ZH_CN ? "取景叠层" : "Ghost Overlay";
+    if (!ml_strcmp(s, "半透明40%"))      return lang == LANG_ZH_CN ? "半透明40%" : "40% Ghost";
+    /* FocusBracket submenu labels & options */
+    if (!ml_strcmp(s, "對焦包圍"))       return lang == LANG_ZH_CN ? "对焦包围" : "Focus Bracket";
+    if (!ml_strcmp(s, "拍攝模式"))       return lang == LANG_ZH_CN ? "拍摄模式" : "Mode";
+    if (!ml_strcmp(s, "風光 5 張"))      return lang == LANG_ZH_CN ? "风光 5 张" : "Landscape (5)";
+    if (!ml_strcmp(s, "微距 40 張"))     return lang == LANG_ZH_CN ? "微距 40 张" : "Macro (40)";
+    if (!ml_strcmp(s, "自訂參數"))       return lang == LANG_ZH_CN ? "自定义参数" : "Custom";
+    if (!ml_strcmp(s, "步進寬度"))       return lang == LANG_ZH_CN ? "步进宽度" : "Step Width";
+    if (!ml_strcmp(s, "1 (最細)"))       return lang == LANG_ZH_CN ? "1 (最细)" : "1 (Narrow)";
+    if (!ml_strcmp(s, "4 (預設)"))       return lang == LANG_ZH_CN ? "4 (默认)" : "4 (Default)";
+    if (!ml_strcmp(s, "10 (最寬)"))      return lang == LANG_ZH_CN ? "10 (最宽)" : "10 (Wide)";
+    if (!ml_strcmp(s, "拍攝張數"))       return lang == LANG_ZH_CN ? "拍摄张数" : "Shots";
+    if (!ml_strcmp(s, "對焦順序"))       return lang == LANG_ZH_CN ? "对焦顺序" : "Order";
+    if (!ml_strcmp(s, "拍攝間隔"))       return lang == LANG_ZH_CN ? "拍摄间隔" : "Interval";
+    if (!ml_strcmp(s, "最短間隔"))       return lang == LANG_ZH_CN ? "最短间隔" : "Shortest";
     /* FilmSimLUT badge fallback */
     if (!ml_strcmp(s, "原廠關閉"))       return lang == LANG_ZH_CN ? "原厂关闭" : "Stock OFF";
     return s;
@@ -380,12 +425,11 @@ static int node_int_prop(Node *n, int32_t prop, int32_t *out) {
  * (a fresh v2 install, QEMU) those resources are empty and the tab has no icon, so the tab then
  * uses the sixth tab's icon instead. The hook is looked up at the live libObj.so base. */
 static int mtl_present(void) {
+#ifdef MLV2_TARGET_A6100
+    return 0;   /* a6100 has no v1 ModsTabLook hook; always use the sixth tab's icon */
+#else
     if (!core_libobj_ok) return 0;
     uint32_t base = REF_LIBOBJ_BASE + core_libobj_bias;
-#ifdef MLV2_TARGET_A6100
-    /* ILCE-6100 FW 1.00 libObj.so alcor hook at +0x79d526 */
-    return *(volatile uint32_t *)(base + 0x79d526u + 2u) == 0xf000f8dfu;
-#else
     /* Check both ILCE-6400 FW 2.00 (2019 rev: +0x79d526) and FW 2.00 (2021 rev: +0x79d4b6). */
     return *(volatile uint32_t *)(base + 0x79d526u + 2u) == 0xf000f8dfu ||
            *(volatile uint32_t *)(base + 0x79d4b6u + 2u) == 0xf000f8dfu;
@@ -1069,7 +1113,57 @@ static const char *state_text(const Mod *m, int lang) {
     return lang == LANG_ZH_TW ? "關閉" : (lang == LANG_ZH_CN ? "关闭" : "OFF");
 }
 
-static const char *state_text_top(const Mod *m, int lang) {
+static int is_shutter_sub_mod(const Mod *m) {
+    return !ml_strcmp(m->name, "快門聲音") && m->sub_count == 2u &&
+           m->sub_items[0].opt_count == 4u &&
+           m->sub_items[1].opt_count >= 5u &&
+           m->sub_items[1].opt_count <= 6u;
+}
+
+static void ensure_sd_snd_names(Ctx *c) {
+    if (c->sd_snd_loaded) return;
+    c->sd_snd_loaded = 1u;
+    c->sd_snd_cnt = 0u;
+    int fd = ml_open("/tmp_bt/mods/sd_snd_names.txt", 0);
+    if (fd < 0) return;
+    char buf[256];
+    int n = ml_read(fd, buf, (int)sizeof(buf) - 1);
+    ml_close(fd);
+    if (n <= 0) return;
+    buf[n] = '\0';
+    int i = 0;
+    while (i < n && c->sd_snd_cnt < SMOD_SUBMENU_MAX_OPTS) {
+        uint32_t k = 0u;
+        while (i < n && buf[i] != '\n' && buf[i] != '\r') {
+            if (k < 17u) c->sd_snd_names[c->sd_snd_cnt][k++] = buf[i];
+            i++;
+        }
+        while (i < n && (buf[i] == '\n' || buf[i] == '\r')) i++;
+        if (k > 0u) {
+            c->sd_snd_names[c->sd_snd_cnt][k] = '\0';
+            c->sd_snd_cnt++;
+        }
+    }
+}
+
+static const char *shutter_sound_opt_text(Ctx *c, const Mod *m, int lang) {
+    uint8_t src = m->sub_vals[0];
+    uint8_t idx = m->sub_vals[1];
+    if (src == 0u) {
+        uint8_t v = idx < 3u ? idx : 0u;
+        return tr_text(m->sub_items[1].opts[v], lang);
+    }
+    if (src == 1u) {
+        ensure_sd_snd_names(c);
+        if (c->sd_snd_cnt == 0u)
+            return lang == LANG_EN ? "No WAV" : (lang == LANG_ZH_CN ? "未找到 WAV" : "未找到 WAV");
+        uint8_t v = idx < c->sd_snd_cnt ? idx : 0u;
+        return c->sd_snd_names[v];
+    }
+    return "---";
+}
+
+static const char *state_text_top(Ctx *c, const Mod *m, int lang) {
     if (resident_off(m) && (m->stale || !m->present))
         return lang == LANG_ZH_TW ? "請重啟" : (lang == LANG_ZH_CN ? "请重启" : "Restart");
 #ifdef MLV2_PHOTO_ALBUM
@@ -1086,6 +1180,14 @@ static const char *state_text_top(const Mod *m, int lang) {
     if (!m->invalid && m->addr && (m->enabled || resident_off(m)) && m->extra_size >= 2u &&
         !ml_strcmp(m->name, "視頻寬銀幕") && *(volatile uint8_t *)(m->addr + m->code_size + 1u))
         return lang == LANG_ZH_TW ? "未儲存" : (lang == LANG_ZH_CN ? "未保存" : "Not saved");
+    if (is_shutter_sub_mod(m) && !m->invalid && (!m->enabled || m->present)) {
+        uint8_t src = m->sub_vals[0];
+        if (!m->enabled || src >= 3u)
+            return tr_text(m->sub_items[0].opts[3], lang);
+        if (src == 2u)
+            return tr_text(m->sub_items[0].opts[2], lang);
+        return shutter_sound_opt_text(c, m, lang);
+    }
     if (is_popup_mod(m) && !m->invalid && (!m->enabled || m->present)) {
         uint8_t nopt = m->sub_items[0].opt_count;
         if (!m->enabled)
@@ -1106,10 +1208,10 @@ static const char *state_text_top(const Mod *m, int lang) {
 #define REF_EV_CTOR      0x060bc938u
 #define REF_EVMGR_PUSH   0x067f8c49u
 #elif defined(MLV2_TARGET_A6100)
-#define REF_EVMGR_DIRECT (REF_LIBOBJ_BASE + 0x1425c60u) /* g_pEvtMgr */
-#define REF_OP_NEW       (REF_LIBOBJ_BASE + 0x000fd974u) /* _Znwj@plt */
-#define REF_EV_CTOR      (REF_LIBOBJ_BASE + 0x00840fedu) /* Event::Event(ulong, uchar, uchar) */
-#define REF_EVMGR_PUSH   (REF_LIBOBJ_BASE + 0x00842599u) /* EventManager::push(Event*, bool) */
+#define REF_EVMGR_DIRECT (REF_LIBOBJ_BASE + 0x1425c70u)
+#define REF_OP_NEW       (REF_LIBOBJ_BASE + 0x000fd974u)
+#define REF_EV_CTOR      (REF_LIBOBJ_BASE + 0x00840f7du)
+#define REF_EVMGR_PUSH   (REF_LIBOBJ_BASE + 0x00842529u)
 #else
 #define REF_EVMGR_SLOT   0x07089044u
 #define REF_OP_NEW       0x05e15974u
@@ -1134,8 +1236,25 @@ static int post_menu_key(void) {
     return 1;
 }
 
+/* Allow a submenu mod (e.g. DoubleExp Single-shot mode) to self-disable cleanly on the UI thread
+ * by writing magic "DOFF" (0x444f4646) to __smod_bss+16. */
+static void sync_self_off(Ctx *c) {
+    for (uint32_t i = 0; i < c->mod_count; i++) {
+        Mod *m = &c->mods[i];
+        if (m->enabled && m->kind == KIND_V2 && m->sub_count > 0u &&
+            m->addr && m->map_size >= m->code_size + 20u) {
+            volatile uint32_t *so = (volatile uint32_t *)(m->addr + m->code_size + 16u);
+            if (*so == 0x444f4646u /* "DOFF" */) {
+                *so = 0u;
+                toggle(m);
+            }
+        }
+    }
+}
+
 static void refresh_rows(Ctx *c, uint32_t menu, int clear_unused) {
     if (!menu || *(volatile uint32_t *)(menu + 0x1f0u) != 7u) return;
+    sync_self_off(c);
     typedef void (*set_text_t)(void *, const char *);
     set_text_t set_text = (set_text_t)VIEW(MLV2_SET_TEXT);
     int lang = get_ui_lang(c);
@@ -1171,12 +1290,18 @@ static void refresh_rows(Ctx *c, uint32_t menu, int clear_unused) {
                     set_text((void *)(btn + 0xb60u), "");
                 } else if (idx == 1u) {
                     set_text((void *)(btn + 0x7c8u), s_stat);
-                    set_text((void *)(btn + 0xb60u), state_text(m, lang));
+                    const char *status = is_shutter_sub_mod(m) && m->enabled && m->present &&
+                        !m->invalid && m->sub_vals[0] == 3u
+                        ? tr_text("關閉", lang) : state_text(m, lang);
+                    set_text((void *)(btn + 0xb60u), status);
                 } else {
                     uint32_t s = idx - 2u;
                     uint8_t v = m->sub_vals[s] < m->sub_items[s].opt_count ? m->sub_vals[s] : 0u;
                     set_text((void *)(btn + 0x7c8u), tr_text(m->sub_items[s].label, lang));
-                    set_text((void *)(btn + 0xb60u), tr_text(m->sub_items[s].opts[v], lang));
+                    const char *val_str = (is_shutter_sub_mod(m) && s == 1u)
+                        ? shutter_sound_opt_text(c, m, lang)
+                        : tr_text(m->sub_items[s].opts[v], lang);
+                    set_text((void *)(btn + 0xb60u), val_str);
                 }
             } else if (clear_unused) {
                 set_text((void *)(btn + 0x7c8u), "");
@@ -1212,7 +1337,7 @@ static void refresh_rows(Ctx *c, uint32_t menu, int clear_unused) {
                 set_text((void *)(btn + 0xb60u), val);
             } else {
                 set_text((void *)(btn + 0x7c8u), tr_text(c->mods[v].name, lang));
-                set_text((void *)(btn + 0xb60u), state_text_top(&c->mods[v], lang));
+                set_text((void *)(btn + 0xb60u), state_text_top(c, &c->mods[v], lang));
             }
         } else if (!r && !c->view_count) {
             set_text((void *)(btn + 0x7c8u), s_none);
@@ -1296,7 +1421,7 @@ static void hook_bytes(const Mod *m, const Hook *hk, uint8_t *bytes) {
 
 static int hooks_revert(Mod *m, uint32_t upto) {
     int failed = 0;
-    for (uint32_t h = 0; h < upto; h++) {
+    for (uint32_t h = upto; h-- > 0; ) {
         Hook *hk = &m->hooks[h];
         void *target = (void *)hk->target;
         if (!ml_memcmp(target, hk->orig, hk->size)) continue;
@@ -1587,7 +1712,11 @@ static void menu_switch_view(Ctx *c, uint32_t menu, int32_t new_sub_mod, uint32_
         c->pages[p].selected_idx = (p == pg) ? (int32_t)(rw + 1u) : 1;
     *(volatile uint32_t *)(menu + 0x1f4u) = pg + 1u;
     *(volatile uint32_t *)(menu + 0x1f8u) = rw;
+#ifdef MLV2_TARGET_A6100
+    refresh_rows(c, menu, 1);
+#else
     ((void (*)(uint32_t, uint32_t))VIEW(MLV2_MENU_REFRESH))(menu, 0u);
+#endif
 }
 
 static void popup_apply_option(Ctx *c, uint32_t opt_idx) {
@@ -1597,7 +1726,9 @@ static void popup_apply_option(Ctx *c, uint32_t opt_idx) {
     if (resident_off(m) && (m->stale || !m->present)) return;
     uint32_t off_idx = m->sub_items[0].opt_count - 1u; /* last option = 原廠預設 (disable) */
     m->sub_vals[0] = (uint8_t)opt_idx;
-    if (opt_idx == off_idx) {
+    /* Keep popup mods WITH hooks (ShutterSound) enabled in passthrough mode when "原廠預設"
+     * is picked, so KEY_POWER_OFF restore & LUT hotkeys (ss_event_hook) stay alive! */
+    if (opt_idx == off_idx && m->hook_count == 0u) {
         if (m->enabled) toggle(m);
         else if (resident_off(m) && !m->invalid && !ml_strcmp(m->name, "視頻寬銀幕") &&
                  m->extra_size >= 2u && *(volatile uint8_t *)(m->addr + m->code_size + 1u) && m->off_off)
@@ -1621,6 +1752,7 @@ static void popup_apply_option(Ctx *c, uint32_t opt_idx) {
 static int core_before_enter(uint32_t menu, uint32_t leaf) {
     Ctx *c = ctx_get();
     if (!c) return -1;
+    sync_self_off(c);
     if (c->popup_opening) {
         c->popup_opening = 0u;
         return -1; /* pass through to original PAS_MenuListTab::enter_selected */
@@ -1664,17 +1796,68 @@ static int core_before_enter(uint32_t menu, uint32_t leaf) {
             return 0;
         }
         if (idx == 1u) {
+            int lang = get_ui_lang(c);
+            if (is_shutter_sub_mod(m)) {
+                /* Keep the LUT shutdown callback installed when switching off custom sounds. */
+                m->sub_vals[0] = m->enabled && m->sub_vals[0] < 3u ? 3u : 0u;
+                if (m->sub_vals[0] == 0u && m->sub_vals[1] >= 3u) m->sub_vals[1] = 0u;
+                if (!m->enabled) {
+                    toggle(m);
+                } else if (m->kind == KIND_V2 && m->addr) {
+                    sync_sub_config(m);
+                    if (m->sub_cfg_off) call_entry(m->addr + m->sub_cfg_off, 2);
+                    ml_log("ss_pass", m->sub_vals[0]);
+                }
+                refresh_rows(c, menu, 0);
+                return 0;
+            }
             if (!m->enabled && m->folder[0]) {
                 for (uint32_t i = 0; i < c->mod_count; i++)
                     if (&c->mods[i] != m && c->mods[i].enabled && !ml_strcmp(c->mods[i].folder, m->folder))
                         toggle(&c->mods[i]);
             }
             toggle(m);
-            ((set_text_t)VIEW(MLV2_SET_TEXT))((void *)(menu + 0x9350u + 1u * 0x1118u + 0xb60u), state_text(m, get_ui_lang(c)));
+            ((set_text_t)VIEW(MLV2_SET_TEXT))((void *)(menu + 0x9350u + 1u * 0x1118u + 0xb60u), state_text(m, lang));
             return 0;
         }
         uint32_t s = idx - 2u;
         if (s < m->sub_count) {
+            int lang = get_ui_lang(c);
+            if (is_shutter_sub_mod(m)) {
+                if (s == 0u) {
+                    uint8_t nxt = (uint8_t)(m->sub_vals[0] + 1u);
+                    if (nxt >= m->sub_items[0].opt_count) nxt = 0u;
+                    m->sub_vals[0] = nxt;
+                    if (nxt == 0u && m->sub_vals[1] >= 3u) m->sub_vals[1] = 0u;
+                    if (nxt == 1u) {
+                        ensure_sd_snd_names(c);
+                        if (c->sd_snd_cnt == 0u || m->sub_vals[1] >= c->sd_snd_cnt) m->sub_vals[1] = 0u;
+                    }
+                } else {
+                    uint8_t src = m->sub_vals[0];
+                    if (src == 0u) {
+                        uint8_t nxt = (uint8_t)(m->sub_vals[1] + 1u);
+                        if (nxt >= 3u) nxt = 0u;
+                        m->sub_vals[1] = nxt;
+                    } else if (src == 1u) {
+                        ensure_sd_snd_names(c);
+                        if (c->sd_snd_cnt > 0u) {
+                            uint8_t nxt = (uint8_t)(m->sub_vals[1] + 1u);
+                            if (nxt >= c->sd_snd_cnt) nxt = 0u;
+                            m->sub_vals[1] = nxt;
+                        } else {
+                            m->sub_vals[1] = 0u;
+                        }
+                    }
+                }
+                if (m->enabled && m->kind == KIND_V2 && m->addr) {
+                    sync_sub_config(m);
+                    if (m->sub_cfg_off) call_entry(m->addr + m->sub_cfg_off, 2);
+                    ml_log("mod_cfg", ((uint32_t)s << 8) | m->sub_vals[s]);
+                }
+                refresh_rows(c, menu, 0);
+                return 0;
+            }
             uint8_t nxt = (uint8_t)(m->sub_vals[s] + 1u);
             if (nxt >= m->sub_items[s].opt_count) nxt = 0u;
             m->sub_vals[s] = nxt;
@@ -1685,7 +1868,7 @@ static int core_before_enter(uint32_t menu, uint32_t leaf) {
             }
             uint32_t row = idx >= 12u ? idx - 12u : (idx >= 6u ? idx - 6u : idx);
             ((set_text_t)VIEW(MLV2_SET_TEXT))(
-                (void *)(menu + 0x9350u + row * 0x1118u + 0xb60u), tr_text(m->sub_items[s].opts[nxt], get_ui_lang(c)));
+                (void *)(menu + 0x9350u + row * 0x1118u + 0xb60u), tr_text(m->sub_items[s].opts[nxt], lang));
         }
         return 0;
     }
@@ -1727,7 +1910,7 @@ static int core_before_enter(uint32_t menu, uint32_t leaf) {
             c->popup_armed = 0u;
             c->popup_opening = 1u;
             for (uint32_t k = 0; k < SMOD_SUBMENU_MAX_OPTS; k++) c->popup_lbl_ids[k] = 0u;
-            int rc = ((int (*)(uint32_t, uint32_t))VIEW((MLV2_REF_VIEW_BASE + MLV2_OPEN_ITEM_OFF) | 1u))(menu, leaf);
+            int rc = ((int (*)(uint32_t, uint32_t))VIEW(0x15b92044u | 1u))(menu, leaf);
             c->popup_opening = 0u;
             if (rc > 0) {
                 uint32_t popup = menu + 0xfb20u;

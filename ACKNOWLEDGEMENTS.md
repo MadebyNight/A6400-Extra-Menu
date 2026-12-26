@@ -28,6 +28,8 @@ A6400 Extra-Menu 建立在相機研究社群累積的成果之上。從取得研
 
 特別感謝代碼貢獻者 **[晓风晨语 (@dawnwindyj)](https://github.com/dawnwindyj)** 貢獻 [PR #25](https://github.com/PCIEARIA/A6400-Extra-Menu/pull/25) 完成 **Sony ILCE-6100（A6100 FW 1.00，2019 批次）** Tab 7 全套 8 模組與硬體 ISP / `RefAdr0` 3D LUT 完整移植、修復 `shutter_sound.c` 長按快捷鍵連發 hold 事件誤清零問題，並協助完成 `v5.3.0-a6100` 雙安裝包真機全功能驗收。
 
+特別感謝 **那岸邊浪千疊** 提供 **Sony α7R IV（ILCE-7RM4 / A7R4）** 實機全力配合適配與測試，並慷慨給予專案大額度捐贈支持，直接加速了 A7R4 Tab 7 原生選單與跨機型移植的研發進程。
+
 我們希望把自己補上的選單、控制邏輯與測試整理清楚，讓下一位研究者少走一些彎路。A6400 的故事仍然可以由使用它的人繼續寫下去。
 
 向原創者致敬，也尊重每一份成果的授權。來源與保留聲明列於 [THIRD_PARTY.md](THIRD_PARTY.md)；尚未取得再散布許可的上游濾鏡實作，沒有收入這次公開版。

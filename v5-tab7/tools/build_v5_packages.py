@@ -162,10 +162,21 @@ def build_boot_tar_gz() -> tuple[bytes, list[dict]]:
         ("MovieScope235.mod", MODS_OUT / "MovieScope235.mod", 0o644, "mod_2019"),
         ("ModsTabLook_2019.mod", MODS_OUT / "ModsTabLook_qemu.mod", 0o644, "mod_2019"),
         ("ModsTabLook_2021.mod", MODS_OUT / "release" / "ModsTabLook_2021.mod", 0o644, "mod_2021"),
+        ("Cine422.mod", MODS_OUT / "Cine422.mod", 0o644, "mod"),
+        ("SafeReset.mod", MODS_OUT / "SafeReset.mod", 0o644, "mod"),
         ("ShutterSound_2019.mod", MODS_OUT / "release" / "ShutterSound_2019.mod", 0o644, "mod_2019"),
         ("ShutterSound_2021.mod", MODS_OUT / "release" / "ShutterSound_2021.mod", 0o644, "mod_2021"),
         ("PerfFix_2019.mod", MODS_OUT / "release" / "PerfFix_2019.mod", 0o644, "mod_2019"),
         ("PerfFix_2021.mod", MODS_OUT / "release" / "PerfFix_2021.mod", 0o644, "mod_2021"),
+        ("SilentShutterUnlock_2019.mod", MODS_OUT / "release" / "SilentShutterUnlock_2019.mod", 0o644, "mod_2019"),
+        ("SilentShutterUnlock_2021.mod", MODS_OUT / "release" / "SilentShutterUnlock_2021.mod", 0o644, "mod_2021"),
+        ("DoubleExp_2019.mod", MODS_OUT / "release" / "DoubleExp_2019.mod", 0o644, "mod_2019"),
+        ("DoubleExp_2021.mod", MODS_OUT / "release" / "DoubleExp_2021.mod", 0o644, "mod_2021"),
+        ("LutSwipe_2019.mod", MODS_OUT / "release" / "LutSwipe_2019.mod", 0o644, "mod_2019"),
+        ("LutSwipe_2021.mod", MODS_OUT / "release" / "LutSwipe_2021.mod", 0o644, "mod_2021"),
+        ("FocusBracket_2019.mod", MODS_OUT / "release" / "FocusBracket_2019.mod", 0o644, "mod_2019"),
+        ("FocusBracket_2021.mod", MODS_OUT / "release" / "FocusBracket_2021.mod", 0o644, "mod_2021"),
+        ("dexp_worker.elf", MODS_OUT / "dexp_worker.elf", 0o755, "helper"),
         ("pcm/a6400-charo-connect.pcm", pcm_dir / "a6400-charo-connect.pcm", 0o644, "pcm"),
         ("pcm/a6400-charo-shutter.pcm", pcm_dir / "a6400-charo-shutter.pcm", 0o644, "pcm"),
         ("pcm/a6400-charo-push.pcm", pcm_dir / "a6400-charo-push.pcm", 0o644, "pcm"),
@@ -177,7 +188,19 @@ def build_boot_tar_gz() -> tuple[bytes, list[dict]]:
     buf = io.BytesIO()
     artifacts = []
     with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.USTAR_FORMAT, compresslevel=9) as tf:
+        seen_dirs: set[str] = set()
         for arcname, src_path, mode, role in files_to_pack:
+            if "/" in arcname:
+                parent = arcname.rsplit("/", 1)[0]
+                if parent not in seen_dirs:
+                    seen_dirs.add(parent)
+                    td = tarfile.TarInfo(name=parent)
+                    td.type = tarfile.DIRTYPE
+                    td.mode = 0o755
+                    td.uid = 0
+                    td.gid = 0
+                    td.mtime = 1764200000
+                    tf.addfile(td)
             data = src_path.read_bytes()
             ti = tarfile.TarInfo(name=arcname)
             ti.size = len(data)
@@ -327,18 +350,23 @@ _sz=$("$BB" wc -c < "$SOURCE") || fail bundle_size_read
 set -- $_sz
 test "$#" = 1 && test "$1" = "$BUNDLE_BYTES" || fail bundle_size_mismatch
 
-# Log viewUnified2.so size (2019 FW 2.00 = 11530552 B, 2021 factory FW 2.00 = 11530508 B).
-# Never block by hardcoded file size alone; mlv2_guard_compact.elf verifies exact original
-# machine-code hook bytes inside live viewUnified2.so before patching 1 single byte!
-VU_SZ=$("$BB" wc -c < /usr/lib/viewUnified2.so 2>/dev/null || echo 0)
+# Extract bundle early into /tmp_bt RAM so freekb.elf --filesize replaces 53 MB of wc -c eMMC reads!
+"$BB" rm -rf "$STAGE"
+"$BB" mkdir -p "$STAGE" "$RAM/mlv2" "$RAM/mods" || fail mkdir_stage
+"$BB" ln -sf "$RAM/mods/film_sim_live.log" "$RAM/a6400-film-capture.runtime.log" 2>/dev/null || true
+"$BB" ln -sf "$RAM/mods/mod_loader.log" "$RAM/a6400-film-capture.manifest" 2>/dev/null || true
+"$BB" ln -sf "$RAM/mods/shutter_sound.log" "$RAM/a6400-film-capture.job.log" 2>/dev/null || true
+"$BB" tar -xzf "$SOURCE" -C "$STAGE" || fail tar_extract
+"$BB" chmod 700 "$STAGE/freekb.elf" 2>/dev/null || true
+
+# Log viewUnified2.so size via 0.05 ms stat() (2019 = 11530552 B, 2021 = 11530508 B).
+VU_SZ=$("$STAGE/freekb.elf" --filesize /usr/lib/viewUnified2.so 2>/dev/null || echo 0)
 set -- $VU_SZ
 VU_SZ=${{1:-0}}
 log "TAB7_MLV2_VU sz=$VU_SZ"
 
 detect_libobj_rev() {{
-    _lsz=$("$BB" wc -c < /usr/lib/libObj.so 2>/dev/null || echo 0)
-    set -- $_lsz
-    _lsz=${{1:-0}}
+    _lsz="${{1:-0}}"
     if test "$_lsz" = "20862756"; then
         echo "2021"
         return 0
@@ -360,10 +388,10 @@ detect_libobj_rev() {{
     echo "unknown"
 }}
 
-LIBOBJ_SZ=$("$BB" wc -c < /usr/lib/libObj.so 2>/dev/null || echo 0)
+LIBOBJ_SZ=$("$STAGE/freekb.elf" --filesize /usr/lib/libObj.so 2>/dev/null || echo 0)
 set -- $LIBOBJ_SZ
 LIBOBJ_SZ=${{1:-0}}
-LIBOBJ_REV=$(detect_libobj_rev)
+LIBOBJ_REV=$(detect_libobj_rev "$LIBOBJ_SZ")
 log "TAB7_MLV2_LIBOBJ rev=$LIBOBJ_REV sz=$LIBOBJ_SZ"
 if test -f /tmp/a6400-lut-last.log; then
     _ll=""
@@ -410,16 +438,28 @@ while test "$_rem" -gt 0; do
 done
 test -n "$IMP" || fail wait_im_timeout
 log "TAB7_MLV2_IM_READY pid=$IMP rem=$_rem"
-"$BB" sleep 2
+if test "$_rem" -lt 120; then
+    "$BB" sleep 1
+fi
 
-# Extract bundle cleanly into /tmp_bt RAM
-"$BB" rm -rf "$STAGE"
-"$BB" mkdir -p "$STAGE" "$RAM/mlv2" "$RAM/mods" || fail mkdir_stage
-# Compatibility symlinks so legacy Win-NoWSL a6400_win_deploy.exe --diag automatically dumps Tab 7 logs!
-"$BB" ln -sf "$RAM/mods/film_sim_live.log" "$RAM/a6400-film-capture.runtime.log" 2>/dev/null || true
-"$BB" ln -sf "$RAM/mods/mod_loader.log" "$RAM/a6400-film-capture.manifest" 2>/dev/null || true
-"$BB" ln -sf "$RAM/mods/shutter_sound.log" "$RAM/a6400-film-capture.job.log" 2>/dev/null || true
-"$BB" tar -xzf "$SOURCE" -C "$STAGE" || fail tar_extract
+# V5.4 Option A SD-Card Pull-to-Stop + A6400_OFF Emergency Killswitch (100% read-only raw block reader)
+_sdg_out=$("$STAGE/freekb.elf" --sd-guard 2>&1)
+_sdg_rc=$?
+log "TAB7_MLV2_SD_GUARD rc=$_sdg_rc out=$_sdg_out"
+if test "$_sdg_rc" = "11"; then
+    log "TAB7_MLV2_SKIP reason=no_sd_card (Option A pull-to-stop; insert SD card to enable Tab 7)"
+    "$BB" rm -rf "$STAGE" 2>/dev/null || true
+    exit 0
+fi
+if test "$_sdg_rc" = "10"; then
+    log "TAB7_MLV2_SKIP reason=sd_killswitch_file (A6400_OFF detected in SD root)"
+    "$BB" rm -rf "$STAGE" 2>/dev/null || true
+    exit 0
+fi
+
+# V5.4.4 SD WAV Shutter Sound Boot Scanner (scans /SOUNDS/*.wav -> 24kHz Sony SDS ADPCM, max 5)
+_wav_out=$("$STAGE/freekb.elf" --scan-wav "$RAM/mods" 2>&1 || true)
+log "TAB7_MLV2_SD_WAV $_wav_out"
 
 # Stage core.bin + universal mods + detected 2019/2021 libObj mods + PCMs + LUT packs
 "$BB" cp "$STAGE/core.bin" "$RAM/mlv2/core.bin.tmp" || fail stage_core
@@ -438,14 +478,35 @@ fi
 if test "$LIBOBJ_REV" = "2019" && test -f "$STAGE/PhotoScope239.mod"; then
     "$BB" cp "$STAGE/PhotoScope239.mod" "$RAM/mods/PhotoScope239.mod" || fail stage_scope239_mod
 fi
+if test -f "$STAGE/Cine422.mod"; then
+    "$BB" cp "$STAGE/Cine422.mod" "$RAM/mods/Cine422.mod" || fail stage_cine422_mod
+fi
+if test -f "$STAGE/SafeReset.mod"; then
+    "$BB" cp "$STAGE/SafeReset.mod" "$RAM/mods/SafeReset.mod" || fail stage_safereset_mod
+fi
 if test "$LIBOBJ_REV" = "2019" && test -f "$STAGE/MovieScope235.mod"; then
     "$BB" cp "$STAGE/MovieScope235.mod" "$RAM/mods/MovieScope235.mod" || fail stage_scope235_mod
 fi
 if test "$LIBOBJ_REV" = "2019" || test "$LIBOBJ_REV" = "2021"; then
-    "$BB" cp "$STAGE/ModsTabLook_${{LIBOBJ_REV}}.mod" "$RAM/mods/ModsTabLook.mod" || fail stage_mtl_mod
     "$BB" cp "$STAGE/ShutterSound_${{LIBOBJ_REV}}.mod" "$RAM/mods/ShutterSound.mod" || fail stage_ss_mod
     if test -f "$STAGE/PerfFix_${{LIBOBJ_REV}}.mod"; then
         "$BB" cp "$STAGE/PerfFix_${{LIBOBJ_REV}}.mod" "$RAM/mods/PerfFix.mod" || fail stage_pf_mod
+    fi
+    if test -f "$STAGE/SilentShutterUnlock_${{LIBOBJ_REV}}.mod"; then
+        "$BB" cp "$STAGE/SilentShutterUnlock_${{LIBOBJ_REV}}.mod" "$RAM/mods/SilentShutterUnlock.mod" || fail stage_ssu_mod
+    fi
+    if test -f "$STAGE/DoubleExp_${{LIBOBJ_REV}}.mod"; then
+        "$BB" cp "$STAGE/DoubleExp_${{LIBOBJ_REV}}.mod" "$RAM/mods/DoubleExp.mod" || fail stage_dexp_mod
+    fi
+    if test -f "$STAGE/LutSwipe_${{LIBOBJ_REV}}.mod"; then
+        "$BB" cp "$STAGE/LutSwipe_${{LIBOBJ_REV}}.mod" "$RAM/mods/LutSwipe.mod" || fail stage_ls_mod
+    fi
+    if test -f "$STAGE/FocusBracket_${{LIBOBJ_REV}}.mod"; then
+        "$BB" cp "$STAGE/FocusBracket_${{LIBOBJ_REV}}.mod" "$RAM/mods/FocusBracket.mod" || fail stage_fb_mod
+    fi
+    if test -f "$STAGE/dexp_worker.elf"; then
+        "$BB" cp "$STAGE/dexp_worker.elf" "$RAM/mods/dexp_worker.elf" || fail stage_dexp_worker
+        "$BB" chmod 700 "$RAM/mods/dexp_worker.elf" 2>/dev/null || true
     fi
 else
     log "TAB7_MLV2_SAFE_DEGRADE libObj_rev=$LIBOBJ_REV (universal FilmSimLUT+Tab7 active)"
@@ -541,6 +602,11 @@ if test "$_guard_armed" = "1"; then
     fi
 fi
 
+if test -x "$RAM/mods/dexp_worker.elf"; then
+    "$RAM/mods/dexp_worker.elf" --daemon </dev/null >/dev/null 2>&1 &
+    log "TAB7_MLV2_DEXP_DAEMON pid=$!"
+fi
+
 log "TAB7_MLV2_BOOT_OK package={pkg_id} rev=$LIBOBJ_REV"
 exit 0
 """)
@@ -586,7 +652,7 @@ def patch_pmca_deployer(src_text: str) -> str:
     src_text = src_text.replace(old_backup, new_backup, 1)
 
     # 3. Add mlv2 + LUT + ShutterSound + boot.guard + df -h /etc /tmp logs to --diag output
-    old_diag = '''        ("IM_MAPS", "/bin/busybox grep -E 'libObj|viewUnified2|CautionConfig' /proc/152/maps 2>&1 || true"),'''
+    old_diag = '''        ("IM_MAPS", '/bin/busybox sh -c \\'for p in /proc/[0-9]*; do test "$(cat $p/comm 2>/dev/null)" = im.elf && grep -E "libObj|viewUnified2|libtestcmd|CautionConfig" $p/maps; done\\' 2>&1 || true'),'''
     new_diag = r'''        ("FLASH_DF", "/bin/busybox df -h /etc /tmp /tmp_bt 2>&1; /bin/busybox ls -la /etc /tmp /usr/lib/libObj.so 2>&1 || true"),
         ("BOOT_GUARD", "/bin/busybox cat /tmp/a6400-boot.guard 2>&1 || echo clean"),
         ("PERSIST_BOOTLOG", "/bin/busybox cat /tmp/a6400-film-boot.log 2>&1 || true"),
@@ -1023,6 +1089,7 @@ def main():
         (nowsl_root / "tools").mkdir(exist_ok=True)
         shutil.copy2(Path(__file__).resolve().parent / "cube2a6400.py", nowsl_root / "tools" / "cube2a6400.py")
         shutil.copy2(DIST_ROOT / "tools" / "pmca_deploy_v3_clite.py", nowsl_root / "tools" / "pmca_deploy_v3_clite.py")
+        shutil.copy2(DIST_ROOT / "tools" / "build_autoexec_hook.py", nowsl_root / "tools" / "build_autoexec_hook.py")
         if (nowsl_root / "bonus_sd_luts").exists():
             shutil.rmtree(nowsl_root / "bonus_sd_luts")
         sd_dst_nowsl = nowsl_root / "SD卡濾鏡包_複製A6400到SD卡根目錄"
@@ -1061,7 +1128,7 @@ def main():
                     arc = f"{nowsl_name}/{p.relative_to(nowsl_root).as_posix()}"
                     zout.write(p, arcname=arc, compress_type=zipfile.ZIP_DEFLATED)
 
-    print(f"\n=== V5.3.0-Universal PACKAGE READY ===")
+    print(f"\n=== V5.4.4-Universal PACKAGE READY ===")
     print(f"PackageID: {pkg_id}")
     print(f"Boot TAR:  {boot_tar_dst.stat().st_size:,} B (sha256={tar_sha})")
     print(f"WSL2 ZIP:  {DIST_ZIP} ({DIST_ZIP.stat().st_size / (1024*1024):.2f} MB)")
